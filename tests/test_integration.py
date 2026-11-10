@@ -495,3 +495,29 @@ def test_snapshot_job_sees_changes_outside_the_workspace(env):
                             "label=gpucoord.snapshot=gpucoord-it").stdout.strip(), 60)
     jout(ex("gpurun", "release", lease))
     ex("rm", "-f", "/opt/snapcheck.txt")
+
+
+def test_submit_queues_runs_snapshot_from_submit_time_and_frees_gpus(env):
+    """gpurun submit returns at once; a queued job starts by itself when GPUs free up, runs the sandbox as it
+    was at submit time (--snapshot), releases its lease when it exits, and `gpurun job --wait` returns its
+    exit code."""
+    n = len(GPUS)
+    first = jout(ex("gpurun", "submit", "-g", str(n), "-t", "0.02", "-p", "hog", "--", "sleep", "6"))
+    assert first["state"] in ("starting", "running", "queued"), first
+    assert ex("sh", "-c", "echo v1 > /opt/cand.txt").returncode == 0
+    second = jout(ex("gpurun", "submit", "-g", "1", "-t", "0.02", "--snapshot", "--", "sh", "-c",
+                     "cat /opt/cand.txt; nvidia-smi -L | wc -l; exit 7"))
+    assert second["state"] == "queued" and second["queue_position"] == 1, second
+    assert ex("sh", "-c", "echo v2 > /opt/cand.txt").returncode == 0   # the agent keeps editing
+    r = ex("gpurun", "job", second["job_id"], "--wait", "120", timeout=180)
+    v = json.loads(r.stdout)
+    assert r.returncode == 7 and v["state"] == "exited" and v["queued_s"] >= 3, (r.returncode, v)
+    out = ex("gpurun", "logs", second["job_id"]).stdout
+    assert out.split() == ["v1", "1"], out                              # what it had at submit time, 1 GPU
+    first_v = jout(ex("gpurun", "job", first["job_id"]))
+    assert first_v["state"] == "exited" and first_v["exit_code"] == 0
+    st = jout(ex("gpurun", "status"))
+    assert not [l for l in st["leases"] if l["state"] in ("queued", "granted")], st["leases"]
+    r = ex("gpurun", "job", "J999999")
+    assert r.returncode != 0
+    ex("rm", "-f", "/opt/cand.txt")

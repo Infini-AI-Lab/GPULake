@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS jobs(
 CREATE INDEX IF NOT EXISTS jobs_lease ON jobs(lease_id);
 CREATE TABLE IF NOT EXISTS pool(uuid TEXT PRIMARY KEY, idx INTEGER, state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS gpu_samples(t REAL NOT NULL, uuid TEXT NOT NULL, util INTEGER, mem_mib INTEGER,
+  lease_id INTEGER, job INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS gpu_samples_t ON gpu_samples(t);
 """
 
 ACTIVE = ("granted",)
@@ -54,6 +57,9 @@ class Store:
         self._add_column("jobs", "snapshot", "INTEGER NOT NULL DEFAULT 0")
         self._add_column("jobs", "snapshot_s", "REAL")
         self._add_column("leases", "sandbox", "TEXT")  # requesting sandbox container; NULL = host token (cooperative)
+        # submitted jobs (gpurun submit): the lease exists only to run this job, which starts when it is granted
+        self._add_column("leases", "autorun_job", "INTEGER")
+        self._add_column("jobs", "started", "REAL", "UPDATE jobs SET started=created")  # NULL while queued
 
     def _add_column(self, table: str, col: str, decl: str, backfill: str | None = None):
         if col not in {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}:

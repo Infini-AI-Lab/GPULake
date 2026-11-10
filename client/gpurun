@@ -11,9 +11,15 @@
   gpurun logs [-f] [--tail N] JOB                       job output
   gpurun stop JOB                                       stop a job
   gpurun batch -g GPUS -t HOURS -p "purpose" -- CMD...  request + wait + run + release in one go
+  gpurun submit -g GPUS -t HOURS -p "purpose" -- CMD... queue CMD and return at once; it starts by itself when
+                                                        GPUs free up and releases them when it exits
+  gpurun job JOB [--wait SECONDS]                       a job's state; --wait blocks until it ends and exits
+                                                        with its exit code (124: still queued/running)
+  gpurun jobs                                           your recent jobs
   gpurun mcp                                            stdio MCP server (gpu_* tools) for agent harnesses
-  --snapshot / --no-snapshot (run, batch)               job starts from a snapshot of this sandbox's filesystem
-                                                        (default: $GPU_COORD_SNAPSHOT, else the server's)
+  --snapshot / --no-snapshot (run, batch, submit)       job starts from a snapshot of this sandbox's filesystem
+                                                        (default: $GPU_COORD_SNAPSHOT, else the server's);
+                                                        for submit it is taken at submit time
 
 Needs GPU_COORD_URL and GPU_COORD_TOKEN in the environment, or in /etc/gpucoord/env or
 ~/.config/gpucoord/env (KEY=VALUE lines; GPU_COORD_ENV_FILE overrides the path).
@@ -347,7 +353,8 @@ def new_lease(a):
 
 def main(argv):
     # shorthand: gpurun [--detach] [--cwd D] L12 -- cmd...
-    cmds = {"request", "wait", "extend", "release", "status", "run", "logs", "stop", "batch", "mcp", "-h", "--help"}
+    cmds = {"request", "wait", "extend", "release", "status", "run", "logs", "stop", "batch", "mcp", "submit", "job",
+            "jobs", "-h", "--help"}
     if argv and argv[0] not in cmds:
         argv = ["run"] + argv
     ap = argparse.ArgumentParser(prog="gpurun", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -398,6 +405,21 @@ def main(argv):
     p.add_argument("--snapshot", dest="snapshot", action="store_true", default=None, help="start the job from a snapshot of this sandbox's filesystem (sees patched libraries, pip installs)")
     p.add_argument("--no-snapshot", dest="snapshot", action="store_false")
     p.add_argument("command", nargs=argparse.REMAINDER)
+    p = sub.add_parser("submit")
+    p.add_argument("-g", "--gpus", type=int, required=True)
+    p.add_argument("-t", "--hours", type=float, required=True, help="time limit of the job (e.g. 0.05 = 3 min)")
+    p.add_argument("-p", "--purpose", default="")
+    p.add_argument("-w", "--wait", type=float, default=0,
+                   help="with --retry-denied: keep retrying a denial that clears by itself for this long")
+    p.add_argument("--retry-denied", action="store_true")
+    p.add_argument("--cwd")
+    p.add_argument("--snapshot", dest="snapshot", action="store_true", default=None)
+    p.add_argument("--no-snapshot", dest="snapshot", action="store_false")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    p = sub.add_parser("job")
+    p.add_argument("job")
+    p.add_argument("-w", "--wait", type=float, default=0, help="wait up to this many seconds for the job to end")
+    sub.add_parser("jobs")
     a = ap.parse_args(argv)
 
     if a.cmd == "request":
@@ -472,6 +494,49 @@ def main(argv):
         finally:
             r = api("POST", "/v1/leases/%s/release" % lease, {})
             sys.stderr.write("gpurun: released %s (%.3f GPU-h charged)\n" % (lease, r.get("charged_gpu_hours", 0)))
+    if a.cmd == "submit":
+        cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
+        if not cmd:
+            die("no command given")
+        body = {"gpus": a.gpus, "hours": a.hours, "purpose": a.purpose, "argv": cmd, "cwd": a.cwd or os.getcwd(),
+                "env": dict(os.environ), "user": "%d:%d" % (os.getuid(), os.getgid())}
+        if a.snapshot is not None:
+            body["snapshot"] = a.snapshot
+        t0 = time.time()
+        while True:
+            v = api("POST", "/v1/jobs", body, timeout=1500)
+            left = a.wait - (time.time() - t0)
+            if v.get("state") != "denied" or not a.retry_denied or not v.get("retryable") or left <= 0:
+                break
+            sys.stderr.write("gpurun: denied (%s); retrying for up to %ds more\n" % (v.get("reason"), left))
+            time.sleep(min(15, max(left, 1)))
+        warn(v)
+        show(v)
+        if v.get("state") == "denied":
+            return 4
+        if v.get("state") == "failed":
+            return ERR
+        j = v["job_id"]
+        where = ("queue position %s" % v["queue_position"]) if v.get("queue_position") else v["state"]
+        sys.stderr.write("gpurun: %s submitted (%s). Keep working; `gpurun job %s --wait 600` waits for it and exits "
+                         "with its exit code, `gpurun logs %s` shows its output.\n" % (j, where, j, j))
+        return 0
+    if a.cmd == "job":
+        deadline = time.time() + a.wait
+        while True:
+            left = deadline - time.time()
+            v = api("GET", "/v1/jobs/%s?wait_s=%d" % (a.job, max(0, min(left, 300))))
+            if v["state"] not in ("queued", "starting", "running") or left <= 0:
+                break
+        show(v)
+        if v["state"] in ("queued", "starting", "running"):
+            return 124  # still going (like timeout(1))
+        if v.get("exit_code") is not None:
+            return v["exit_code"]
+        return ERR
+    if a.cmd == "jobs":
+        show(api("GET", "/v1/jobs"))
+        return 0
     ap.print_help()
     return 2
 

@@ -59,6 +59,9 @@ DEFAULT_INSTRUCTION_FILES = {
 }
 # Skill locations: Harbor copies ~/.claude/skills into CLAUDE_CONFIG_DIR; Codex reads ~/.agents/skills.
 SKILL_DIRS = ("~/.claude/skills", "~/.agents/skills", "~/.codex/skills")
+# Harbor's per-trial CODEX_HOME (0.25: /installed-agent/codex-home, 0.21: /tmp/codex-home): AGENTS.md there
+# points to $CODEX_HOME/skills/gpucoord/SKILL.md
+CODEX_HOME_SKILL_DIRS = ("/installed-agent/codex-home/skills", "/tmp/codex-home/skills")
 
 # trial_name -> live environment, so GpucoordPlugin's trial hooks can find a trial's environment.
 ENVIRONMENTS: dict[str, "GpucoordDockerEnvironment"] = {}
@@ -363,6 +366,8 @@ class GpucoordDockerEnvironment(DockerEnvironment):
             for d in SKILL_DIRS:
                 p = d.replace("~", h)
                 script += [f'mkdir -p "{p}"', f'cp -r /opt/gpucoord-harbor/skill/gpucoord "{p}/"']
+        for p in CODEX_HOME_SKILL_DIRS:
+            script += [f'mkdir -p "{p}"', f'cp -r /opt/gpucoord-harbor/skill/gpucoord "{p}/"']
         for i, dest in enumerate(self._gc_instructions):
             targets = [dest.replace("~", h) for h in homes] if dest.startswith("~") else [dest]
             for t in targets:

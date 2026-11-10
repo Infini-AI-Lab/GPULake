@@ -672,3 +672,175 @@ async def test_snapshot_choice_precedence():
     assert (await run(sb_env=["GPU_COORD_SNAPSHOT=1"], snapshot=False))[0] is False
     used, j = await run(snapshot=True, cwd="/opt/x")                         # outside the shared mounts
     assert used and "NOT copied back" in j["warnings"][0]
+
+
+# ------------------------------------------------------------------ submitted jobs (gpurun submit)
+def _sbx(c, runner, name="sb1"):
+    runner.sandboxes[name] = Sandbox("id-" + name, name, "img", "/work", "", [], ["/work"], ["172.18.0.2"])
+    return P(container=name)
+
+
+async def _settle():
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+async def test_submit_runs_when_free_and_releases_on_exit():
+    c, clock, inv, runner = make()
+    p = _sbx(c, runner)
+    v = await c.submit(p, 1, 0.1, ["python", "bench.py"], purpose="bench v1")
+    await _settle()
+    jid = int(v["job_id"][1:])
+    j = c.job_view(c.store.job(jid))
+    assert j["state"] == "running" and j["gpus"] == 1 and j["queued_s"] == 0 and len(j["gpu_indices"]) == 1
+    lid = c.store.job(jid)["lease_id"]
+    assert c.store.lease(lid)["claimed"] is not None          # nobody has to claim it
+    assert "notices" not in c.annotate(p, {})                  # no "granted" notice for a submitted job
+    clock.advance(30)
+    runner.finish(jid, 0)
+    l = c.store.lease(lid)
+    assert l["state"] == "released" and "finished (exit code 0)" in l["end_reason"]
+    assert l["ended"] - l["granted"] == pytest.approx(30)     # charged only while the job ran
+    n = c.annotate(p, {})["notices"]
+    assert len(n) == 1 and n[0].startswith(f"J{jid} (python bench.py) exited with exit code 0, ran 30s")
+    assert "notices" not in c.annotate(p, {})
+
+
+async def test_submit_queues_then_starts_by_itself():
+    c, clock, inv, runner = make(pool=(0,))
+    p, q = _sbx(c, runner, "sb1"), _sbx(c, runner, "sb2")
+    q = P("a2", container="sb2")
+    hold = c.request(q, 1, 1, "hog")
+    assert hold["state"] == "granted"
+    v = await c.submit(p, 1, 0.05, ["true"])
+    await _settle()
+    assert v["state"] == "queued" and v["queue_position"] == 1 and "hint" in v
+    assert c.job_view(c.store.job(int(v["job_id"][1:])))["state"] == "queued"
+    clock.advance(120)
+    c.release(q, hold["lease_id"])
+    await _settle()
+    jv = c.job_view(c.store.job(int(v["job_id"][1:])))
+    assert jv["state"] == "running" and jv["queued_s"] == 120
+    assert runner.started[-1]["cwd"] == "/work" and runner.started[-1]["argv"] == ["true"]
+    st = c.status(p)
+    assert [x["job_id"] for x in st["jobs"]] == [v["job_id"]]
+
+
+async def test_submit_stop_while_queued_cancels():
+    c, clock, inv, runner = make(pool=(0,))
+    p = _sbx(c, runner)
+    c.request(P("a2", container="sb1"), 1, 1, "hog")
+    v = await c.submit(p, 1, 0.05, ["true"], snapshot=True)
+    jid = int(v["job_id"][1:])
+    assert runner.presnapshots == [jid]                       # captured at submit time
+    out = await c.stop_job(p, v["job_id"])
+    assert out["state"] == "cancelled" and "stopped before it started" in out["error"]
+    await _settle()
+    assert runner.dropped == [jid]                             # its snapshot is thrown away
+    assert c.store.lease(c.store.job(jid)["lease_id"])["state"] == "cancelled"
+    assert not runner.started
+
+
+async def test_submit_snapshot_is_pretaken_and_lease_is_job_only():
+    c, clock, inv, runner = make()
+    p = _sbx(c, runner)
+    v = await c.submit(p, 1, 0.05, ["true"], snapshot=True)
+    await _settle()
+    assert runner.started[-1]["snapshot"] is True and runner.started[-1]["pretaken"] is True
+    lid = c.store.job(int(v["job_id"][1:]))["lease_id"]
+    with pytest.raises(ApiError, match="only runs the submitted job"):
+        await c.submit_job(p, f"L{lid}", ["sh"])
+
+
+async def test_submit_start_failure_frees_gpus():
+    c, clock, inv, runner = make(pool=(0,))
+    p = _sbx(c, runner)
+    runner.fail_start = "no such image"
+    v = await c.submit(p, 1, 0.05, ["true"])
+    await _settle()
+    j = c.store.job(int(v["job_id"][1:]))
+    assert j["state"] == "failed" and "no such image" in j["error"]
+    assert c.store.lease(j["lease_id"])["state"] == "released"
+    assert "failed" in c.annotate(p, {})["notices"][0]
+    runner.fail_start = None
+    assert c.request(P("a2", container="sb1"), 1, 1, "")["state"] == "granted"
+
+
+async def test_submit_needs_a_sandbox_and_obeys_policy():
+    c, clock, inv, runner = make()
+    with pytest.raises(ApiError, match="not bound to a sandbox"):
+        await c.submit(P(), 1, 0.1, ["true"])
+    p = _sbx(c, runner)
+    assert (await c.submit(p, 3, 0.1, ["true"]))["state"] == "denied"
+    assert not c.store.jobs()                                   # a denial leaves no job behind
+
+
+async def test_submitted_job_past_its_time_is_stopped():
+    c, clock, inv, runner = make()
+    p = _sbx(c, runner)
+    v = await c.submit(p, 1, 0.05, ["sleep", "1000"])
+    await _settle()
+    clock.advance(0.05 * H + c.policy.expiry_grace + 1)
+    await c.tick()
+    await _settle()
+    j = c.store.job(int(v["job_id"][1:]))
+    assert j["state"] == "exited" and j["exit_code"] == 137
+    assert c.store.lease(j["lease_id"])["state"] == "expired"
+
+
+async def test_mcp_gpu_submit():
+    c, clock, inv, runner = make()
+    p = _sbx(c, runner)
+    v = await mcp.call_tool(c, p, "gpu_submit", {"gpus": 1, "hours": 0.05, "command": "nvidia-smi"})
+    await _settle()
+    assert runner.started[-1]["argv"] == ["sh", "-c", "nvidia-smi"]
+    runner.finish(int(v["job_id"][1:]), 0)
+    out = await mcp.call_tool(c, p, "gpu_logs", {"job_id": v["job_id"], "wait_s": 1})
+    assert out["state"] == "exited" and out["exit_code"] == 0
+
+
+async def test_usage_report_held_vs_job_vs_util():
+    c, clock, inv, runner = make({"server": {"sample_every": "1s"}}, pool=(0,))
+    t0 = clock.t
+    p = _sbx(c, runner)
+    hold = c.annotate(p, c.request(p, 1, 1, "think"))           # held 100 s, a 40 s job in it
+    j = await c.submit_job(p, hold["lease_id"], ["bench"], detach=True)
+    u = hold["gpu_uuids"][0]
+    inv.state[u].util = 90
+    for _ in range(40):
+        clock.advance(1)
+        await c.tick()
+    runner.finish(int(j["job_id"][1:]), 0)
+    inv.state[u].util = 0
+    for _ in range(60):
+        clock.advance(1)
+        await c.tick()
+    q = P("a2", container="sb1")
+    v = await c.submit(q, 1, 0.05, ["bench2"])                  # queued behind a1's lease, then runs 30 s
+    await _settle()
+    clock.advance(10)
+    c.release(p, hold["lease_id"])                               # a1 releases 10 s later
+    await _settle()
+    inv.state[u].util = 50
+    for _ in range(30):
+        clock.advance(1)
+        await c.tick()
+    runner.finish(int(v["job_id"][1:]), 0)
+    inv.state[u].util = 0
+    for _ in range(60):
+        clock.advance(1)
+        await c.tick()
+    r = c.report(t0, clock.t)
+    g = r["gpus"][0]
+    span = clock.t - t0                                          # 200 s
+    assert span == pytest.approx(200)
+    assert g["held_pct"] == pytest.approx(100 * 140 / 200, abs=1)   # 110 s hold + 30 s submitted
+    assert g["job_pct"] == pytest.approx(100 * 70 / 200, abs=1)     # 40 + 30 s of jobs
+    assert g["idle_held_pct"] == pytest.approx(100 * 70 / 200, abs=1)
+    assert g["sm_util_mean"] == pytest.approx((40 * 90 + 30 * 50) / 190, abs=2)
+    a1, a2 = r["agents"]["alice/a1"], r["agents"]["alice/a2"]
+    assert a1["held_gpu_s"] == pytest.approx(110) and a1["job_gpu_s"] == pytest.approx(40)
+    assert a2["submitted_jobs"] == 1 and a2["used_pct_of_held"] == pytest.approx(100)
+    assert a2["queue_wait_s"]["max"] == pytest.approx(10)        # waited for a1's release
+    from gpucoord.report import format_report
+    assert "held but idle" in format_report(r)

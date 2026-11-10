@@ -1,0 +1,128 @@
+"""Real coding agents on different GPU problems, all sharing ONE GPU through gpucoord (Harbor 0.25).
+
+    python3 experiments/timeshare/harbor_demo.py --gpu 4 --out DIR \
+        --claude-tasks cuda-topk-indices,cuda-radix-partition,... --codex-tasks cuda-linear-recurrence,...
+
+Starts its own coordinator (instance gpucoord-demo, port 17076) whose pool is just --gpu, then runs one Harbor
+job per agent type concurrently (Claude Code on --claude-tasks, Codex on --codex-tasks), every trial at once.
+Agents get gpucoord's sharing playbook (instruction files + skill) and the gpu_* MCP tools; their sandboxes have
+no GPU, so every GPU step goes through the coordinator. Afterwards: `python3 analyze_harbor.py DIR`.
+
+Logins: the host's Claude Code OAuth token and Codex auth.json are passed to the trials (see
+docs/CONTAINER_LOGINS.md); --dry-run writes the configs without starting anything.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+BIN = os.path.join(ROOT, ".venv", "bin")
+INSTANCE, PORT = "gpucoord-demo", 17076
+TASK_DIRS = [os.path.expanduser("~/MLE-Bench/mle_tasks/kernel-generation"), os.path.expanduser("~/MLE-Bench/gpu_tasks")]
+MODELS = {"claude-code": "anthropic/claude-sonnet-5-5", "codex": "openai/gpt-6.1-sol"}
+
+
+def coord_config(out, gpu):
+    sock = os.path.expanduser("~/.gpucoord/demo.sock")
+    cfg = {
+        "server": {"listen": [f"127.0.0.1:{PORT}", f"10.100.0.1:{PORT}"], "public_url": f"http://10.100.0.1:{PORT}",
+                   "admin_socket": sock, "db": os.path.join(out, "coord.db"), "log_dir": os.path.join(out, "logs"),
+                   "tick": "1s", "sample_every": "1s", "instance": INSTANCE},
+        "pool": {"initial": [gpu], "settle": "60s", "respect_foreign": True},
+        "runner": {"attach_grace": "15s", "stop_timeout": 15, "shm_size": "8g"},
+        "policy": {"min_hours": 0.01, "idle_reclaim": "10m", "claim_deadline": "5m", "expiry_grace": "1m",
+                   "defaults": {"max_gpus_per_lease": 1, "max_hours_per_lease": 2, "max_concurrent_gpus": 1,
+                                "max_pending_requests": 1, "budgets": [{"gpu_hours": 100, "window": "8h"}]},
+                   "users": {"default": {"max_concurrent_gpus": 64, "budgets": [{"gpu_hours": 100, "window": "8h"}]}}},
+    }
+    path = os.path.join(out, "coord.yaml")
+    json.dump(cfg, open(path, "w"), indent=1)
+    return path, sock
+
+
+def task_dir(name):
+    for d in TASK_DIRS:
+        if os.path.isdir(os.path.join(d, name)):
+            return d
+    raise SystemExit(f"task {name} not found in {TASK_DIRS}")
+
+
+def job_config(out, cfg, agent, tasks, a):
+    by_dir = {}
+    for t in tasks:
+        by_dir.setdefault(task_dir(t), []).append(t)
+    job = {
+        "job_name": f"demo-{agent}", "jobs_dir": os.path.join(out, "jobs"), "n_attempts": 1,
+        "n_concurrent_trials": len(tasks),
+        "environment": {
+            "import_path": "gpucoord_harbor:GpucoordDockerEnvironment", "delete": True,
+            "extra_docker_compose": [os.path.join(HERE, "no-firewall.yaml")] if a.no_firewall else [],
+            "kwargs": {"gpucoord_config": cfg, "gpucoord_user": "demo", "gpucoord_agent_clis": True,
+                       "gpucoord_snapshot": True, "gpucoord_verifier_wait_s": 14400}},
+        "agents": [{"name": agent, "model_name": MODELS[agent], "override_timeout_sec": a.agent_timeout,
+                    "mcp_servers": [{"name": "gpu", "transport": "stdio", "command": "gpurun", "args": ["mcp"]}]}],
+        "datasets": [{"path": d, "task_names": ts} for d, ts in by_dir.items()],
+    }
+    path = os.path.join(out, f"job-{agent}.yaml")
+    json.dump(job, open(path, "w"), indent=1)
+    return path
+
+
+def login_env():
+    env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "integrations", "harbor"))
+    cred = json.load(open(os.path.expanduser("~/.claude/.credentials.json")))["claudeAiOauth"]
+    env.update(CLAUDE_CODE_OAUTH_TOKEN=cred["accessToken"], CLAUDE_FORCE_OAUTH="1", CODEX_FORCE_AUTH_JSON="1")
+    return env
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--gpu", type=int, required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--claude-tasks", default="")
+    ap.add_argument("--codex-tasks", default="")
+    ap.add_argument("--agent-timeout", type=float, default=2700)
+    ap.add_argument("--harbor", default=os.path.join(ROOT, ".venv-harbor", "bin", "harbor"))
+    ap.add_argument("--no-firewall", action="store_true", default=True,
+                    help="drop the tasks' iptables egress firewall (default; testing only)")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+    out = os.path.abspath(a.out)
+    os.makedirs(out, exist_ok=True)
+    cfg, sock = coord_config(out, a.gpu)
+    jobs = {ag: job_config(out, cfg, ag, [t for t in ts.split(",") if t], a)
+            for ag, ts in (("claude-code", a.claude_tasks), ("codex", a.codex_tasks)) if ts}
+    if a.dry_run:
+        print(json.dumps({"coordinator": cfg, "jobs": jobs}, indent=1))
+        return
+    if os.path.exists(sock):
+        os.unlink(sock)
+    daemon = subprocess.Popen([f"{BIN}/gpu-coordinatord", "-c", cfg],
+                              stdout=open(os.path.join(out, "daemon.log"), "a"), stderr=subprocess.STDOUT)
+    for _ in range(100):
+        if os.path.exists(sock):
+            break
+        time.sleep(0.2)
+    t0 = time.time()
+    env = login_env()
+    procs = {ag: subprocess.Popen([a.harbor, "run", "-c", path, "-y", "--plugin", "gpucoord_harbor:GpucoordPlugin"],
+                                  env=env, cwd=out, stdout=open(os.path.join(out, f"harbor-{ag}.log"), "w"),
+                                  stderr=subprocess.STDOUT)
+             for ag, path in jobs.items()}
+    del env
+    rcs = {ag: p.wait() for ag, p in procs.items()}
+    t1 = time.time()
+    time.sleep(3)
+    json.dump({"t0": t0, "t1": t1, "gpu": a.gpu, "rcs": rcs, "jobs": jobs, "agent_timeout": a.agent_timeout},
+              open(os.path.join(out, "meta.json"), "w"), indent=1)
+    daemon.terminate()
+    daemon.wait(15)
+    print(f"done in {t1 - t0:.0f}s, harbor exit codes {rcs}")
+
+
+if __name__ == "__main__":
+    main()

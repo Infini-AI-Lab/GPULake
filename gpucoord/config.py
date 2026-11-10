@@ -20,6 +20,8 @@ DEFAULTS: dict = {
         "db": "~/.gpucoord/gpucoord.db",
         "log_dir": "~/.gpucoord/logs",
         "tick": "2s",
+        "sample_every": "5s",   # pool GPU utilization samples for `gpuctl report` (0 = off)
+        "sample_keep": "3d",
         # Name of this coordinator; job containers are "<instance>-j<N>" with label gpucoord.instance.
         # Give each coordinator on the same Docker host a different one.
         "instance": "gpucoord",

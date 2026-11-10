@@ -1,0 +1,5 @@
+# Test runs only: drop NET_ADMIN so MLE-Bench's restrict-network.sh cannot install its iptables egress firewall
+# (it then prints "NOT firewalled" and starts normally). SYS_ADMIN stays for ncu.
+services:
+  main:
+    cap_add: !override [SYS_ADMIN]

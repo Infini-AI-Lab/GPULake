@@ -1,13 +1,18 @@
 ## GPUs (gpucoord)
 
-This sandbox has no GPUs. For anything that needs a GPU, use the `gpucoord` skill: lease GPUs with
-`gpurun request`, run GPU commands with `gpurun <lease> -- <cmd>` (or the `mcp__gpu__*` tools), and
-release them with `gpurun release <lease>` as soon as you are done.
+This sandbox has no GPUs; it shares GPUs with other agents through the `gpucoord` skill. Hold a GPU only
+while something runs on it:
 
-- Do CPU work (edits, installs, builds) before requesting.
-- Use `--detach` for anything longer than a minute, or start long waits with `run_in_background`.
+- Do CPU work (edits, builds, `nvcc`, CPU checks) without any GPU.
+- Run each GPU step as a short job and keep working meanwhile:
+  `gpurun submit -g 1 -t 0.05 -p "<purpose>" -- <cmd>` → `gpurun job <J> --wait 600` → `gpurun logs <J>`
+  (or the `mcp__gpu__gpu_submit` / `gpu_logs` tools). `-t` is an honest time limit in hours.
+- Copy the candidate to its own directory before submitting; the job reads files when it starts.
+- Put several measurements in one job; keep one or two jobs in flight.
+- Need a GPU interactively (server, debugger)? `gpurun request` / `gpurun <lease> -- <cmd>` /
+  `gpurun release <lease>` as soon as you are done.
 - Keep files, venvs, caches and weights under the mounted workspace; plain jobs only see that. After
-  editing installed libraries or `pip install` outside it, run jobs with `gpurun --snapshot …`.
+  editing installed libraries or `pip install` outside it, add `--snapshot`.
 - Before finishing a task, run `gpurun status` and release anything still open.
 
 Full guide: ~/.claude/skills/gpucoord/guide.md

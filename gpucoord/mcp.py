@@ -90,14 +90,32 @@ TOOLS = [
                                      "pip installs). Costs a few seconds or more per job; files the job writes "
                                      "outside the workspace are not copied back. Default: the sandbox's setting."}},
          "required": ["lease_id", "command"]}},
+    {"name": "gpu_submit",
+     "description": "Queue a GPU job and return at once (no lease to manage): it starts by itself when `gpus` GPUs "
+                    "are free and releases them when it exits. Keep doing CPU work meanwhile (edit, compile, "
+                    "analyze), then collect the result with gpu_logs(job_id, wait_s=...). Ask for the time the "
+                    "job really needs (`hours`, e.g. 0.05 = 3 min): short requests start sooner, and the job is "
+                    "stopped if it runs past it. Put several measurements in one job rather than many tiny ones.",
+     "inputSchema": {"type": "object", "properties": {
+         "gpus": {"type": "integer", "minimum": 1},
+         "hours": {"type": "number", "exclusiveMinimum": 0, "description": "Time limit for the job, e.g. 0.05"},
+         "command": {"type": "string", "description": "Shell command, run with sh -c"},
+         "purpose": {"type": "string"},
+         "cwd": {"type": "string", "description": "Working directory (default: the sandbox's workdir)"},
+         "snapshot": {"type": "boolean",
+                      "description": "Capture your sandbox's filesystem now, so the job runs exactly what you have "
+                                     "at submit time even if you keep editing. Default: the sandbox's setting."}},
+         "required": ["gpus", "hours", "command"]}},
     {"name": "gpu_logs",
-     "description": "Output of a job (last `tail` lines). With wait_s > 0, first waits for the job to finish.",
+     "description": "Output of a job (last `tail` lines). With wait_s > 0, first waits for the job to finish "
+                    "(a submitted job: also while it is queued).",
      "inputSchema": {"type": "object", "properties": {
          "job_id": _JOB, "tail": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 100},
          "wait_s": {"type": "integer", "minimum": 0, "maximum": 300, "default": 0}},
          "required": ["job_id"]}},
     {"name": "gpu_stop",
-     "description": "Stop a running job (SIGTERM, then SIGKILL after a timeout). The lease stays granted.",
+     "description": "Stop a running job (SIGTERM, then SIGKILL after a timeout). The lease stays granted, "
+                    "except for a submitted job, whose lease ends with it. A queued submitted job is cancelled.",
      "inputSchema": {"type": "object", "properties": {"job_id": _JOB}, "required": ["job_id"]}},
 ]
 
@@ -129,6 +147,9 @@ async def call_tool(c: Coordinator, p: Principal, name: str, a: dict) -> dict:
         if v["state"] == "running":
             v["hint"] = f"Still running. Check with gpu_logs(job_id='{v['job_id']}'), stop with gpu_stop."
         return v
+    if name == "gpu_submit":
+        return await c.submit(p, a["gpus"], a["hours"], ["sh", "-c", a["command"]], purpose=a.get("purpose", ""),
+                              cwd=a.get("cwd"), snapshot=a.get("snapshot"))
     if name == "gpu_logs":
         v = await c.wait_job(p, a["job_id"], min(int(a.get("wait_s", 0)), 300))
         v["output_tail"] = c.log_tail(int(v["job_id"][1:]), int(a.get("tail", 100)))

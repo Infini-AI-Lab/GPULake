@@ -95,6 +95,11 @@ def main(argv=None):
     tr.add_argument("--user")
     tsub.add_parser("list")
     sub.add_parser("reload", help="reload the policy section of the config")
+    rp = sub.add_parser("report", help="GPU time held / running jobs / SM utilization, queue waits, per agent")
+    rp.add_argument("--since", default="1h", help="window ending now, e.g. 30m, 2h (default 1h)")
+    rp.add_argument("--from", dest="t_from", help="window start (ISO time or unix seconds)")
+    rp.add_argument("--to", dest="t_to", help="window end (default now)")
+    rp.add_argument("--user")
     dp = sub.add_parser("docker-args", help="print `docker run` flags for an agent sandbox")
     dp.add_argument("--user", required=True)
     dp.add_argument("--agent", required=True)
@@ -105,6 +110,19 @@ def main(argv=None):
     sock = cfg["server"]["admin_socket"]
     env_dir = os.path.join(os.path.dirname(cfg["server"]["db"]), "env")
 
+    if a.cmd == "report":
+        from urllib.parse import urlencode
+        from .report import format_report
+        q = {"since": a.since}
+        if a.t_from:
+            q["from"] = a.t_from
+        if a.t_to:
+            q["to"] = a.t_to
+        if a.user:
+            q["user"] = a.user
+        r = call(sock, "GET", "/admin/report?" + urlencode(q))
+        print(json.dumps(r, indent=1)) if a.json else print(format_report(r))
+        return
     if a.cmd == "status":
         s = call(sock, "GET", "/admin/status")
         print(json.dumps(s, indent=1)) if a.json else print_status(s)

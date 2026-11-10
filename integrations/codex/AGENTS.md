@@ -1,15 +1,20 @@
 ## GPUs (gpucoord)
 
-This sandbox has no GPUs. For anything that needs a GPU, follow the `gpucoord` skill
-($CODEX_HOME/skills/gpucoord/SKILL.md; full guide in guide.md next to it).
+This sandbox has no GPUs; it shares GPUs with other agents through the `gpucoord` skill
+($CODEX_HOME/skills/gpucoord/SKILL.md; full guide in guide.md next to it). Hold a GPU only
+while something runs on it:
 
-- Lease GPUs: `gpurun request <gpus> <hours> -p "<purpose>" -w 300`. Exit 0 granted, 3 queued, 4 denied.
-- Run on them: `gpurun <lease> -- <cmd>`. You can also use the `gpu_*` MCP tools.
-- Release them as soon as you are done: `gpurun release <lease>`.
-- Do CPU work (edits, installs, builds) before requesting.
-- Your command tool has a timeout. If it kills a foreground `gpurun`, the job is stopped too. For
-  anything longer than about a minute, give the command a long enough timeout, or use
-  `gpurun --detach <lease> -- <cmd>` and poll with `gpurun logs --tail 50 <job>`.
+- Do CPU work (edits, builds, `nvcc`, CPU checks) without any GPU.
+- Run each GPU step as a short job and keep working meanwhile:
+  `gpurun submit -g 1 -t 0.05 -p "<purpose>" -- <cmd>` → `gpurun job <J> --wait 600` → `gpurun logs <J>`
+  (or the `gpu_submit` / `gpu_logs` MCP tools). `-t` is an honest time limit in hours.
+- Copy the candidate to its own directory before submitting; the job reads files when it starts.
+- Put several measurements in one job; keep one or two jobs in flight.
+- Need a GPU interactively (server, debugger)? `gpurun request` / `gpurun <lease> -- <cmd>` /
+  `gpurun release <lease>` as soon as you are done.
 - Keep files, venvs, caches and weights under the mounted workspace; plain jobs only see that. After
-  editing installed libraries or `pip install` outside it, run jobs with `gpurun --snapshot …`.
-- Before finishing a task, run `gpurun status` and `gpurun release --all` if anything is still open.
+  editing installed libraries or `pip install` outside it, add `--snapshot`.
+- Your command tool has a timeout: give `gpurun job <J> --wait N` a long enough one, or poll with
+  `gpurun job <J>` (exit 124 = still queued or running).
+- Before finishing a task, run `gpurun status` and release anything still open.
+

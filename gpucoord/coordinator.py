@@ -93,7 +93,12 @@ class Coordinator:
         self.attached: dict[int, int] = {}        # job id -> attached log followers
         self.detached_at: dict[int, float] = {}   # job id -> when it last had no follower
         self._sb_cache: dict[str, tuple[float, Sandbox | None]] = {}
+        self._specs: dict[int, dict] = {}         # queued submitted job -> env (memory only: may hold secrets)
         self._last_liveness = 0.0
+        self.sample_every = parse_duration(cfg["server"].get("sample_every", "5s"))
+        self.sample_keep = parse_duration(cfg["server"].get("sample_keep", "3d"))
+        self._last_sample = 0.0
+        self._last_sample_prune = 0.0
         self._tasks: set[asyncio.Task] = set()
         self.refresh_inventory()
         self._seed_pool()
@@ -300,18 +305,28 @@ class Coordinator:
     def capacity(self) -> int:
         return len([r for r in self.pool() if r["state"] == "active"])
 
-    def request(self, p: Principal, gpus: int, hours: float, purpose: str = "") -> dict:
-        now = self.clock()
+    def _admit(self, p: Principal, gpus: int, hours: float):
         d = self.policy.admit(p.user, p.agent, int(gpus), float(hours), self.capacity(),
-                              self._scope_leases(p.user, p.agent), self._scope_leases(p.user), now)
-        if not d.ok:
-            return {"state": "denied", "reason": d.reason, "retry_at": iso(d.retry_at), "notes": d.notes,
-                    "retryable": d.retryable,
-                    "budgets": self.budgets(p)}
+                              self._scope_leases(p.user, p.agent), self._scope_leases(p.user), self.clock())
+        denial = None if d.ok else {"state": "denied", "reason": d.reason, "retry_at": iso(d.retry_at),
+                                    "notes": d.notes, "retryable": d.retryable, "budgets": self.budgets(p)}
+        return d, denial
+
+    def _insert_lease(self, p: Principal, gpus: int, d, purpose: str, autorun_job: int | None = None) -> int:
+        now = self.clock()
         lid = self.store.x("INSERT INTO leases(user,agent,gpus,hours,purpose,state,priority,created,queued_at,"
-                           "sandbox) VALUES(?,?,?,?,?,'queued',?,?,?,?)", p.user, p.agent, int(gpus), d.hours,
-                           (purpose or "")[:500], self.policy.priority(p.user, p.agent), now, now, p.container)
-        log.info("L%d requested by %s/%s: %d GPU x %.2fh (%s)", lid, p.user, p.agent, gpus, d.hours, purpose)
+                           "sandbox,autorun_job) VALUES(?,?,?,?,?,'queued',?,?,?,?,?)", p.user, p.agent, int(gpus),
+                           d.hours, (purpose or "")[:500], self.policy.priority(p.user, p.agent), now, now,
+                           p.container, autorun_job)
+        log.info("L%d requested by %s/%s: %d GPU x %.2fh (%s)%s", lid, p.user, p.agent, gpus, d.hours, purpose,
+                 f" to run J{autorun_job}" if autorun_job else "")
+        return lid
+
+    def request(self, p: Principal, gpus: int, hours: float, purpose: str = "") -> dict:
+        d, denial = self._admit(p, gpus, hours)
+        if denial:
+            return denial
+        lid = self._insert_lease(p, gpus, d, purpose)
         self.schedule()
         v = self.lease_view(self.store.lease(lid))
         if d.notes:
@@ -362,6 +377,11 @@ class Coordinator:
         for j in self.store.jobs("lease_id=? AND state IN ('starting','running')", l["id"]):
             if j["container"]:
                 self.spawn(self.runner.stop(j["container"]))
+        for j in self.store.jobs("lease_id=? AND state='queued'", l["id"]):  # submitted, never started
+            self.store.update_job(j["id"], state="cancelled", ended=now, error=f"not started: {reason}")
+            self._specs.pop(j["id"], None)
+            if j["snapshot"] and hasattr(self.runner, "drop_snapshot"):
+                self.spawn(self.runner.drop_snapshot(j["id"]))
         log.info("L%d %s: %s", l["id"], state, reason)
         self.notify()
 
@@ -418,6 +438,14 @@ class Coordinator:
 
     def _grant(self, l: dict, uuids: list[str], now: float):
         dl = self.policy.claim_deadline
+        if l.get("autorun_job"):  # submitted job: the coordinator itself claims the grant and starts the job
+            self.store.update_lease(l["id"], state="granted", gpu_uuids=uuids, assigned=now, granted=now,
+                                    claimed=now, expires=now + l["hours"] * 3600, last_active=now,
+                                    notified_key=f"granted:{l['missed_claims']}")
+            log.info("L%d granted %s to %s/%s for J%d", l["id"], uuids, l["user"], l["agent"], l["autorun_job"])
+            self.spawn(self._autostart(l["id"]))
+            self.notify()
+            return
         if dl > 0:  # unclaimed until the agent hears about it; provisional expiry covers the deadline
             self.store.update_lease(l["id"], state="granted", gpu_uuids=uuids, assigned=now, granted=None,
                                     claimed=None, expires=now + dl + l["hours"] * 3600, last_active=now)
@@ -456,6 +484,7 @@ class Coordinator:
             elif now - (l["last_active"] or l["granted"]) >= self.policy.idle_reclaim:
                 self.end_lease(l, "reclaimed", f"idle (no jobs, no GPU activity) for "
                                                f"{self.policy.idle_reclaim/60:.0f} min")
+        self._sample(now, running_by_lease)
         held = self._held()
         for r in self.pool():
             if r["state"] == "draining" and r["uuid"] not in held:
@@ -467,8 +496,32 @@ class Coordinator:
             if hasattr(self.runner, "prune_logs"):
                 self.runner.prune_logs()
             if hasattr(self.runner, "prune_snapshots"):
-                await self.runner.prune_snapshots()
+                await self.runner.prune_snapshots(
+                    keep={j["id"] for j in self.store.jobs("state='queued' AND snapshot=1")})
         self.schedule()
+
+    def _sample(self, now: float, running_by_lease: dict[int, int]):
+        """Record each pool GPU's SM utilization, its lease and whether a job runs there (gpuctl report)."""
+        if self.sample_every <= 0 or now - self._last_sample < self.sample_every:
+            return
+        self._last_sample = now
+        lease_of = {u: l["id"] for l in self.store.leases("state='granted'") for u in l["gpu_uuids"]}
+        for r in self.pool():
+            g = self.gpus.get(r["uuid"])
+            if g is None:
+                continue
+            lid = lease_of.get(r["uuid"])
+            self.store.x("INSERT INTO gpu_samples(t,uuid,util,mem_mib,lease_id,job) VALUES(?,?,?,?,?,?)", now,
+                         r["uuid"], getattr(g, "util", None), getattr(g, "mem_used_mib", None), lid,
+                         int(bool(lid and running_by_lease.get(lid))))
+        if now - self._last_sample_prune > 3600:
+            self._last_sample_prune = now
+            self.store.x("DELETE FROM gpu_samples WHERE t < ?", now - self.sample_keep)
+
+    def report(self, t0: float, t1: float, user: str | None = None) -> dict:
+        from .report import usage_report
+        pool = {r["uuid"]: getattr(self.gpus.get(r["uuid"]), "index", r["idx"]) for r in self.pool()}
+        return usage_report(self.store, pool, t0, t1, user)
 
     async def _check_contention(self, now: float):
         """Find processes on granted leases' GPUs that are not the lease's own jobs (other users, other
@@ -588,6 +641,10 @@ class Coordinator:
                 self.store.update_job(j["id"], state="lost", ended=self.clock(), error="lost across restart")
         for jid, (name, _) in conts.items():
             await self.runner.remove(name)
+        for l in self.store.leases("state='granted' AND autorun_job IS NOT NULL"):
+            j = self.store.job(l["autorun_job"])
+            if j and j["state"] == "queued":
+                self.spawn(self._autostart(l["id"]))
 
     async def run(self):
         await self.reconcile()
@@ -609,6 +666,9 @@ class Coordinator:
         l = self.own_lease(p, lid)
         if l["state"] != "granted":
             raise ApiError(409, f"L{l['id']} is {l['state']}; request GPUs first")
+        if l["autorun_job"]:
+            raise ApiError(409, f"L{l['id']} only runs the submitted job J{l['autorun_job']} and ends with it; "
+                                "submit another job, or request a lease")
         if not argv or not all(isinstance(a, str) for a in argv):
             raise ApiError(400, "argv must be a non-empty list of strings")
         if notify_signal:
@@ -625,51 +685,151 @@ class Coordinator:
         if sb is None or not sb.running:
             raise ApiError(409, f"sandbox container {p.container!r} is not running")
         cwd = cwd or sb.workdir
-        if snapshot is None:  # per job > the sandbox's GPU_COORD_SNAPSHOT > runner.snapshot
-            sv = (env or {}).get("GPU_COORD_SNAPSHOT")  # the caller's environment (gpurun forwards it) ...
-            if sv is None:                               # ... else the sandbox container's
-                sv = dict(e.split("=", 1) for e in sb.env if "=" in e).get("GPU_COORD_SNAPSHOT")
-            snapshot = (sv.strip().lower() in ("1", "true", "yes", "on")) if sv is not None \
-                else bool(self.cfg["runner"].get("snapshot", False))
-        snapshot = bool(snapshot)
-        warnings = []
-        if not sb.shared_path(cwd):
-            if snapshot:
-                warnings.append(f"cwd {cwd} is not on a volume/bind mount of your sandbox: the job sees its files "
-                                f"(snapshot), but files the job writes there are NOT copied back. "
-                                f"Shared mounts: {sb.mounts or 'none'}")
-            else:
-                warnings.append(f"cwd {cwd} is not on a volume/bind mount of your sandbox, so files you created "
-                                f"there are NOT visible to the job (unless you use --snapshot). "
-                                f"Shared mounts: {sb.mounts or 'none'}")
+        snapshot = self._snapshot_choice(snapshot, env, sb)
+        warnings = self._cwd_warnings(cwd, sb, snapshot)
         if env is None:
             env = dict(e.split("=", 1) for e in sb.env if "=" in e)
         # A sandbox that runs as a non-root user can't ask for another user (e.g. root) in its jobs.
         if user is None or (sb.user and sb.user.split(":")[0] not in ("0", "root")):
             user = sb.user
         now = self.clock()
-        jid = self.store.x("INSERT INTO jobs(lease_id,user,agent,argv,cwd,detach,state,created,notify_signal,"
-                           "notify_before,snapshot) VALUES(?,?,?,?,?,?,'starting',?,?,?,?)", l["id"], p.user,
-                           p.agent, json.dumps(argv), cwd, int(bool(detach)), now, notify_signal, notify_before,
-                           int(snapshot))
+        jid = self.store.x("INSERT INTO jobs(lease_id,user,agent,argv,cwd,detach,state,created,started,"
+                           "notify_signal,notify_before,snapshot) VALUES(?,?,?,?,?,?,'starting',?,?,?,?,?)",
+                           l["id"], p.user, p.agent, json.dumps(argv), cwd, int(bool(detach)), now, now,
+                           notify_signal, notify_before, int(snapshot))
         self.store.update_lease(l["id"], last_active=now)
-        try:
-            name = await self.runner.start(jid, l["id"], l["gpu_uuids"], sb, argv, cwd, env, user,
-                                           snapshot=snapshot)
-        except RunnerError as e:
-            self.store.update_job(jid, state="failed", ended=self.clock(), error=str(e)[-2000:])
+        if not await self._start_job(l, jid, sb, argv, cwd, env, user, snapshot):
             v = self.job_view(self.store.job(jid))
             v["warnings"] = warnings
             return v
+        v = self.job_view(self.store.job(jid))
+        v["warnings"] = warnings + self.lease_view(self.store.lease(l["id"]))["warnings"]
+        return v
+
+    async def _start_job(self, l: dict, jid: int, sb: Sandbox, argv, cwd, env, user, snapshot: bool,
+                         pretaken: bool = False) -> bool:
+        """Start job jid (state 'starting') on lease l. False if the runner could not start it."""
+        try:
+            kw = {"pretaken": True} if pretaken else {}
+            name = await self.runner.start(jid, l["id"], l["gpu_uuids"], sb, argv, cwd, env, user,
+                                           snapshot=snapshot, **kw)
+        except RunnerError as e:
+            self.store.update_job(jid, state="failed", ended=self.clock(), error=str(e)[-2000:])
+            return False
         self.store.update_job(jid, state="running", container=name,
                               snapshot_s=getattr(self.runner, "snapshot_s", {}).get(jid))
         self.detached_at[jid] = self.clock()
         if self.store.lease(l["id"])["state"] != "granted":  # lease ended while starting
             self.spawn(self.runner.stop(name))
         log.info("J%d started on L%d: %s", jid, l["id"], argv)
+        return True
+
+    # ---------------------------------------------------------------- submitted jobs
+    async def submit(self, p: Principal, gpus: int, hours: float, argv: list[str], purpose: str = "",
+                     cwd: str | None = None, env: dict | None = None, user: str | None = None,
+                     snapshot: bool | None = None) -> dict:
+        """Queue a job that starts by itself once `gpus` GPUs are free, and releases them when it exits.
+        The caller does not wait: it gets the job id at once and polls (or is told on its next call).
+        With snapshot, the sandbox is captured now, so the job runs what the agent had at submit time."""
+        if not argv or not all(isinstance(a, str) for a in argv):
+            raise ApiError(400, "argv must be a non-empty list of strings")
+        if not p.container:
+            raise ApiError(400, "cannot submit jobs: this token is not bound to a sandbox container "
+                                "(jobs are started next to the calling container)")
+        sb = await self.sandbox(p.container, max_age=0)
+        if sb is None or not sb.running:
+            raise ApiError(409, f"sandbox container {p.container!r} is not running")
+        d, denial = self._admit(p, gpus, hours)
+        if denial:
+            return denial
+        cwd = cwd or sb.workdir
+        snapshot = self._snapshot_choice(snapshot, env, sb)
+        warnings = self._cwd_warnings(cwd, sb, snapshot)
+        if not snapshot and sb.shared_path(cwd):
+            warnings.append("the job reads your files when it starts, not now: if you keep editing them while it "
+                            "is queued, it runs the edited version (copy the candidate to its own directory, "
+                            "or submit with --snapshot)")
+        if user is None or (sb.user and sb.user.split(":")[0] not in ("0", "root")):
+            user = sb.user
+        now = self.clock()
+        jid = self.store.x("INSERT INTO jobs(lease_id,user,agent,argv,cwd,detach,state,created,snapshot) "
+                           "VALUES(0,?,?,?,?,1,'queued',?,?)", p.user, p.agent, json.dumps(argv), cwd, now,
+                           int(snapshot))
+        self.store.update_job(jid, error=None)
+        self._specs[jid] = {"env": env, "user": user}
+        if snapshot and hasattr(self.runner, "presnapshot"):
+            try:
+                await self.runner.presnapshot(jid, sb)
+            except RunnerError as e:
+                self._specs.pop(jid, None)
+                self.store.update_job(jid, state="failed", ended=self.clock(), error=str(e)[-2000:])
+                return self.job_view(self.store.job(jid))
+        d, denial = self._admit(p, gpus, hours)  # again: another call may have raced the snapshot
+        if denial:
+            self._specs.pop(jid, None)
+            self.store.update_job(jid, state="cancelled", ended=self.clock(), error="denied: " + denial["reason"])
+            if snapshot and hasattr(self.runner, "drop_snapshot"):
+                await self.runner.drop_snapshot(jid)
+            return denial
+        lid = self._insert_lease(p, gpus, d, purpose or " ".join(argv)[:200], autorun_job=jid)
+        self.store.update_job(jid, lease_id=lid)
+        self.schedule()
         v = self.job_view(self.store.job(jid))
-        v["warnings"] = warnings + self.lease_view(self.store.lease(l["id"]))["warnings"]
+        v["warnings"] = warnings
+        if d.notes:
+            v["notes"] = d.notes
         return v
+
+    async def _autostart(self, lid: int):
+        l = self.store.lease(lid)
+        if not l or l["state"] != "granted" or not l["autorun_job"]:
+            return
+        j = self.store.job(l["autorun_job"])
+        if not j or j["state"] != "queued":
+            return
+        jid = j["id"]
+        spec = self._specs.pop(jid, {})
+        sb = await self.sandbox(l["sandbox"], max_age=0) if l["sandbox"] else None
+        if sb is None or not sb.running:
+            self.store.update_job(jid, state="failed", ended=self.clock(), error="sandbox is not running")
+            self.end_lease(self.store.lease(lid), "released", f"J{jid} could not start: sandbox is not running")
+            self.schedule()
+            return
+        env = spec.get("env")
+        if env is None:  # after a coordinator restart the caller's env is gone: use the sandbox's
+            env = dict(e.split("=", 1) for e in sb.env if "=" in e)
+        user = spec.get("user", sb.user)
+        now = self.clock()
+        self.store.update_job(jid, state="starting", started=now)
+        self.store.update_lease(lid, last_active=now)
+        ok = await self._start_job(self.store.lease(lid), jid, sb, j["argv"], j["cwd"], env, user,
+                                   bool(j["snapshot"]), pretaken=bool(j["snapshot"]))
+        if not ok:
+            l = self.store.lease(lid)
+            if l["state"] == "granted":
+                self.end_lease(l, "released", f"J{jid} failed to start")
+                self.schedule()
+
+    def _snapshot_choice(self, snapshot, env, sb) -> bool:
+        if snapshot is None:  # per job > the sandbox's GPU_COORD_SNAPSHOT > runner.snapshot
+            sv = (env or {}).get("GPU_COORD_SNAPSHOT")  # the caller's environment (gpurun forwards it) ...
+            if sv is None:                               # ... else the sandbox container's
+                sv = dict(e.split("=", 1) for e in sb.env if "=" in e).get("GPU_COORD_SNAPSHOT")
+            snapshot = (sv.strip().lower() in ("1", "true", "yes", "on")) if sv is not None \
+                else bool(self.cfg["runner"].get("snapshot", False))
+        return bool(snapshot)
+
+    @staticmethod
+    def _cwd_warnings(cwd, sb, snapshot) -> list[str]:
+        if sb.shared_path(cwd):
+            return []
+        if snapshot:
+            return [f"cwd {cwd} is not on a volume/bind mount of your sandbox: the job sees its files "
+                    f"(snapshot), but files the job writes there are NOT copied back. "
+                    f"Shared mounts: {sb.mounts or 'none'}"]
+        return [f"cwd {cwd} is not on a volume/bind mount of your sandbox, so files you created "
+                f"there are NOT visible to the job (unless you use --snapshot). "
+                f"Shared mounts: {sb.mounts or 'none'}"]
 
     def on_job_exit(self, jid: int, code, error):
         j = self.store.job(jid)
@@ -684,6 +844,9 @@ class Coordinator:
             self.store.update_lease(l["id"], ended=now, last_active=now)
         else:
             self.store.update_lease(j["lease_id"], last_active=now)
+            if l and l["state"] == "granted" and l["autorun_job"] == jid:
+                self.end_lease(self.store.lease(l["id"]), "released",
+                               f"J{jid} finished (exit code {code})" if code is not None else f"J{jid} ended: {error}")
         self.attached.pop(jid, None)
         self.detached_at.pop(jid, None)
         log.info("J%d exited: code=%s error=%s", jid, code, error)
@@ -698,6 +861,12 @@ class Coordinator:
 
     async def stop_job(self, p: Principal, jid) -> dict:
         j = self.own_job(p, jid)
+        if j["state"] == "queued":
+            l = self.store.lease(j["lease_id"])
+            if l and l["state"] in ("queued", "granted"):
+                self.end_lease(l, "released", f"J{j['id']} stopped before it started")
+                self.schedule()
+            return self.job_view(self.store.job(j["id"]))
         if j["state"] in ("starting", "running") and j["container"]:
             await self.runner.stop(j["container"])
             for _ in range(50):
@@ -709,7 +878,7 @@ class Coordinator:
     async def wait_job(self, p: Principal, jid, wait_s: float) -> dict:
         j = self.own_job(p, jid)
         deadline = time.monotonic() + max(0.0, min(float(wait_s), 600))
-        while j["state"] in ("starting", "running") and time.monotonic() < deadline:
+        while j["state"] in ("queued", "starting", "running") and time.monotonic() < deadline:
             await self.wait_change(deadline - time.monotonic())
             j = self.store.job(j["id"])
         return self.job_view(j)
@@ -765,6 +934,8 @@ class Coordinator:
                 v["warnings"].append(self._foreign_text(l))
             v["hint"] = (f"Run GPU commands with `gpurun L{l['id']} -- <cmd>` (or the gpu_run tool). "
                          f"Release with `gpurun release L{l['id']}` as soon as you are done.")
+            if l.get("autorun_job"):
+                v["hint"] = f"Runs the submitted job J{l['autorun_job']} and ends when it exits."
         if l["state"] == "queued" and l["missed_claims"]:
             v["missed_claims"] = l["missed_claims"]
         if l["state"] == "queued":
@@ -772,9 +943,13 @@ class Coordinator:
             v["queue_position"] = 1 + [x["id"] for x in q].index(l["id"])
             v["eta"] = iso(self.eta.get(l["id"]))
             v["hint"] = f"Queued. Wait with `gpurun wait L{l['id']}` (or gpu_wait)."
+            if l.get("autorun_job"):
+                v["hint"] = f"Queued; the submitted job J{l['autorun_job']} starts by itself when it is granted."
         if l["ended"] is not None:
             v["ended_at"] = iso(l["ended"])
             v["end_reason"] = l["end_reason"]
+        if l.get("autorun_job"):
+            v["job_id"] = f"J{l['autorun_job']}"
         if l.get("contended_s"):
             v["contended_s"] = round(l["contended_s"], 1)  # time its GPUs were shared with foreign processes
         return v
@@ -789,8 +964,8 @@ class Coordinator:
         if not isinstance(resp, dict):
             return resp
         shown = set()
-        for v in [resp] + list(resp.get("leases") or []):
-            if isinstance(v, dict) and "requested_at" in v and isinstance(v.get("lease_id"), str):
+        for v in [resp] + list(resp.get("leases") or []) + list(resp.get("jobs") or []):
+            if isinstance(v, dict) and ("requested_at" in v or "job_id" in v) and isinstance(v.get("lease_id"), str):
                 shown.add(v["lease_id"])
         now = self.clock()
         notices = []
@@ -816,6 +991,17 @@ class Coordinator:
 
     def _notice(self, l: dict) -> str | None:
         lid, st = f"L{l['id']}", l["state"]
+        if l.get("autorun_job"):  # a submitted job: tell the agent about the job, not its lease
+            j = self.store.job(l["autorun_job"])
+            if st in ("queued", "granted") or not j:
+                return None
+            jv = self.job_view(j)
+            if j["state"] in ("exited", "failed", "lost"):
+                ran = f", ran {jv['run_s']:.0f}s" if jv.get("run_s") is not None else ""
+                return (f"J{j['id']} ({' '.join(j['argv'])[:80]}) {j['state']}"
+                        + (f" with exit code {j['exit_code']}" if j["exit_code"] is not None else "")
+                        + f"{ran}. Output: `gpurun logs J{j['id']}`.")
+            return f"J{j['id']} {j['state']}: {j['error'] or l['end_reason']}."
         if st == "granted":
             idx = [getattr(self.gpus.get(u), "index", None) for u in l["gpu_uuids"]]
             return (f"{lid} was granted: GPUs {idx}, the lease runs from now until {iso(l['expires'])}. "
@@ -831,7 +1017,29 @@ class Coordinator:
 
     def job_view(self, j: dict) -> dict:
         v = {"job_id": f"J{j['id']}", "lease_id": f"L{j['lease_id']}", "state": j["state"], "argv": j["argv"],
-             "cwd": j["cwd"], "detach": bool(j["detach"]), "started_at": iso(j["created"])}
+             "cwd": j["cwd"], "detach": bool(j["detach"])}
+        started = j.get("started")
+        l = self.store.lease(j["lease_id"]) if j["lease_id"] else None
+        if l and l.get("autorun_job") == j["id"]:  # submitted
+            v["submitted_at"] = iso(j["created"])
+            v["gpus"], v["hours"] = l["gpus"], round(l["hours"], 3)
+            if started is not None:
+                v["queued_s"] = round(started - j["created"], 1)
+            if j["state"] == "queued" and l["state"] == "queued":
+                q = self._queue()
+                ids = [x["id"] for x in q]
+                if l["id"] in ids:
+                    v["queue_position"] = 1 + ids.index(l["id"])
+                    v["eta"] = iso(self.eta.get(l["id"]))
+                v["hint"] = (f"Queued; it starts by itself. Keep working, then `gpurun job J{j['id']} --wait 600` "
+                             f"(exits with the job's exit code) and `gpurun logs J{j['id']}`.")
+        if l and l["gpu_uuids"] and j["state"] != "queued":
+            v["gpu_indices"] = [getattr(self.gpus.get(u), "index", None) for u in l["gpu_uuids"]]
+        if started is not None:
+            v["started_at"] = iso(started)
+            end = j["ended"] if j["ended"] is not None else (self.clock() if j["state"] == "running" else None)
+            if end is not None:
+                v["run_s"] = round(end - started, 1)
         if j["exit_code"] is not None:
             v["exit_code"] = j["exit_code"]
         if j["ended"] is not None:
@@ -868,7 +1076,7 @@ class Coordinator:
         now = self.clock()
         mine = self.store.leases("user=? AND agent=? AND (state IN ('queued','granted') OR ended > ?)",
                                  p.user, p.agent, now - 86400)
-        jobs = self.store.jobs("user=? AND agent=? AND (state IN ('starting','running') OR ended > ?)",
+        jobs = self.store.jobs("user=? AND agent=? AND (state IN ('queued','starting','running') OR ended > ?)",
                                p.user, p.agent, now - 3600)
         lim = self.policy.agent_limits(p.user, p.agent)
         snap = bool(self.cfg["runner"].get("snapshot", False))

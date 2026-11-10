@@ -196,14 +196,35 @@ class DockerRunner:
         log.info("J%d: snapshot of %s took %.1fs", job_id, sb.name, self.snapshot_s[job_id])
         return img
 
+    async def presnapshot(self, job_id: int, sb: Sandbox):
+        """Snapshot now for a job that starts later (gpurun submit): it runs what the sandbox had at submit time."""
+        await self._snapshot(job_id, sb)
+
+    async def _image_exists(self, img: str) -> bool:
+        rc, _, _ = await sh("docker", "image", "inspect", "-f", "{{.Id}}", img)
+        return rc == 0
+
+    async def drop_snapshot(self, job_id: int):
+        await self._drop_snapshot(job_id)
+
     async def _drop_snapshot(self, job_id: int):
         await sh("docker", "image", "rm", "-f", self.snapshot_image(job_id))
         self.snapshot_s.pop(job_id, None)
 
     async def start(self, job_id: int, lease_id: int, gpu_uuids: list[str], sb: Sandbox,
-                    argv: list[str], cwd: str, env: dict[str, str], user: str, snapshot: bool = False) -> str:
+                    argv: list[str], cwd: str, env: dict[str, str], user: str, snapshot: bool = False,
+                    pretaken: bool = False) -> str:
+        """pretaken: the snapshot was taken at submit time (presnapshot); if it is gone (e.g. pruned across
+        a restart), a fresh one is taken now."""
         name = f"{self.instance}-j{job_id}"
-        image = await self._snapshot(job_id, sb) if snapshot else sb.image
+        image = sb.image
+        if snapshot:
+            pre = self.snapshot_image(job_id)
+            if pretaken and await self._image_exists(pre):
+                self.snapshot_s.setdefault(job_id, 0.0)
+                image = pre
+            else:
+                image = await self._snapshot(job_id, sb)
         env_path = os.path.join(self.log_dir, f"j{job_id}.env")
         fd = os.open(env_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
@@ -269,13 +290,15 @@ class DockerRunner:
             self._tasks.pop(job_id, None)
             self.on_exit(job_id, code, error)
 
-    async def prune_snapshots(self):
-        """Remove snapshot images of jobs that no longer run (e.g. left over from a crash)."""
+    async def prune_snapshots(self, keep=()):
+        """Remove snapshot images of jobs that no longer run (e.g. left over from a crash).
+        keep: ids of queued jobs whose snapshot was taken at submit time."""
         rc, out, _ = await sh("docker", "image", "ls", "--filter", f"label=gpucoord.snapshot={self.instance}",
                               "--format", "{{.Repository}}:{{.Tag}}")
         for img in out.split():
             tag = img.rsplit(":j", 1)[-1]
-            if tag.isdigit() and int(tag) not in self._tasks and int(tag) not in self.snapshot_s:
+            if tag.isdigit() and int(tag) not in self._tasks and int(tag) not in self.snapshot_s \
+                    and int(tag) not in keep:
                 await sh("docker", "image", "rm", "-f", img)
 
     def prune_logs(self, max_age_s: float = 7 * 86400):
@@ -326,6 +349,10 @@ class FakeRunner:
         self.sandboxes: dict[str, Sandbox] = {}
         self.pid_lease: dict[int, int] = {}  # tests: GPU pid -> lease whose job runs it
         self.snapshots: list[int] = []        # jobs started from a sandbox snapshot
+        self.presnapshots: list[int] = []     # snapshots taken at submit time
+        self.dropped: list[int] = []          # snapshots dropped without a job start
+        self.started: list[dict] = []         # every start() call
+        self.fail_start: str | None = None    # tests: make start() fail with this message
 
     async def inspect(self, ref):
         return self.sandboxes.get(ref)
@@ -342,8 +369,18 @@ class FakeRunner:
     def following(self, job_id):
         return job_id in self.running
 
-    async def start(self, job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=False):
+    async def presnapshot(self, job_id, sb):
+        self.presnapshots.append(job_id)
+
+    async def drop_snapshot(self, job_id):
+        self.dropped.append(job_id)
+
+    async def start(self, job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=False, pretaken=False):
         name = f"{JOB_PREFIX}{job_id}"
+        self.started.append({"job": job_id, "lease": lease_id, "gpus": list(gpu_uuids), "argv": argv, "cwd": cwd,
+                             "env": env, "user": user, "snapshot": snapshot, "pretaken": pretaken})
+        if self.fail_start:
+            raise RunnerError(self.fail_start)
         if snapshot:
             self.snapshots.append(job_id)
         self.running[job_id] = name

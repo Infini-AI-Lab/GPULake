@@ -37,9 +37,11 @@ You have two interfaces. Use whichever your harness gives you; both talk to the 
 
 ## 2. The rules
 
-1. **Do all CPU work before you request GPUs.** That covers editing code, installing packages,
-   compiling CUDA extensions, preparing data and writing scripts. A lease is charged from the moment you
-   hold it.
+1. **The GPUs are shared: hold one only while something runs on it.** Editing code, installing
+   packages, compiling CUDA (`nvcc` needs no GPU), preparing data and *thinking* all happen without a
+   GPU. For iterative work (write → compile → test/benchmark → repeat), submit each GPU step as a short
+   job with `gpurun submit` and keep working while it waits and runs (§6.0). A lease is charged, and
+   blocks everyone else, from the moment you hold it.
 2. **Ask for what you need.** Use the fewest GPUs that work, and a realistic duration. `hours` is a hard
    limit, so add a margin of about 30%, but don't ask for 2 h to run a 5-minute test.
 3. **Run every GPU command through gpucoord** (`gpurun <lease> -- <cmd>` or `gpu_run`). There are no
@@ -70,7 +72,10 @@ You have two interfaces. Use whichever your harness gives you; both talk to the 
 | `gpurun extend LEASE HOURS` | Extend a granted lease. May be refused (see §7). |
 | `gpurun release LEASE` / `gpurun release --all` | Give a lease back (stops its jobs). Prints `charged_gpu_hours`. |
 | `gpurun status` | Your leases, jobs, budgets, limits, and free GPUs on the server. |
-| `gpurun batch -g GPUS -t HOURS -p "purpose" [-w SECS] [--retry-denied] -- CMD...` | Request + wait + run + release in one command. Best for one-shot runs. |
+| `gpurun batch -g GPUS -t HOURS -p "purpose" [-w SECS] [--retry-denied] -- CMD...` | Request + wait + run + release in one command, blocking. |
+| `gpurun submit -g GPUS -t HOURS -p "purpose" [--snapshot] -- CMD...` | Queue CMD as a job and return at once with its `job_id`. It starts by itself when GPUs are free and releases them when it exits. `-t` is its time limit. With `--snapshot` it runs your sandbox as it was at submit time. Exit 0 accepted, 4 denied. |
+| `gpurun job JOB [--wait SECS]` | A job's state (`queued`, `running`, `exited`, ...), `queue_position`, `queued_s`, `run_s`. With `--wait` it blocks until the job ends and exits with the job's exit code (**124** if it is still going). |
+| `gpurun jobs` | Your recent jobs. |
 | `gpurun mcp` | A stdio MCP server with the tools of §4 (for harnesses that start MCP servers as commands). |
 
 `gpurun` exits with **125** for its own errors (bad lease id, coordinator unreachable, ...), with the
@@ -90,7 +95,8 @@ JOB=$(gpurun --detach "$LEASE" -- python serve.py | python3 -c 'import json,sys;
 | `gpu_request(gpus, hours, purpose, wait_s=0)` | `wait_s` ≤ 120. Returns the lease (granted, queued or denied). |
 | `gpu_wait(lease_id, wait_s=120)` | Returns as soon as the lease's state changes; call again while it is still queued. |
 | `gpu_run(lease_id, command, cwd?, wait_s=60, tail=100, notify_signal?, notify_before_s?)` | Runs `sh -c command`. If it finishes within `wait_s` you get `exit_code` and `output_tail`; otherwise it keeps running and you get a `job_id`. |
-| `gpu_logs(job_id, tail=100, wait_s=0)` | Output tail; with `wait_s` > 0 it first waits for the job to finish. |
+| `gpu_submit(gpus, hours, command, purpose?, cwd?, snapshot?)` | Like `gpurun submit`: returns a `job_id` at once; the job starts when GPUs are free and ends its lease when it exits. |
+| `gpu_logs(job_id, tail=100, wait_s=0)` | Output tail; with `wait_s` > 0 it first waits for the job to finish (a submitted job: also while queued). |
 | `gpu_stop(job_id)`, `gpu_extend(lease_id, hours)`, `gpu_release(lease_id)`, `gpu_status()` | Same as the shell commands. |
 
 `gpu_run` uses your sandbox's default environment and working directory. Pass `cwd`, and put
@@ -120,6 +126,26 @@ request ─┬─ granted ──► run jobs ──► release
   Act on them.
 
 ## 6. Recipes
+
+### 6.0 Iterating on GPU code with other agents on the same GPU (the default)
+```bash
+# CPU: write and compile the candidate into its own directory (no GPU needed)
+mkdir -p runs/v3 && cp solution.cu runs/v3/ && nvcc -O3 -arch=native -o runs/v3/bench harness.cu runs/v3/solution.cu \
+  || nvcc -O3 -gencode arch=compute_90,code=sm_90 -o runs/v3/bench harness.cu runs/v3/solution.cu
+# GPU: one short job with everything you want to measure for this candidate
+gpurun submit -g 1 -t 0.05 -p "v3: correctness + benchmark" -- sh -c 'cd runs/v3 && ./bench > out.txt 2>&1'
+# CPU, while v3 is queued or running: write v4 (do not edit runs/v3)
+...
+gpurun job J17 --wait 600; cat runs/v3/out.txt            # result of v3, then decide what v5 tries
+```
+- Don't know the GPU architecture? Ask once: `gpurun submit -g 1 -t 0.02 -- nvidia-smi
+  --query-gpu=name,compute_cap --format=csv`, then compile for it (`-arch=native` needs a GPU).
+- Build scripts that compile *and* run (e.g. `build.sh`): run the compile part in your sandbox and submit
+  only the run.
+- One job per candidate with all its checks beats many tiny jobs: each job costs about a second to
+  start, plus any wait in the queue.
+- Keep at most one or two jobs in flight, and ask for honest times: short requests start sooner because
+  they fit into gaps the scheduler can see, and a job is stopped when it exceeds its time.
 
 ### 6.1 Quick GPU test (one shot)
 ```bash

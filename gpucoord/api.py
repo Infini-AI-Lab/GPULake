@@ -90,6 +90,25 @@ async def post_job(request):
     return _json(c.annotate(p, v))
 
 
+async def submit_job(request):
+    c, p, b = request.app[COORD], await principal(request), await _body(request)
+    env = b.get("env")
+    if env is not None and not isinstance(env, dict):
+        raise ApiError(400, "env must be an object")
+    for k in ("gpus", "hours", "argv"):
+        if k not in b:
+            raise ApiError(400, f"missing {k!r}")
+    v = await c.submit(p, int(b["gpus"]), float(b["hours"]), b["argv"], purpose=str(b.get("purpose", "")),
+                       cwd=b.get("cwd"), env=env, user=b.get("user"), snapshot=b.get("snapshot"))
+    return _json(c.annotate(p, v))
+
+
+async def list_jobs(request):
+    c, p = request.app[COORD], await principal(request)
+    st = c.status(p)
+    return _json(c.annotate(p, {"jobs": st["jobs"]}))
+
+
 async def get_job(request):
     c, p = request.app[COORD], await principal(request)
     return _json(c.annotate(p, await c.wait_job(p, request.match_info["jid"], float(request.query.get("wait_s", 0)))))
@@ -133,7 +152,7 @@ async def job_logs(request):
                 pos += len(data)
                 continue
             st = c.store.job(jid)["state"]
-            if st not in ("starting", "running") and not c.runner.following(jid):
+            if st not in ("queued", "starting", "running") and not c.runner.following(jid):
                 data = _read_from(path, pos, 64 << 20)
                 if data:
                     await resp.write(data)
@@ -188,6 +207,8 @@ def agent_app(c: Coordinator) -> web.Application:
         web.post("/v1/leases/{lid}/release", release_lease),
         web.post("/v1/leases/{lid}/jobs", post_job),
         web.get("/v1/status", get_status),
+        web.post("/v1/jobs", submit_job),
+        web.get("/v1/jobs", list_jobs),
         web.get("/v1/jobs/{jid}", get_job),
         web.get("/v1/jobs/{jid}/logs", job_logs),
         web.post("/v1/jobs/{jid}/stop", stop_job),
@@ -263,6 +284,21 @@ async def a_leases(request):
                   "charged_gpu_hours": round(sum(l.get("charged_gpu_hours", 0) for l in leases), 4)})
 
 
+async def a_report(request):
+    """?since=1h (default) or ?from=&to= (unix seconds or ISO), optional ?user="""
+    c, q = request.app[COORD], request.query
+    from datetime import datetime
+
+    def ts(v):
+        try:
+            return float(v)
+        except ValueError:
+            return datetime.fromisoformat(v).timestamp()
+    t1 = ts(q["to"]) if "to" in q else c.clock()
+    t0 = ts(q["from"]) if "from" in q else t1 - parse_duration(q.get("since", "1h"))
+    return _json(c.report(t0, t1, q.get("user")))
+
+
 async def a_reload(request):
     c = request.app[COORD]
     cfg = load_config(c.cfg.get("_path"))
@@ -276,6 +312,7 @@ def admin_app(c: Coordinator) -> web.Application:
     app[COORD] = c
     app.add_routes([
         web.get("/admin/status", a_status),
+        web.get("/admin/report", a_report),
         web.post("/admin/pool", a_pool),
         web.post("/admin/leases/{lid}/revoke", a_revoke_lease),
         web.post("/admin/tokens", a_token_create),

@@ -91,7 +91,28 @@ gpurun --detach L3 -- python -m sglang.launch_server --port 30000   # then curl 
 gpurun logs -f J7 ; gpurun stop J7
 gpurun extend L3 0.5 ; gpurun release L3 ; gpurun status
 gpurun batch -g 1 -t 0.25 -p "unit tests" -- pytest tests/gpu   # request+wait+run+release
+gpurun submit -g 1 -t 0.05 -p "bench v3" -- ./runs/v3/bench      # queue a job, return at once (J9)
+gpurun job J9 --wait 600 ; gpurun logs J9                      # its exit code / output; gpurun jobs
 ```
+
+**Sharing a GPU between many agents: `gpurun submit`.** An agent iterating on GPU code (write, compile,
+benchmark, repeat) needs the GPU only while a benchmark runs, a small share of its time. A lease held for
+the whole session blocks everyone else while the agent thinks. A *submitted job* holds the GPU only while it
+runs:
+* `gpurun submit` (MCP `gpu_submit`) returns a `job_id` at once; the job is `queued` until GPUs are free,
+  then starts by itself and ends its lease when it exits. No claim and no release are needed; the agent's
+  next call carries a notice `J9 (…) exited with exit code 0, ran 12s`.
+* The agent keeps working meanwhile (preparing the next candidate), then collects the result with
+  `gpurun job J9 --wait N` (exits with the job's exit code) or `gpu_logs(job_id, wait_s)`.
+* `-t` is the job's time limit. Short honest limits start sooner (backfill) and are enforced like lease hours.
+* With `--snapshot` the sandbox is captured **at submit time**, so the job runs the code the agent had
+  then, even if it keeps editing. Without it the job reads the shared workspace when it starts.
+* The job's environment (it may hold secrets) stays in the coordinator's memory and is never written to
+  its database. After a coordinator restart, a still-queued job gets the sandbox's own environment.
+* `gpurun stop J9` cancels a queued job. Policy limits apply as for leases (a submission is a lease
+  request; `max_pending_requests` caps how many an agent queues).
+
+`experiments/timeshare/` measures the effect with emulated and real agents sharing one GPU.
 
 * While a foreground job's output streams, `gpurun` checks its lease every 20 s. When the lease
   nears expiry it prints a warning to stderr at 10, 5, 2, 1 and 0.5 minutes left, e.g.
@@ -112,7 +133,7 @@ gpurun batch -g 1 -t 0.25 -p "unit tests" -- pytest tests/gpu   # request+wait+r
 
 **MCP** at `$GPU_COORD_URL/mcp`, with `Authorization: Bearer $GPU_COORD_TOKEN`.
 Tools: `gpu_request`, `gpu_wait`, `gpu_extend`, `gpu_release`, `gpu_status`,
-`gpu_run`, `gpu_logs` and `gpu_stop`. The server's MCP `instructions` explain the workflow to the agent.
+`gpu_run`, `gpu_submit`, `gpu_logs` and `gpu_stop`. The server's MCP `instructions` explain the workflow to the agent.
 
 ```bash
 claude mcp add --transport http gpu "$GPU_COORD_URL/mcp" --header "Authorization: Bearer $GPU_COORD_TOKEN"
@@ -224,7 +245,13 @@ gpuctl revoke L12 --reason "maintenance"
 gpuctl token create --user alice --agent a1 [--container NAME | --host] [--ttl 7d] [-q]
 gpuctl token revoke --agent a1 ; gpuctl token list
 gpuctl reload                       # re-read the policy section
+gpuctl report --since 2h [--user U] # per GPU: % held by leases / running jobs / held but idle, SM util;
+                                    # per agent: leases, jobs, GPU-s held vs used, queue waits
 ```
+
+`gpuctl report` uses the jobs and leases ledger plus SM-utilization samples of every pool GPU, taken
+every `server.sample_every` (default 5 s, kept `server.sample_keep`, default 3 d). "Held but idle" is time a
+lease kept a GPU from everyone else while none of its jobs ran.
 
 ## Tests
 
