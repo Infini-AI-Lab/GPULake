@@ -3,7 +3,8 @@
 For each pool GPU, three nested measures of the window:
 - held:   a lease had the GPU (nobody else could get it);
 - job:    a job container was running on it (the lease was not idle);
-- active: NVML saw a kernel running (mean SM utilization, from periodic samples).
+- active: NVML saw a kernel running (mean SM utilization while one of our leases held the GPU, from
+  periodic samples); outside: share of samples where no lease held it but something ran on it (other users).
 held - job is time lost to agents holding GPUs while they think, edit or compile.
 Per agent: queue waits, GPU time held vs time its jobs ran.
 """
@@ -55,14 +56,16 @@ def usage_report(store, pool_uuids: dict[str, int], t0: float, t1: float, user: 
         held = [(l["granted"], l["ended"] or t1) for l in leases if u in l["gpu_uuids"]]
         run = [((j.get("started") or j["created"]), j["ended"] or t1) for j in jobs
                if u in lease_by_id[j["lease_id"]]["gpu_uuids"]]
-        samples = store.q("SELECT util FROM gpu_samples WHERE uuid=? AND t>=? AND t<=?", u, t0, t1)
-        utils = [r["util"] for r in samples]
+        samples = store.q("SELECT util, mem_mib, lease_id FROM gpu_samples WHERE uuid=? AND t>=? AND t<=?", u, t0, t1)
+        utils = [r["util"] for r in samples if r["lease_id"] is not None and r["util"] is not None]  # while leased
+        outside = [r for r in samples if r["lease_id"] is None and (r["util"] or 0) > 0]
         held_s, job_s = _union(held, t0, t1), _union(run, t0, t1)
         gpus.append({"gpu": idx, "uuid": u, "held_pct": _pct(held_s, span), "job_pct": _pct(job_s, span),
                      "idle_held_pct": _pct(max(held_s - job_s, 0), span),
                      "sm_util_mean": round(statistics.mean(utils), 1) if utils else None,
                      "sm_active_pct": _pct(sum(1 for x in utils if x > 0), len(utils)) if utils else None,
-                     "samples": len(utils)})
+                     "outside_pct": _pct(len(outside), len(samples)) if samples else None,
+                     "samples": len(samples)})
     agents: dict[str, dict] = {}
     for l in leases:
         a = agents.setdefault(f"{l['user']}/{l['agent']}", {"leases": 0, "submitted_jobs": 0, "jobs": 0,
@@ -91,7 +94,7 @@ def usage_report(store, pool_uuids: dict[str, int], t0: float, t1: float, user: 
     utils = [g["sm_util_mean"] for g in gpus if g["sm_util_mean"] is not None]
     return {"window": {"from": t0, "to": t1, "seconds": round(span, 1)}, "user": user,
             "pool": {"gpus": n, "held_pct": tot("held_pct"), "job_pct": tot("job_pct"),
-                     "idle_held_pct": tot("idle_held_pct"),
+                     "idle_held_pct": tot("idle_held_pct"), "outside_pct": tot("outside_pct"),
                      "sm_util_mean": round(statistics.mean(utils), 1) if utils else None,
                      "queue_wait_s": _stats(all_waits)},
             "gpus": gpus, "agents": out_agents}
@@ -104,12 +107,13 @@ def format_report(r: dict) -> str:
     q = p["queue_wait_s"]
     lines = [f"window {f(w['from'])} .. {f(w['to'])} ({w['seconds'] / 60:.1f} min)" + (f", user {r['user']}" if r["user"] else ""),
              f"pool {p['gpus']} GPU(s): held {p['held_pct']}%  running jobs {p['job_pct']}%  "
-             f"held but idle {p['idle_held_pct']}%  SM util {p['sm_util_mean']}%  "
+             f"held but idle {p['idle_held_pct']}%  SM util while leased {p['sm_util_mean']}%  "
+             f"busy outside gpucoord {p['outside_pct']}%  "
              + (f"queue wait mean {q['mean']}s p90 {q['p90']}s max {q['max']}s (n={q['n']})" if q["n"] else "no requests"),
-             "", f"{'gpu':>4} {'held%':>6} {'job%':>6} {'idle%':>6} {'util%':>6} {'active%':>8}"]
+             "", f"{'gpu':>4} {'held%':>6} {'job%':>6} {'idle%':>6} {'util%':>6} {'active%':>8} {'outside%':>9}"]
     for g in r["gpus"]:
         lines.append(f"{g['gpu']:>4} {g['held_pct']!s:>6} {g['job_pct']!s:>6} {g['idle_held_pct']!s:>6} "
-                     f"{g['sm_util_mean']!s:>6} {g['sm_active_pct']!s:>8}")
+                     f"{g['sm_util_mean']!s:>6} {g['sm_active_pct']!s:>8} {g['outside_pct']!s:>9}")
     if r["agents"]:
         lines += ["", f"{'agent':<44} {'leases':>6} {'jobs':>5} {'held GPU-s':>10} {'job GPU-s':>9} {'used%':>6} {'wait mean/max s':>16}"]
         for k, a in r["agents"].items():

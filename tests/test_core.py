@@ -837,7 +837,8 @@ async def test_usage_report_held_vs_job_vs_util():
     assert g["held_pct"] == pytest.approx(100 * 140 / 200, abs=1)   # 110 s hold + 30 s submitted
     assert g["job_pct"] == pytest.approx(100 * 70 / 200, abs=1)     # 40 + 30 s of jobs
     assert g["idle_held_pct"] == pytest.approx(100 * 70 / 200, abs=1)
-    assert g["sm_util_mean"] == pytest.approx((40 * 90 + 30 * 50) / 190, abs=2)
+    assert g["sm_util_mean"] == pytest.approx((40 * 90 + 30 * 50) / 130, abs=0.5)  # samples while leased (130)
+    assert g["outside_pct"] == 0
     a1, a2 = r["agents"]["alice/a1"], r["agents"]["alice/a2"]
     assert a1["held_gpu_s"] == pytest.approx(110) and a1["job_gpu_s"] == pytest.approx(40)
     assert a2["submitted_jobs"] == 1 and a2["used_pct_of_held"] == pytest.approx(100)
