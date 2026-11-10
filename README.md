@@ -162,11 +162,27 @@ lease nears expiry, `warnings` say so.
   * Removal drains by default: the GPU leaves the pool when its lease ends. `--now`
     revokes that lease instead.
   * Requests bigger than the pool are denied immediately.
-* **Foreign use:** a pool GPU that isn't leased but has processes or memory in use
+* **Foreign use, before a grant:** a pool GPU that isn't leased but has processes or memory in use
   (someone working outside the coordinator) is skipped. It becomes allocatable again
   after `settle` idle seconds.
-* **Idle reclaim:** a granted lease with no running jobs and no GPU activity for
-  `idle_reclaim` is ended.
+* **Foreign use on a leased GPU:** each tick, every process on a granted lease's GPUs is attributed via
+  NVML (pid) → `/proc/<pid>/cgroup` (container) → the job container's `gpucoord.lease` label.
+  * **Who counts as foreign:** anything that isn't one of the lease's own job containers, such as another
+    user's host process or another container.
+  * **What happens:** the coordinator never touches the foreign process. It:
+    * tells the agent once per episode (a notice on its next call; the lease view gets `foreign` and a
+      warning; `gpurun` prints it during a run);
+    * shows `SHARED` in `gpuctl status`;
+    * logs the event;
+    * adds the shared time to the lease's `contended_s`, which is kept on the ended lease and in usage
+      reports;
+    * makes the GPU wait out `settle` before it is granted again.
+  * **Charging is unchanged.**
+  * **Host-token (cooperative) leases are exempt:** the agent runs on the GPU directly, so its processes
+    can't be told from anyone else's.
+  * **NVML shows memory in use but no processes:** this counts as foreign use too.
+* **Idle reclaim:** a granted lease with no running jobs and no GPU activity of **its own** for
+  `idle_reclaim` is ended. Another user's process on its GPUs doesn't keep it alive.
 * **No agent can spend another agent's GPU-hours:**
   * Leases, jobs and budgets are keyed by `user/agent`. An agent can only see, run on,
     extend or release its own leases and jobs; any other ID returns 404.
@@ -249,5 +265,4 @@ are busy with other people's work.
 * Fair-share priority (decaying recent usage) and topology-aware placement.
   GPUs are currently picked in pool order.
 * Preemption and fractional GPUs (MPS / MIG).
-* Detecting foreign processes *on leased* GPUs.
 * Multiple GPU hosts.

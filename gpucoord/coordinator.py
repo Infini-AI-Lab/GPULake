@@ -85,7 +85,9 @@ class Coordinator:
         self.notify_before = parse_duration(cfg["runner"].get("notify_before", "5m"))
         self._ev = asyncio.Event()
         self.gpus: dict[str, object] = {}         # uuid -> GpuInfo (latest)
-        self.foreign_at: dict[str, float] = {}    # uuid -> last time seen busy outside any lease
+        self.foreign_at: dict[str, float] = {}    # uuid -> last time seen used by something not leased there
+        self._own_active: set[int] = set()        # granted leases whose own job processes are on their GPUs
+        self._contention_t: float | None = None
         self.released_at: dict[str, float] = {}   # uuid -> last lease end
         self.eta: dict[int, float] = {}
         self.attached: dict[int, int] = {}        # job id -> attached log followers
@@ -306,9 +308,9 @@ class Coordinator:
             return {"state": "denied", "reason": d.reason, "retry_at": iso(d.retry_at), "notes": d.notes,
                     "retryable": d.retryable,
                     "budgets": self.budgets(p)}
-        lid = self.store.x("INSERT INTO leases(user,agent,gpus,hours,purpose,state,priority,created,queued_at) "
-                           "VALUES(?,?,?,?,?,'queued',?,?,?)", p.user, p.agent, int(gpus), d.hours,
-                           (purpose or "")[:500], self.policy.priority(p.user, p.agent), now, now)
+        lid = self.store.x("INSERT INTO leases(user,agent,gpus,hours,purpose,state,priority,created,queued_at,"
+                           "sandbox) VALUES(?,?,?,?,?,'queued',?,?,?,?)", p.user, p.agent, int(gpus), d.hours,
+                           (purpose or "")[:500], self.policy.priority(p.user, p.agent), now, now, p.container)
         log.info("L%d requested by %s/%s: %d GPU x %.2fh (%s)", lid, p.user, p.agent, gpus, d.hours, purpose)
         self.schedule()
         v = self.lease_view(self.store.lease(lid))
@@ -429,6 +431,7 @@ class Coordinator:
     async def tick(self):
         now = self.clock()
         self.refresh_inventory()
+        await self._check_contention(now)
         running_by_lease: dict[int, int] = {}
         for j in self.store.jobs("state IN ('starting','running')"):
             running_by_lease[j["lease_id"]] = running_by_lease.get(j["lease_id"], 0) + 1
@@ -444,7 +447,8 @@ class Coordinator:
                 if now - l["assigned"] >= self.policy.claim_deadline:
                     self._missed_claim(l, now)
                 continue
-            if running_by_lease.get(l["id"]) or any(self._busy(u) for u in l["gpu_uuids"]):
+            # only the lease's own work counts: another user's process on its GPUs must not keep it alive
+            if running_by_lease.get(l["id"]) or l["id"] in self._own_active:
                 self.store.update_lease(l["id"], last_active=now)
                 l["last_active"] = now
             if now >= l["expires"] + self.policy.expiry_grace:
@@ -463,6 +467,72 @@ class Coordinator:
             if hasattr(self.runner, "prune_logs"):
                 self.runner.prune_logs()
         self.schedule()
+
+    async def _check_contention(self, now: float):
+        """Find processes on granted leases' GPUs that are not the lease's own jobs (other users, other
+        containers, host processes) and keep the per-lease contention record up to date."""
+        dt_ = 0.0 if self._contention_t is None else min(max(now - self._contention_t, 0.0), 60.0)
+        self._contention_t = now
+        leases = self.store.leases("state='granted'")
+        pids = sorted({pid for l in leases for u in l["gpu_uuids"]
+                       for pid, _ in getattr(self.gpus.get(u), "procs", [])})
+        try:
+            owner = await self.runner.attribute(pids) if pids else {}
+        except Exception as e:  # can't tell ours from theirs: better no verdict than a false alarm
+            log.warning("GPU process attribution failed: %s", e)
+            return
+        own_active = set()
+        for l in leases:
+            lid, found = l["id"], []
+            for u in l["gpu_uuids"]:
+                g = self.gpus.get(u)
+                if g is None:
+                    continue
+                if l["sandbox"] is None:
+                    # cooperative lease (host token): the agent runs on the GPU directly, so its processes
+                    # can't be told apart from anyone else's; all of them count as its own, except other
+                    # leases' job containers
+                    mine = [(p, m) for p, m in g.procs if owner.get(p) in (None, lid)]
+                else:
+                    mine = [(p, m) for p, m in g.procs if owner.get(p) == lid]
+                other = [(p, m) for p, m in g.procs if (p, m) not in mine]
+                if mine:
+                    own_active.add(lid)
+                if other:
+                    mem = sum(m for _, m in other if m > 0)
+                    if mem == 0:  # NVML did not report per-process memory
+                        mem = max(g.mem_used_mib - sum(m for _, m in mine if m > 0), 0)
+                    found.append({"gpu": g.index, "uuid": u, "processes": len(other), "mem_mib": mem})
+                elif not g.procs and g.mem_used_mib >= self.busy_mem and l["sandbox"] is not None:
+                    # memory in use but no process visible (e.g. one in a PID namespace NVML can't map)
+                    found.append({"gpu": g.index, "uuid": u, "processes": None, "mem_mib": g.mem_used_mib})
+            if found:
+                for f in found:
+                    self.foreign_at[f["uuid"]] = now  # after this lease, the GPU must settle before a re-grant
+                upd = {"foreign_json": json.dumps(found)}
+                if l["foreign_since"] is None:
+                    upd["foreign_since"] = now
+                    log.warning("L%d (%s/%s): GPU %s also used outside the lease (%s)", lid, l["user"], l["agent"],
+                                [f["gpu"] for f in found], ", ".join(f"{f['mem_mib']} MiB" for f in found))
+                else:
+                    upd["contended_s"] = l["contended_s"] + dt_
+                self.store.update_lease(lid, **upd)
+            elif l["foreign_since"] is not None:
+                self.store.update_lease(lid, foreign_since=None, foreign_json=None,
+                                        contended_s=l["contended_s"] + dt_)
+                log.info("L%d: GPUs no longer shared (%.0f s contended in total)", lid, l["contended_s"] + dt_)
+        self._own_active = own_active
+
+    @staticmethod
+    def _foreign_text(l: dict) -> str:
+        fs = json.loads(l["foreign_json"] or "[]")
+        parts = [f"GPU {f['gpu']} ({f['mem_mib'] / 1024:.1f} GB"
+                 + (f", {f['processes']} process{'es' if f['processes'] != 1 else ''}" if f["processes"] else "")
+                 + ")" for f in fs]
+        return (f"L{l['id']}: {', '.join(parts)} also in use by a process outside this lease (another user or "
+                f"container) since {iso(l['foreign_since'])}. Memory and timings on {'it' if len(fs) == 1 else 'them'} "
+                "may be affected. Keep going, or release the lease and request again (the coordinator will not "
+                "re-grant a GPU until it has been free for a while).")
 
     def _missed_claim(self, l: dict, now: float):
         missed = l["missed_claims"] + 1
@@ -670,6 +740,9 @@ class Coordinator:
                 v["warnings"].append(
                     f"lease expires in {max(left, 0)/60:.0f} min (hard stop {self.policy.expiry_grace/60:.0f} min "
                     "later): save your work, then gpu_extend or release")
+            if l["foreign_since"] is not None:
+                v["foreign"] = [dict(f, since=iso(l["foreign_since"])) for f in json.loads(l["foreign_json"] or "[]")]
+                v["warnings"].append(self._foreign_text(l))
             v["hint"] = (f"Run GPU commands with `gpurun L{l['id']} -- <cmd>` (or the gpu_run tool). "
                          f"Release with `gpurun release L{l['id']}` as soon as you are done.")
         if l["state"] == "queued" and l["missed_claims"]:
@@ -682,6 +755,8 @@ class Coordinator:
         if l["ended"] is not None:
             v["ended_at"] = iso(l["ended"])
             v["end_reason"] = l["end_reason"]
+        if l.get("contended_s"):
+            v["contended_s"] = round(l["contended_s"], 1)  # time its GPUs were shared with foreign processes
         return v
 
     def annotate(self, p: Principal, resp):
@@ -702,14 +777,19 @@ class Coordinator:
         for l in self.store.leases("user=? AND agent=? AND (state IN ('queued','granted') OR ended > ?)",
                                    p.user, p.agent, now - 7 * 86400):
             key = f"{l['state']}:{l['missed_claims']}"
-            if key == l["notified_key"]:
-                continue
-            if f"L{l['id']}" not in shown:
-                l = self._claim(l)
-                text = self._notice(l)
-                if text:
-                    notices.append(text)
-            self.store.update_lease(l["id"], notified_key=key)
+            if key != l["notified_key"]:
+                if f"L{l['id']}" not in shown:
+                    l = self._claim(l)
+                    text = self._notice(l)
+                    if text:
+                        notices.append(text)
+                self.store.update_lease(l["id"], notified_key=key)
+            # a new episode of foreign use on a granted lease's GPUs (the lease view carries it as a warning)
+            if (l["state"] == "granted" and l["claimed"] is not None and l["foreign_since"] is not None
+                    and l["foreign_notified"] != l["foreign_since"]):
+                if f"L{l['id']}" not in shown:
+                    notices.append(self._foreign_text(l))
+                self.store.update_lease(l["id"], foreign_notified=l["foreign_since"])
         if notices:
             resp = dict(resp, notices=notices)
         return resp
@@ -782,12 +862,16 @@ class Coordinator:
         lingering = self._lingering()
         gpus = []
         pool = {r["uuid"]: r for r in self.pool()}
+        shared = {f["uuid"]: dict(f, since=iso(l["foreign_since"]))
+                  for l in self.store.leases("state='granted' AND foreign_since IS NOT NULL")
+                  for f in json.loads(l["foreign_json"] or "[]")}
         for u, g in sorted(self.gpus.items(), key=lambda kv: kv[1].index):
             st = pool.get(u, {}).get("state", "unmanaged")
             gpus.append({"index": g.index, "uuid": u, "pool": st,
                          "lease": f"L{held[u]}" if u in held else None,
                          "lingering_job": f"J{lingering[u]}" if u in lingering else None,
                          "busy": self._busy(u), "mem_used_mib": g.mem_used_mib, "util": g.util,
+                         "foreign_on_lease": shared.get(u),
                          "allocatable": st == "active" and u not in held
                                         and self._allocatable(u, now, lingering)})
         return {"gpus": gpus, "summary": self.pool_summary(),

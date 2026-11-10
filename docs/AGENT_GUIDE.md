@@ -184,6 +184,7 @@ For a run longer than `wait_s`, you get `state: "running"` and a `job_id`; poll 
 | `denied`: `at most N GPUs held or queued at once` | Concurrency limit (yours, or your user's across agents) | Release a lease you no longer need. If `"retryable": true` and you hold nothing, other agents of your user hold the GPUs: retry in a minute, or `--retry-denied -w SECS` |
 | `hours clamped …` in `notes` | Asked for more than the per-lease max | Plan for the shorter time; extend later if allowed |
 | `warning: lease expires in N min` | Close to the hard stop | Save your work; `extend`, or finish and `release` |
+| `GPU N (X GB, …) also in use by a process outside this lease` (notice, lease `warnings`, `foreign`) | Another user or container is running on your GPU. The coordinator can't stop it. | Memory is shared and timings are noisy. For correctness tests, keep going (retry on OOM). For benchmarks, don't trust the numbers: release and request again later. The coordinator won't re-grant that GPU until it has been free for a while. Mention it in your report. |
 | `extend` refused: `request(s) are waiting` | Others are queued | Finish, release, request again |
 | job exit **143** or **137** right at the lease's end | Killed at expiry | Ask for more time next time; checkpoint with `--notify-signal` |
 | `cwd … is not on a volume/bind mount` | The job can't see files there | Work under the mounted workspace (e.g. `/work`) |

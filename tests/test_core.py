@@ -546,3 +546,108 @@ async def test_denials_say_whether_they_clear_by_themselves():
     c3, *_ = make({"policy": {"defaults": {"budgets": [{"gpu_hours": 0.5, "window": "8h"}]}}})
     d = c3.request(P(), 1, 1, "")                   # bigger than the whole budget
     assert d["state"] == "denied" and d["retryable"] is False
+
+
+# ---------------------------------------------------------------- foreign processes on leased GPUs
+def SB(agent="a1"):
+    return P(agent, container=f"sb-{agent}")
+
+
+async def test_foreign_process_on_leased_gpu_is_reported_once_per_episode():
+    c, clock, inv, runner = make()
+    p = SB()
+    v = c.annotate(p, c.request(p, 1, 1, "bench"))      # as the API does: the agent has seen the grant
+    lid, u = int(v["lease_id"][1:]), v["gpu_uuids"][0]
+    runner.pid_lease[100] = lid
+    inv.set_procs(u, [(100, 2000)])                      # our own job: no warning
+    await c.tick()
+    assert "notices" not in c.annotate(p, {})
+    inv.set_procs(u, [(100, 2000), (777, 3600)])         # someone else's process shows up
+    clock.advance(5)
+    await c.tick()
+    n = c.annotate(p, {})["notices"]
+    assert len(n) == 1 and f"GPU {inv.state[u].index} (3.5 GB, 1 process)" in n[0] and "outside this lease" in n[0]
+    assert "notices" not in c.annotate(p, {})            # told once per episode
+    view = c.lease_view(c.store.lease(lid))
+    assert view["foreign"][0]["mem_mib"] == 3600 and any("outside this lease" in w for w in view["warnings"])
+    st = c.admin_status()
+    assert [g["foreign_on_lease"]["mem_mib"] for g in st["gpus"] if g["uuid"] == u] == [3600]
+    for _ in range(4):
+        clock.advance(10)
+        await c.tick()
+    assert c.store.lease(lid)["contended_s"] == pytest.approx(40)
+    inv.set_procs(u, [(100, 2000)])                      # it goes away: episode closed
+    clock.advance(10)
+    await c.tick()
+    l = c.store.lease(lid)
+    assert l["foreign_since"] is None and l["contended_s"] == pytest.approx(50)
+    assert "foreign" not in c.lease_view(l) and c.lease_view(l)["contended_s"] == 50
+    inv.set_procs(u, [(100, 2000), (888, 500)])          # a new episode is reported again
+    clock.advance(10)
+    await c.tick()
+    assert len(c.annotate(p, {})["notices"]) == 1
+    r = c.release(p, v["lease_id"])
+    assert r["contended_s"] == pytest.approx(50)         # kept on the ended lease (usage reports)
+
+
+async def test_foreign_process_does_not_keep_an_idle_lease_alive():
+    c, clock, inv, runner = make()
+    a, b = SB("a"), SB("b")
+    la, lb = c.request(a, 1, 2, ""), c.request(b, 1, 2, "")
+    runner.pid_lease[100] = int(lb["lease_id"][1:])
+    inv.set_procs(la["gpu_uuids"][0], [(777, 3600)])     # only a foreign process on a's GPU
+    inv.set_procs(lb["gpu_uuids"][0], [(100, 2000)])     # b's own job process
+    for _ in range(9):
+        clock.advance(120)
+        await c.tick()
+    assert c.store.lease(int(la["lease_id"][1:]))["state"] == "reclaimed"
+    assert c.store.lease(int(lb["lease_id"][1:]))["state"] == "granted"
+
+
+async def test_contended_gpu_settles_before_regrant():
+    c, clock, inv, runner = make(pool=(0,))
+    p = SB()
+    v = c.request(p, 1, 1, "")
+    u = v["gpu_uuids"][0]
+    inv.set_procs(u, [(777, 3600)])
+    await c.tick()
+    inv.set_procs(u, [])                                 # foreign process gone, lease released
+    c.release(p, v["lease_id"])
+    clock.advance(1)
+    await c.tick()
+    q = c.request(SB("a2"), 1, 1, "")
+    assert q["state"] == "queued"                        # the GPU must be free for `settle` (60 s) first
+    clock.advance(61)
+    await c.tick()
+    assert c.store.lease(int(q["lease_id"][1:]))["state"] == "granted"
+
+
+async def test_contention_memory_fallback_and_attribution_failure():
+    c, clock, inv, runner = make()
+    p = SB()
+    v = c.request(p, 1, 1, "")
+    lid, u = int(v["lease_id"][1:]), v["gpu_uuids"][0]
+    inv.set_procs(u, [(777, -1)], extra_mem_mib=5000)    # NVML gives no per-process memory
+    await c.tick()
+    assert json.loads(c.store.lease(lid)["foreign_json"])[0]["mem_mib"] == 5000
+    inv.set_procs(u, [])
+    clock.advance(5)
+    await c.tick()
+
+    async def broken(pids):
+        raise RuntimeError("docker down")
+    runner.attribute = broken                            # can't tell ours from theirs: no false alarm
+    inv.set_procs(u, [(100, 2000)])
+    clock.advance(5)
+    await c.tick()
+    assert c.store.lease(lid)["foreign_since"] is None
+
+
+async def test_cooperative_lease_keeps_counting_all_gpu_use_as_its_own():
+    c, clock, inv, runner = make()
+    p = P()                                              # host token: no sandbox
+    v = c.annotate(p, c.request(p, 1, 1, ""))
+    inv.set_procs(v["gpu_uuids"][0], [(555, 3000)])      # its own process, run directly on the GPU
+    await c.tick()
+    assert c.store.lease(int(v["lease_id"][1:]))["foreign_since"] is None
+    assert "notices" not in c.annotate(p, {})

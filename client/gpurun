@@ -137,9 +137,11 @@ THRESHOLDS = (60, 30, 20, 10, 5, 2, 1, 0.5)  # minutes left at which a warning i
 
 
 def watch_lease(lease, stop):
-    """Background thread: print lease-expiry warnings to stderr while a job's output streams."""
+    """Background thread: print lease-expiry warnings, and foreign use of the lease's GPUs (another
+    user's process on them), to stderr while a job's output streams."""
     interval = float(os.environ.get("GPURUN_WATCH_INTERVAL", "20"))
     announced = None
+    foreign_seen = None
     delay = 0
     while not stop.wait(delay):
         delay = interval
@@ -153,17 +155,27 @@ def watch_lease(lease, stop):
                                  % (lease, v["state"], v.get("end_reason")))
                 sys.stderr.flush()
             return
+        foreign = v.get("foreign")
+        since = foreign[0].get("since") if foreign else None
+        warnings = v.get("warnings") or []
+        if since and since != foreign_seen:  # once per episode
+            for w in warnings:
+                if "outside this lease" in w:
+                    sys.stderr.write("gpurun: warning: %s\n" % w)
+            sys.stderr.flush()
+        foreign_seen = since
+        warnings = [w for w in warnings if "outside this lease" not in w]
         mins = v.get("minutes_left")
         if mins is None:
             continue
         if announced is not None and mins > announced:  # lease was extended
             announced = None
-        if not v.get("warnings"):
+        if not warnings:
             continue
         level = min([t for t in THRESHOLDS if t >= mins] or [mins])
         if announced is None or level < announced:
             announced = level
-            for w in v["warnings"]:
+            for w in warnings:
                 sys.stderr.write("gpurun: warning: %s (`gpurun extend %s <hours>` to extend)\n" % (w, lease))
             sys.stderr.flush()
 

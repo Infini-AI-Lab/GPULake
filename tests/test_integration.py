@@ -419,3 +419,53 @@ def test_retry_denied_waits_for_own_leases(env):
     ex("gpurun", "release", g["lease_id"])
     wait_for(lambda: not sh("docker", "ps", "-q", "--filter", f"label=gpucoord.sandbox={SB}").stdout.strip(), 60)
     assert j["job_id"]
+
+
+def test_foreign_process_on_leased_gpu(env):
+    """A real CUDA context from an unrelated container on a leased GPU is reported to the agent and
+    to admins; the lease's own CUDA job is not."""
+    shutil.copy(os.path.join(ROOT, "tests/cuda_ctx.py"), os.path.join(env["ws"], "cuda_ctx.py"))
+    v = jout(ex("gpurun", "request", "1", "0.1", "-p", "contention test", "-w", "60"))
+    assert v["state"] == "granted", v
+    lease, uuid = v["lease_id"], v["gpu_uuids"][0]
+
+    def view():
+        return next(l for l in jout(ex("gpurun", "status"))["leases"] if l["lease_id"] == lease)
+
+    def nforeign():  # via admin status, which (unlike the agent's own calls) doesn't count as "agent told"
+        adm = json.loads(sh(*env["gpuctl"], "--json", "status").stdout)
+        f = next(g for g in adm["gpus"] if g["uuid"] == uuid)["foreign_on_lease"]
+        return (f or {}).get("processes") or 0
+
+    base = nforeign()  # other users' processes on this GPU, if any (respect_foreign is off in tests)
+    j = jout(ex("gpurun", "--detach", lease, "--", "python3", "/work/cuda_ctx.py", "120"))["job_id"]
+    wait_for(lambda: "context ready" in ex("gpurun", "logs", j).stdout, 60)
+    time.sleep(4)                                   # a few ticks with our own context on the GPU
+    assert nforeign() == base, view()               # own job: not foreign
+    fname = "gpucoord-it-foreign"
+    sh("docker", "rm", "-f", fname, check=False)
+    sh("docker", "run", "-d", "--rm", "--name", fname, "--gpus", f"device={uuid}",
+       "-v", f"{ROOT}/tests/cuda_ctx.py:/c.py:ro", IMAGE, "python3", "/c.py", "120")
+    try:
+        wait_for(lambda: nforeign() == base + 1, 60)
+        # the agent is told on its next call of any kind (here: a job view, which doesn't show the lease)
+        r = ex("python3", "-c", "import json,os,urllib.request as u;"
+               "q=u.Request(os.environ['GPU_COORD_URL']+'/v1/jobs/" + j + "',"
+               "headers={'Authorization':'Bearer '+os.environ['GPU_COORD_TOKEN']});"
+               "print(json.dumps(json.load(u.urlopen(q))))")
+        notices = json.loads(r.stdout).get("notices") or []
+        if base == 0:
+            assert any("outside this lease" in n for n in notices), (r.stdout, r.stderr)
+        vw = view()                                 # and the lease view carries it as a warning
+        assert vw["foreign"][0]["gpu"] is not None and any("outside this lease" in w for w in vw["warnings"])
+        adm = json.loads(sh(*env["gpuctl"], "--json", "status").stdout)
+        g = next(g for g in adm["gpus"] if g["uuid"] == uuid)
+        assert g["foreign_on_lease"] and g["foreign_on_lease"]["mem_mib"] > 0, g
+    finally:
+        sh("docker", "rm", "-f", fname, check=False)
+    wait_for(lambda: nforeign() == base, 60)
+    if base == 0:
+        v2 = view()
+        assert "foreign" not in v2 and v2.get("contended_s", 0) > 0, v2
+    r = jout(ex("gpurun", "release", lease))
+    assert r["state"] == "released"

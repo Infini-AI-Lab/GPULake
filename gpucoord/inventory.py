@@ -13,6 +13,7 @@ class GpuInfo:
     mem_total_mib: int = 0
     util: int = 0
     pids: list[int] = field(default_factory=list)
+    procs: list[tuple[int, int]] = field(default_factory=list)  # (pid, used MiB; -1 if NVML doesn't say)
 
 
 class NvmlInventory:
@@ -35,13 +36,16 @@ class NvmlInventory:
                 util = nv.nvmlDeviceGetUtilizationRates(h).gpu
             except nv.NVMLError:
                 util = 0
-            pids = []
+            procs: dict[int, int] = {}
             for fn in (nv.nvmlDeviceGetComputeRunningProcesses, nv.nvmlDeviceGetGraphicsRunningProcesses):
                 try:
-                    pids += [p.pid for p in fn(h)]
+                    for p in fn(h):
+                        used = p.usedGpuMemory
+                        procs[p.pid] = max(procs.get(p.pid, -1), used // 2**20 if isinstance(used, int) else -1)
                 except nv.NVMLError:
                     pass
-            out.append(GpuInfo(uuid, i, name, mem.used // 2**20, mem.total // 2**20, util, sorted(set(pids))))
+            out.append(GpuInfo(uuid, i, name, mem.used // 2**20, mem.total // 2**20, util, sorted(procs),
+                               sorted(procs.items())))
         return out
 
 
@@ -53,9 +57,13 @@ class FakeInventory:
         return list(self.state.values())
 
     def set_busy(self, uuid: str, busy: bool = True):
+        self.set_procs(uuid, [(4242, 4096)] if busy else [])
+
+    def set_procs(self, uuid: str, procs: list[tuple[int, int]], extra_mem_mib: int = 0):
         g = self.state[uuid]
-        g.pids = [4242] if busy else []
-        g.mem_used_mib = 4096 if busy else 0
+        g.procs = sorted(procs)
+        g.pids = sorted(p for p, _ in procs)
+        g.mem_used_mib = sum(max(m, 0) for _, m in procs) + extra_mem_mib
 
 
 def resolve(gpus: list[GpuInfo], spec) -> GpuInfo:

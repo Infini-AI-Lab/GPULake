@@ -119,6 +119,8 @@ policy:
   - verifiers retry automatically (`--retry-denied`);
   - size the user limit to the job to avoid denials.
 - **Budgets.** Rolling budgets apply per trial (agent pattern) and per job (user).
+- **Contention.** Leases also carry `contended_s`: the seconds their GPUs were shared with a process
+  outside the lease, e.g. another user's job. Treat timing-sensitive results from such trials with care.
 - **Usage.** `gpucoord_usage.json` in each trial directory has the charged GPU-hours, for reporting cost
   per trial.
 

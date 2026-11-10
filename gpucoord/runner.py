@@ -14,8 +14,21 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field
+
+_CID = re.compile(r"(?:docker-|/docker/)([0-9a-f]{64})")
+
+
+def container_of_pid(pid: int) -> str | None:
+    """Docker container id a host process runs in (from its cgroup), or None for a host process."""
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            m = _CID.search(f.read())
+    except OSError:
+        return None
+    return m.group(1) if m else None
 
 log = logging.getLogger("gpucoord.runner")
 
@@ -102,6 +115,27 @@ class DockerRunner:
         self._ip_map_t = 0.0
         self._tasks: dict[int, asyncio.Task] = {}
         self._followers: dict[int, asyncio.subprocess.Process] = {}
+        self._cid_lease: dict[str, int | None] = {}  # container id -> our lease id (None: not one of our jobs)
+
+    # ------------------------------------------------------------- GPU process attribution
+    async def attribute(self, pids: list[int]) -> dict[int, int | None]:
+        """pid -> id of the lease whose job container runs it; None for anything else (host processes,
+        other users' containers, other coordinator instances)."""
+        cids = {pid: container_of_pid(pid) for pid in pids}
+        unknown = sorted({c for c in cids.values() if c and c not in self._cid_lease})
+        if unknown:
+            rc, out, _ = await sh("docker", "inspect", "--type", "container", "-f",
+                                  '{{.Id}} {{index .Config.Labels "gpucoord.instance"}} '
+                                  '{{index .Config.Labels "gpucoord.lease"}}', *unknown)
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) == 3 and parts[1] == self.instance and parts[2].isdigit():
+                    self._cid_lease[parts[0]] = int(parts[2])
+            for c in unknown:
+                self._cid_lease.setdefault(c, None)
+            if len(self._cid_lease) > 4096:
+                self._cid_lease.clear()
+        return {pid: (self._cid_lease.get(c) if c else None) for pid, c in cids.items()}
 
     # ------------------------------------------------------------- sandboxes
     async def inspect(self, ref: str) -> Sandbox | None:
@@ -253,6 +287,7 @@ class FakeRunner:
         self.stuck = False  # stop() does not kill the job (e.g. process stuck in the kernel)
         self.attach_grace = 15
         self.sandboxes: dict[str, Sandbox] = {}
+        self.pid_lease: dict[int, int] = {}  # tests: GPU pid -> lease whose job runs it
 
     async def inspect(self, ref):
         return self.sandboxes.get(ref)
@@ -288,6 +323,9 @@ class FakeRunner:
         for jid, n in list(self.running.items()):
             if n == name:
                 self.finish(jid, 137)
+
+    async def attribute(self, pids):
+        return {p: self.pid_lease.get(p) for p in pids}
 
     async def list_job_containers(self):
         return {j: (n, True) for j, n in self.running.items()}

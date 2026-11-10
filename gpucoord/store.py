@@ -46,6 +46,12 @@ class Store:
         self._add_column("leases", "missed_claims", "INTEGER NOT NULL DEFAULT 0")
         self._add_column("leases", "queued_at", "REAL", "UPDATE leases SET queued_at=created")
         self._add_column("leases", "notified_key", "TEXT", "UPDATE leases SET notified_key=state || ':0'")
+        # foreign processes on a granted lease's GPUs (other users, other containers)
+        self._add_column("leases", "foreign_since", "REAL")       # start of the current episode, NULL if none
+        self._add_column("leases", "foreign_json", "TEXT")        # per-GPU details of the current episode
+        self._add_column("leases", "foreign_notified", "REAL")    # foreign_since the agent was last told about
+        self._add_column("leases", "contended_s", "REAL NOT NULL DEFAULT 0")  # total seconds shared
+        self._add_column("leases", "sandbox", "TEXT")  # requesting sandbox container; NULL = host token (cooperative)
 
     def _add_column(self, table: str, col: str, decl: str, backfill: str | None = None):
         if col not in {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}:

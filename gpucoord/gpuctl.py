@@ -44,6 +44,9 @@ def print_status(s):
     print(f"{'idx':>3}  {'pool':9} {'lease':6} {'alloc':5} {'mem MiB':>8} {'util':>4}  uuid")
     for g in s["gpus"]:
         note = f"  (blocked: {g['lingering_job']} still stopping)" if g.get("lingering_job") else ""
+        f = g.get("foreign_on_lease")
+        if f:
+            note += f"  (SHARED: {f['mem_mib']} MiB used outside {g['lease']} since {f['since']})"
         print(f"{g['index']:>3}  {g['pool']:9} {g['lease'] or '-':6} {'yes' if g['allocatable'] else '-':5} "
               f"{g['mem_used_mib']:>8} {g['util']:>3}%  {g['uuid']}{note}")
     if s["leases"]:
@@ -51,6 +54,10 @@ def print_status(s):
         for l in s["leases"]:
             extra = (f"gpus={l.get('gpu_indices')} left={l.get('minutes_left')}m" if l["state"] == "granted"
                      else f"pos={l.get('queue_position')} eta={l.get('eta')}")
+            if l.get("foreign"):
+                extra += f" SHARED(gpu {','.join(str(f['gpu']) for f in l['foreign'])})"
+            if l.get("contended_s"):
+                extra += f" contended={l['contended_s']:.0f}s"
             print(f"  {l['lease_id']:6} {l['state']:8} {l['agent']:30} {l['gpus']}x{l['hours']}h  {extra}  "
                   f"{(l.get('purpose') or '')[:40]}")
     if s["jobs"]:
