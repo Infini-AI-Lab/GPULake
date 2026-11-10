@@ -1,0 +1,86 @@
+"""gpu-coordinatord entry point."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+
+from aiohttp import web
+
+from .api import admin_app, agent_app
+from .config import ensure_dirs, load_config
+from .coordinator import Coordinator
+from .store import Store
+
+log = logging.getLogger("gpucoord")
+
+
+async def serve(cfg: dict, inventory=None, runner=None):
+    from .inventory import NvmlInventory
+    from .runner import DockerRunner
+
+    ensure_dirs(cfg)
+    store = Store(cfg["server"]["db"])
+    holder = {}
+    runner = runner or DockerRunner(cfg["runner"], cfg["server"]["log_dir"],
+                                    on_exit=lambda *a: holder["c"].on_job_exit(*a),
+                                    instance=cfg["server"]["instance"])
+    coord = Coordinator(cfg, store, inventory or NvmlInventory(), runner)
+    holder["c"] = coord
+
+    runners = []
+    ar = web.AppRunner(agent_app(coord), access_log=None)
+    await ar.setup()
+    runners.append(ar)
+    bound = 0
+    for addr in cfg["server"]["listen"]:
+        host, port = addr.rsplit(":", 1)
+        try:
+            await web.TCPSite(ar, host, int(port)).start()
+            bound += 1
+            log.info("agent API listening on http://%s", addr)
+        except OSError as e:
+            log.warning("cannot listen on %s: %s", addr, e)
+    if not bound:
+        raise SystemExit("could not bind any agent API address")
+
+    sock = cfg["server"]["admin_socket"]
+    if len(sock.encode()) > 100:
+        raise SystemExit(f"admin_socket path is too long for a unix socket ({len(sock)} > 100 bytes): {sock}")
+    if os.path.exists(sock):
+        os.unlink(sock)
+    adr = web.AppRunner(admin_app(coord), access_log=None)
+    await adr.setup()
+    runners.append(adr)
+    old = os.umask(0o177)
+    try:
+        await web.UnixSite(adr, sock).start()
+    finally:
+        os.umask(old)
+    os.chmod(sock, 0o600)
+    log.info("admin API on unix:%s", sock)
+    log.info("pool: %s", [(r["idx"], r["state"]) for r in coord.pool()])
+    try:
+        await coord.run()
+    finally:
+        for r in runners:
+            await r.cleanup()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="gpu-coordinatord")
+    ap.add_argument("-c", "--config", default=os.environ.get("GPUCOORD_CONFIG"))
+    ap.add_argument("-v", "--verbose", action="store_true")
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg = load_config(a.config)
+    try:
+        asyncio.run(serve(cfg))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,151 @@
+# Harbor integration
+
+`gpucoord_harbor.GpucoordDockerEnvironment` is a drop-in replacement for Harbor's `docker` environment.
+Trials run in GPU-less sandboxes and lease GPUs from gpucoord, so many concurrent trials share a small
+GPU pool. Without it, each GPU trial has a device pinned through a compose overlay
+(`override_gpus: 0` + `gpu_overlay_nvidia.yaml`).
+
+Tested with Harbor 0.21.0 (Docker backend, Linux), Claude Code 2.1.321 and Codex 0.164.0. See
+[Verification](#verification).
+
+## Quick start
+
+```bash
+# 1. a coordinator is running (see ../../README.md), e.g. the systemd service with ~/.gpucoord.yaml
+# 2. make the package importable by Harbor: either
+export PYTHONPATH=~/gpucoord/integrations/harbor
+#    or install it into Harbor's virtualenv (editable, so it finds client/gpurun in this checkout)
+uv pip install --python /path/to/harbor/.venv/bin/python -e ~/gpucoord/integrations/harbor
+# 3. run (always pass the plugin, see below)
+harbor run -c integrations/harbor/examples/job-oracle.yaml -y --plugin gpucoord_harbor:GpucoordPlugin   # no LLM
+harbor run -c integrations/harbor/examples/job-agents.yaml -y --plugin gpucoord_harbor:GpucoordPlugin   # Claude Code + Codex
+```
+
+**Pass `--plugin gpucoord_harbor:GpucoordPlugin`.** Harbor's `[verifier] timeout_sec` covers the whole
+verification, including any time spent waiting for GPUs. When the pool is busy, a verifier that waits
+in the queue inside that budget ends in `VerifierTimeoutError`. The plugin hooks two trial events:
+- **`AGENT_END`:** releases the agent's leases at once;
+- **`VERIFICATION_START`:** Harbor emits it *before* starting the verifier timer, so the plugin leases
+  the verifier's GPUs then, waiting as long as needed. The tests then run on the granted lease.
+
+Harbor 0.21 only takes plugins on the command line; the `plugins:` key in job configs is ignored.
+
+The job config only changes the environment:
+
+```yaml
+environment:
+  import_path: gpucoord_harbor:GpucoordDockerEnvironment
+  delete: true
+  kwargs:
+    gpucoord_config: ~/.gpucoord.yaml   # coordinator config: admin socket + public URL
+    gpucoord_user: harbor-eval         # gpucoord user; budgets and limits apply to it
+agents:
+  - name: claude-code
+    model_name: anthropic/claude-sonnet-5-5
+    mcp_servers: [{name: gpu, transport: stdio, command: gpurun, args: [mcp]}]   # optional
+```
+
+The Harbor process must be able to open the coordinator's admin socket, so run it as the coordinator's
+owner on the GPU host.
+
+**Migrating an existing GPU job config:**
+- remove `override_gpus: 0` and the `extra_docker_compose:` GPU overlay;
+- replace `type: docker` with the `import_path` and `kwargs` above;
+- keep `[environment] gpus = N` in the tasks; it now sets how many GPUs the verifier leases.
+
+## What happens in each trial
+
+| Phase | What the environment does |
+|---|---|
+| **Compose up** | Starts `main` with **no GPU devices**. Adds a compose override that:<br>• puts the task workdir and `/tests` on anonymous volumes, seeded from the image, so GPU job containers (`--volumes-from` the sandbox) see the agent's files and the tests;<br>• mounts `gpurun` at `/usr/local/bin/gpurun`;<br>• sets `GPU_COORD_URL` and the Claude Code Bash timeouts. |
+| **After start** | Mints a gpucoord token bound to the container. The agent identity is the trial's session id (`<task>__<id>__env`), so every trial has its own limits and usage. Then installs:<br>• `/etc/gpucoord/env` (URL + token; Codex hides `*TOKEN*` env vars);<br>• the gpucoord skill + guide in `~/.claude/skills`, `~/.agents/skills` and `~/.codex/skills`;<br>• the short always-on instructions in `$CLAUDE_CONFIG_DIR/CLAUDE.md` (`/logs/agent/sessions`), `$CODEX_HOME/AGENTS.md` (`/tmp/codex-home`), `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`. |
+| **Agent** | The agent uses `gpurun` (all agents) or the `gpu_*` MCP tools (if `mcp_servers` lists the stdio bridge). |
+| **Agent end** (plugin) | Releases everything the agent still holds: its leases end and its jobs are stopped. Without the plugin this happens when the verifier starts. |
+| **Verifier** | If the task declares `gpus = N`, leases N GPUs under a second identity, `<session>.verify`:<br>• **with the plugin:** before Harbor's verifier timer starts (`gpurun request … --retry-denied`), then runs the test command as `gpurun LEASE -- bash -c '<test command>'` and releases;<br>• **without it:** `gpurun batch -g N … --retry-denied -- …`, so the queue wait counts against the timeout.<br>The tests run in a GPU job container with the same files, network and user. `gpurun`'s own messages go to `/logs/verifier/gpucoord.log`. |
+| **Stop** | Releases all leases of both identities and waits until the trial's job containers have exited (they share the sandbox's volumes and network). Writes `<trial_dir>/gpucoord_usage.json` (leases, jobs, charged GPU-hours), revokes both tokens, then lets Harbor run `compose down`. |
+
+Tasks with `allow_internet = false` or an allowlist still reach the coordinator: the environment adds the
+coordinator's IP to Harbor's egress-control allowlist (initially and on every phase change). Job
+containers join the sandbox's network namespace and inherit the policy, so a GPU job has no internet
+either.
+
+## Environment kwargs
+
+| kwarg | Default | Meaning |
+|---|---|---|
+| `gpucoord_config` | `~/.gpucoord.yaml` | Coordinator config. Uses `server.admin_socket`, `server.public_url` and `runner.stop_timeout`. |
+| `gpucoord_user` | `harbor` | gpucoord user for all trials of the job. Give each job (or each team member) its own. |
+| `gpucoord_verifier_gpus` | task's `gpus` | GPUs leased for the verifier. `0` runs the tests in the sandbox without a GPU. |
+| `gpucoord_verifier_hours` | `0.5` | Length of the verifier lease. Keep it ≥ the verifier timeout; the job is stopped when the lease expires. |
+| `gpucoord_verifier_wait_s` | `3600` | How long the verifier waits for GPUs, both in the queue and while retrying denials. |
+| `gpucoord_shared_paths` | `[workdir, /tests]` | Paths put on volumes so GPU jobs see them. Add data or package dirs, e.g. `/usr/local/lib/python3.12/site-packages`, if agents `pip install` outside the workdir. |
+| `gpucoord_instruction_files` | see above | `{path in container: file under integrations/}`. Set `{}` to install no always-on instructions. |
+| `gpucoord_token_ttl` | `2d` | Token lifetime (tokens are also revoked at stop). |
+| `gpucoord_repo` | this checkout | gpucoord checkout providing `client/gpurun`, the skill and the guide (or `$GPUCOORD_REPO`). |
+
+## Writing GPU tasks
+
+- **`[environment] gpus = N`** declares the need. The sandbox never gets devices; the agent leases them,
+  and the verifier gets N for the tests.
+- **Shared files.** GPU jobs see only the sandbox's volumes: the workdir, `/tests`, `/logs` and any
+  `gpucoord_shared_paths`. Tell agents to keep code, venvs and caches under the workdir (the installed
+  guide already does).
+- **Image.** Jobs run in the task image, with the GPU attached by the NVIDIA runtime, so it must contain
+  the CUDA user-space libraries the work needs (`nvidia/cuda:*` or a PyTorch image). `nvidia-smi` is
+  injected by the runtime.
+- **Tests.** `tests/test.sh` runs unchanged on a GPU. Use the image's Python (`python3 -m pytest …`) or
+  a venv under a shared path.
+- **Instruction.** It doesn't need to mention gpucoord: agents learn it from the installed skill and
+  instructions. Saying "this sandbox has no GPU" helps weaker agents.
+
+Example tasks: `examples/tasks/gpu-smoke` and `examples/tasks/gpu-offline` (with `allow_internet = false`).
+
+## Policy for evaluation jobs
+
+Each trial is its own gpucoord agent, and every trial of a job is the same gpucoord user. Set limits that
+fit the job:
+
+```yaml
+policy:
+  agents:
+    "harbor-eval/*":  {max_gpus_per_lease: 2, max_hours_per_lease: 2, budgets: [{gpu_hours: 4, window: 1d}]}
+  users:
+    harbor-eval:      {max_concurrent_gpus: 16, budgets: [{gpu_hours: 200, window: 1d}]}
+```
+
+- **User limits.** `max_concurrent_gpus` counts GPUs **held or queued**. When `n_concurrent_trials × gpus`
+  exceeds it, extra requests are *denied*, not queued, and the denial says `"retryable": true`:
+  - agents see the denial and are told to retry later;
+  - verifiers retry automatically (`--retry-denied`);
+  - size the user limit to the job to avoid denials.
+- **Budgets.** Rolling budgets apply per trial (agent pattern) and per job (user).
+- **Usage.** `gpucoord_usage.json` in each trial directory has the charged GPU-hours, for reporting cost
+  per trial.
+
+## Verification
+
+Run on 2026-11-09 on the 8× H200 NVL host, pool GPUs 4 and 5, Harbor 0.21.0:
+
+| Run | Result |
+|---|---|
+| Oracle, `gpu-smoke` | reward 1.0 in 17 s. The agent leased via `gpurun batch`; the verifier leased GPU 4 as `….verify`; both tokens revoked; no containers left. |
+| Claude Code (`claude-sonnet-5-5`) + Codex (`gpt-6.1-sol`), `gpu-smoke`, stdio MCP bridge configured | both reward 1.0, 1 min 56 s for the job. Claude Code loaded the skill and used `gpu_request` → `gpu_run` → `gpu_release` over the MCP bridge; Codex used `gpurun batch`. Both gave a purpose and released. |
+| Oracle: 4 trials × 2 GPUs plus 1 trial that leaves a detached job running and never releases, `n_concurrent_trials: 5`, 2-GPU pool | 5/5 reward 1.0 in 68 s. The 2-GPU leases ran one after another. One request hit the user limit, was denied as retryable and was retried. The leaked job was stopped (exit 143) before its verifier ran. No containers, networks or volumes left. |
+| Oracle, `gpu-smoke` variant with a 60 s verifier timeout, while another lease holds both GPUs for 120 s | **without** the plugin: `VerifierTimeoutError` after 60 s, with the queued lease cancelled cleanly. **With** `--plugin gpucoord_harbor:GpucoordPlugin`: the verifier waited 116 s in the queue, got GPU 4, reward 1.0. |
+| MLE-Bench `gpu_tasks/custom-kernel` (CUDA kernel via CuPy, `nvidia/cuda:12.8.1-devel` image), oracle, plugin on, GPUs 4 and 5 busy with other users' jobs | reward 1.0: the verifier waited 2,186 s in the queue (vs the task's 600 s verifier timeout), then the 3 CuPy tests passed on GPU 4. The same run without the plugin had ended in `VerifierTimeoutError`. |
+| Same task, Claude Code (`claude-sonnet-5-5`) and Codex (`gpt-6.1-sol`), plugin on, free GPUs | both reward 1.0:<br>• Claude: 3 min; `gpurun batch` twice (first test exited 2, fixed, re-ran); 0.002 GPU-h.<br>• Codex: 3.5 min; one 0.05 h lease, 3 test jobs (one exited 1, fixed); 0.016 GPU-h.<br>Codex's first attempt failed in Harbor's own `apt-get install` (archive.ubuntu.com unreachable); the retry passed. No credentials found in the job outputs. |
+| Oracle, `gpu-offline` (`allow_internet = false`) | reward 1.0. The egress sidecar was active (pypi.org reachable from a normal container but not from the sandbox or its GPU job), and the coordinator was reachable. |
+
+Automated: `tests/test_harbor.py`:
+- unit checks: override contents, verifier detection, network policies;
+- an opt-in end-to-end oracle job against a throwaway coordinator (`GPUCOORD_HARBOR_E2E=1`).
+
+## Limits
+
+- **Docker environment only.** Cloud backends (Modal, Daytona, …) run elsewhere and can't reach a
+  host-local coordinator or start sibling containers.
+- **Linux containers only.**
+- **Egress allowlist is IP-wide.** It allows the coordinator's IP on every port, because Harbor's
+  allowlist has no port filter.
+- **Multi-step tasks.** The agent's leases are released at every verification step.
+- **Separate verifier environments** (`[verifier] environment_mode = "separate"`) are untested.

@@ -1,0 +1,203 @@
+# Using GPUs through gpucoord: guide for coding agents
+
+You are working in a sandbox **without GPUs**. GPUs live on a shared server and are handed out by
+**gpucoord**, a coordinator that many agents (and people) share. This guide covers everything you need:
+getting GPUs, running work on them, giving them back, and what to do when things go wrong.
+
+## 1. How it works
+
+- **Lease.** A lease (`L12`) is a grant of N GPUs for T hours. You *request* one; it is `granted` now,
+  `queued` until GPUs free up, or `denied` (with a reason).
+- **Job.** A job (`J7`) is one command run on a lease's GPUs. Each job runs in a fresh **job container**
+  next to your sandbox. That container has:
+  - **the same image** as your sandbox, so the same Python, packages and tools;
+  - **the same mounted workspace at the same paths**, so it sees your files and its output files appear
+    in your workspace;
+  - **the same network namespace**, so a server started in a job is on *your* `localhost`;
+  - **only the leased GPUs**, numbered `cuda:0 .. cuda:N-1`.
+
+  Anything outside the mounted workspace (e.g. `pip install` into the system Python, files in `/tmp`)
+  is **not** shared with jobs.
+- **Hard time limit.** When a lease expires, its jobs get SIGTERM after a short grace period, then
+  SIGKILL. You get warnings before that, and you can ask for a signal so your program can checkpoint.
+- **Budget.** Usage is charged in **GPU-hours** (GPUs × time actually held) against rolling budgets,
+  e.g. 2 GPU-h per 8 h. Idle time counts too, so release as soon as you are done.
+
+You have two interfaces. Use whichever your harness gives you; both talk to the same coordinator.
+- **Shell:** the `gpurun` command.
+- **MCP tools:** `gpu_request`, `gpu_wait`, `gpu_run`, `gpu_logs`, `gpu_stop`, `gpu_extend`,
+  `gpu_release`, `gpu_status`.
+
+## 2. The rules
+
+1. **Do all CPU work before you request GPUs.** That covers editing code, installing packages,
+   compiling CUDA extensions, preparing data and writing scripts. A lease is charged from the moment you
+   hold it.
+2. **Ask for what you need.** Use the fewest GPUs that work, and a realistic duration. `hours` is a hard
+   limit, so add a margin of about 30%, but don't ask for 2 h to run a 5-minute test.
+3. **Run every GPU command through gpucoord** (`gpurun <lease> -- <cmd>` or `gpu_run`). There are no
+   GPUs in your sandbox, so `python train.py` run directly will not see any.
+4. **Release as soon as you are done**, even if the work failed: `gpurun release <lease>` or
+   `gpu_release`. Before you finish your task, run `gpurun status` and release anything still open.
+5. **Never leave requests behind.** If you stop waiting for a queued request, release it. You can have
+   only one queued request at a time.
+6. **Don't block your own tool on long runs.** Your shell tool has a timeout. If it kills `gpurun`, the
+   job is stopped too. For anything longer than a minute or two, use `--detach` and poll the logs.
+7. **Read every response.** `reason`, `retry_at`, `warnings`, `notices` and `hint` tell you exactly what
+   to do next.
+8. **Only touch your own leases and jobs.** Other agents' leases and jobs are invisible to you, and
+   attempts to use them fail.
+
+## 3. Shell interface (`gpurun`)
+
+| Command | What it does |
+|---|---|
+| `gpurun request GPUS HOURS -p "purpose" [-w SECS] [--retry-denied]` | Request a lease. Prints JSON; **exit 0** granted, **3** queued, **4** denied. `-w` waits up to SECS if queued; with `--retry-denied` it also retries, within SECS, denials marked `"retryable": true`. |
+| `gpurun wait LEASE [-t SECS]` | Wait for a queued lease (default 300 s). Same exit codes. |
+| `gpurun LEASE -- CMD...` | Run CMD on the lease's GPUs. Streams output; exits with CMD's exit code. |
+| `gpurun --detach LEASE -- CMD...` | Start CMD in the background. Prints the job JSON (`job_id`). |
+| `gpurun --notify-signal USR1 [--notify-before 5m] LEASE -- CMD...` | Also send CMD a signal before the lease expires (see §6.4). |
+| `gpurun logs [-f] [--tail N] JOB` | Show a job's output (`-f` follows it). |
+| `gpurun stop JOB` | Stop a job (SIGTERM, then SIGKILL after 30 s). The lease stays yours. |
+| `gpurun extend LEASE HOURS` | Extend a granted lease. May be refused (see §7). |
+| `gpurun release LEASE` / `gpurun release --all` | Give a lease back (stops its jobs). Prints `charged_gpu_hours`. |
+| `gpurun status` | Your leases, jobs, budgets, limits, and free GPUs on the server. |
+| `gpurun batch -g GPUS -t HOURS -p "purpose" [-w SECS] [--retry-denied] -- CMD...` | Request + wait + run + release in one command. Best for one-shot runs. |
+| `gpurun mcp` | A stdio MCP server with the tools of §4 (for harnesses that start MCP servers as commands). |
+
+`gpurun` exits with **125** for its own errors (bad lease id, coordinator unreachable, ...), with the
+message on stderr. Lines starting `gpurun: warning:` or `gpurun: notice:` on stderr are for you: read them.
+
+Getting the ids into shell variables:
+```bash
+gpurun request 1 0.5 -p "unit tests for fused rmsnorm" -w 300 > lease.json; echo "exit=$?"
+LEASE=$(python3 -c 'import json;print(json.load(open("lease.json"))["lease_id"])')
+JOB=$(gpurun --detach "$LEASE" -- python serve.py | python3 -c 'import json,sys;print(json.load(sys.stdin)["job_id"])')
+```
+
+## 4. MCP interface
+
+| Tool | Notes |
+|---|---|
+| `gpu_request(gpus, hours, purpose, wait_s=0)` | `wait_s` ≤ 120. Returns the lease (granted, queued or denied). |
+| `gpu_wait(lease_id, wait_s=120)` | Returns as soon as the lease's state changes; call again while it is still queued. |
+| `gpu_run(lease_id, command, cwd?, wait_s=60, tail=100, notify_signal?, notify_before_s?)` | Runs `sh -c command`. If it finishes within `wait_s` you get `exit_code` and `output_tail`; otherwise it keeps running and you get a `job_id`. |
+| `gpu_logs(job_id, tail=100, wait_s=0)` | Output tail; with `wait_s` > 0 it first waits for the job to finish. |
+| `gpu_stop(job_id)`, `gpu_extend(lease_id, hours)`, `gpu_release(lease_id)`, `gpu_status()` | Same as the shell commands. |
+
+`gpu_run` uses your sandbox's default environment and working directory. Pass `cwd`, and put
+environment variables in the command (`cd /work/proj && PYTHONPATH=... python x.py`).
+
+## 5. Getting GPUs
+
+```
+request ─┬─ granted ──► run jobs ──► release
+         ├─ queued ───► wait (or keep doing CPU work) ──► granted ──► …
+         └─ denied ───► read `reason`; fix the request or retry at `retry_at`
+```
+
+- **Queued:** the response has `queue_position` and `eta`.
+  - **Wait actively:** `gpurun wait L12 -t 300` in a loop, or `gpu_wait`.
+  - **Keep working:** if your harness can run background commands (e.g. Claude Code's
+    `run_in_background`), start `gpurun wait L12 -t 3600` in the background and keep doing CPU work.
+    You will be woken when it exits.
+- **Claim deadline:** a grant that arrives while you are queued must be *claimed*. Any call that tells
+  you about it claims it: `gpu_wait` / `gpurun wait` returning `granted`, `gpurun status`, or a notice on
+  any other call.
+  - Your lease clock starts at the claim, so time before you noticed is free.
+  - If you make no call for ~5 minutes after the grant, the GPUs go to the next request and yours is
+    queued again. A second miss cancels it.
+- **Notices:** any response may contain `notices` (CLI: `gpurun: notice: …`), e.g.
+  `L12 was granted …`, `L12 expired: …`, `L12 was granted but not claimed … back in the queue`.
+  Act on them.
+
+## 6. Recipes
+
+### 6.1 Quick GPU test (one shot)
+```bash
+gpurun batch -g 1 -t 0.25 -p "pytest gpu tests" -- python -m pytest tests/gpu -x -q
+```
+`batch` requests, waits (up to 10 min), runs, and always releases, even on failure or Ctrl-C.
+
+### 6.2 Several commands on one lease
+```bash
+gpurun request 1 0.5 -p "debug fused attention kernel" -w 300   # → L12, exit 0
+gpurun L12 -- python kernels/test_attn.py
+gpurun L12 -- python kernels/bench_attn.py --sizes 4096,8192
+gpurun release L12
+```
+Compile CUDA extensions **before** requesting: `nvcc` and `torch.utils.cpp_extension` builds need no GPU
+(set `TORCH_CUDA_ARCH_LIST`, e.g. `9.0` for H100/H200). Keep JIT caches on the workspace, otherwise each
+job recompiles:
+```bash
+export TRITON_CACHE_DIR=/work/.cache/triton TORCHINDUCTOR_CACHE_DIR=/work/.cache/inductor
+```
+`gpurun` forwards your shell environment to the job.
+
+### 6.3 Modify, launch and benchmark an inference server (e.g. SGLang/vLLM)
+```bash
+# CPU work first. Your edits must be visible to jobs:
+export PYTHONPATH=/work/sglang/python          # pure-Python changes; or a venv under /work
+gpurun request 2 1 -p "bench my sglang patch, TP2" -w 600 > lease.json
+LEASE=$(python3 -c 'import json;print(json.load(open("lease.json"))["lease_id"])')
+gpurun --detach $LEASE -- python -m sglang.launch_server --model-path /models/M --tp 2 --port 30000 > job.json
+JOB=$(python3 -c 'import json;print(json.load(open("job.json"))["job_id"])')
+until curl -sf localhost:30000/health >/dev/null; do sleep 5; gpurun logs --tail 3 $JOB; done
+python -m sglang.bench_serving --backend sglang --base-url http://localhost:30000 --num-prompts 200 ...
+gpurun stop $JOB
+gpurun release $LEASE
+```
+- **Health-check loop:** if the server died, `gpurun logs --tail 50 $JOB` shows why; stop the loop then.
+- **Don't** `pip install -e` into the sandbox's own Python: jobs will not see it. Install into a venv
+  under the workspace and run that venv's `python`.
+- **Model weights** must be on a mounted path, or every job downloads them again.
+
+### 6.4 Long training run with checkpointing
+```bash
+gpurun request 1 2 -p "finetune run 3" -w 600            # → L20
+gpurun --detach --notify-signal USR1 --notify-before 10m L20 -- python train.py --ckpt /work/ckpt
+gpurun logs --tail 20 J31                                 # poll every few minutes
+```
+- In `train.py`, handle the signal: `signal.signal(signal.SIGUSR1, lambda *a: save_checkpoint())`.
+  Without a handler, SIGUSR1 kills the process.
+- The signal goes to the command's main process. If you wrap the command in `sh -c`, `exec` your program.
+- You get it again before each new expiry if you extend.
+- If you need more time and nobody is waiting: `gpurun extend L20 1`.
+
+### 6.5 Through MCP only
+```
+gpu_request(gpus=1, hours=0.5, purpose="profile matmul")        → {"lease_id":"L12","state":"queued",...}
+gpu_wait(lease_id="L12", wait_s=120)                             → {"state":"granted",...}
+gpu_run(lease_id="L12", command="cd /work && python prof.py", wait_s=120)
+                                                                 → {"exit_code":0,"output_tail":"..."}
+gpu_release(lease_id="L12")
+```
+For a run longer than `wait_s`, you get `state: "running"` and a `job_id`; poll with `gpu_logs`.
+
+## 7. When things go wrong
+
+| You see | Meaning | Do this |
+|---|---|---|
+| `denied`: `the GPU pool has only N GPU(s)` / `max N GPUs per lease` | Request too large | Use fewer GPUs |
+| `denied`: `… budget … exhausted … fits again at HH:MM` | Out of GPU-hours | Ask for less, or retry at `retry_at`; release idle leases |
+| `denied`: `you already have 1 queued request(s) (L12)` | One pending request at a time | `gpurun wait L12`, or `gpurun release L12` and request again |
+| `denied`: `at most N GPUs held or queued at once` | Concurrency limit (yours, or your user's across agents) | Release a lease you no longer need. If `"retryable": true` and you hold nothing, other agents of your user hold the GPUs: retry in a minute, or `--retry-denied -w SECS` |
+| `hours clamped …` in `notes` | Asked for more than the per-lease max | Plan for the shorter time; extend later if allowed |
+| `warning: lease expires in N min` | Close to the hard stop | Save your work; `extend`, or finish and `release` |
+| `extend` refused: `request(s) are waiting` | Others are queued | Finish, release, request again |
+| job exit **143** or **137** right at the lease's end | Killed at expiry | Ask for more time next time; checkpoint with `--notify-signal` |
+| `cwd … is not on a volume/bind mount` | The job can't see files there | Work under the mounted workspace (e.g. `/work`) |
+| `ModuleNotFoundError` in a job but not in the sandbox | Package installed outside the workspace | Install into a venv under the workspace; or set `PYTHONPATH` |
+| `no lease L… for this agent` / `no job J…` | Wrong id (or someone else's) | `gpurun status` lists yours |
+| `gpurun: cannot reach coordinator` | Coordinator restarting or unreachable | Wait 10–30 s and retry; your leases survive restarts |
+| `token is bound to container …` / `belongs to a sandbox` | Token used from the wrong place | Only use the token your sandbox was given |
+| `notice: L12 … not claimed … back in the queue` | You missed a grant | `gpurun wait L12` (and keep calling while you wait) |
+
+## 8. Before you finish
+
+```bash
+gpurun status        # no lease should be "queued" or "granted" unless you deliberately keep it
+gpurun release --all # if anything is left
+```
+In your final report, say what GPU work you ran, on which lease, and how many GPU-hours
+`charged_gpu_hours` shows.

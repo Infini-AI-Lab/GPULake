@@ -1,0 +1,168 @@
+"""Minimal MCP server (streamable HTTP transport, stateless, JSON responses).
+
+Implements initialize / ping / tools/list / tools/call, which is all a tool-only
+server needs. Each POST carries the agent's bearer token, so every call is
+authenticated on its own; no MCP session state is kept.
+"""
+from __future__ import annotations
+
+import json
+
+from .coordinator import ApiError, Coordinator, Principal
+
+PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+INSTRUCTIONS = """\
+GPU coordinator for a shared GPU server. Your sandbox has no GPUs; GPU work runs in a
+job container next to your sandbox (same image, same mounted workspace, same localhost).
+
+Workflow:
+ 1. gpu_request(gpus, hours, purpose) -> a lease (granted / queued / denied, with a reason).
+    Ask for what you need: hours is a hard limit (jobs are killed after it + a short grace).
+ 2. If queued: gpu_wait(lease_id). If denied: read `reason` / `retry_at`.
+ 3. Run GPU commands with the shell command `gpurun <lease_id> -- <cmd>` (streams output,
+    returns the exit code), or with gpu_run(lease_id, command).
+    Long jobs / servers: `gpurun --detach <lease_id> -- <cmd>`, then `gpurun logs -f <job_id>`.
+    A server started in a job is reachable on localhost from your sandbox.
+    Jobs are stopped when the lease expires (plus a short grace). To checkpoint first, handle a
+    signal in your program and run with `gpurun --notify-signal USR1 <lease_id> -- <cmd>`.
+ 4. gpu_release(lease_id) as soon as you are done. Idle leases are reclaimed; usage counts
+    against your GPU-hour budget (see gpu_status).
+
+Any response may carry `notices` about your leases (e.g. a queued request was granted, or a lease
+expired). A grant made while you were queued becomes yours (and its clock starts) when you are told
+about it; if you make no call within a few minutes of the grant, the GPUs go to the next request and
+your request is queued again. To hear about a grant right away, keep calling gpu_wait, or run
+`gpurun wait <lease_id> -t 3600` in the background.
+"""
+
+_LEASE = {"type": "string", "description": "Lease id, e.g. L12"}
+_JOB = {"type": "string", "description": "Job id, e.g. J7"}
+
+TOOLS = [
+    {"name": "gpu_request",
+     "description": "Request GPUs from the shared GPU server for a fixed time. Returns a lease with state "
+                    "granted (GPUs are yours until expires_at), queued (see queue_position/eta; call gpu_wait), "
+                    "or denied (see reason and retry_at). Usage is charged in GPU-hours against your budget.",
+     "inputSchema": {"type": "object", "properties": {
+         "gpus": {"type": "integer", "minimum": 1, "description": "Number of GPUs"},
+         "hours": {"type": "number", "exclusiveMinimum": 0, "description": "How long you need them, e.g. 0.5"},
+         "purpose": {"type": "string", "description": "One line: what the GPUs are for"},
+         "wait_s": {"type": "integer", "minimum": 0, "maximum": 120, "default": 0,
+                    "description": "Wait up to this many seconds for a grant if the request is queued"}},
+         "required": ["gpus", "hours", "purpose"]}},
+    {"name": "gpu_wait",
+     "description": "Wait for a queued lease to be granted (returns early when its state changes).",
+     "inputSchema": {"type": "object", "properties": {
+         "lease_id": _LEASE, "wait_s": {"type": "integer", "minimum": 0, "maximum": 300, "default": 120}},
+         "required": ["lease_id"]}},
+    {"name": "gpu_extend",
+     "description": "Extend a granted lease by more hours. Denied if others are waiting or limits are hit.",
+     "inputSchema": {"type": "object", "properties": {
+         "lease_id": _LEASE, "hours": {"type": "number", "exclusiveMinimum": 0}},
+         "required": ["lease_id", "hours"]}},
+    {"name": "gpu_release",
+     "description": "Release a lease (granted or queued). Running jobs on it are stopped. Only the time "
+                    "actually held is charged.",
+     "inputSchema": {"type": "object", "properties": {"lease_id": _LEASE}, "required": ["lease_id"]}},
+    {"name": "gpu_status",
+     "description": "Your leases, jobs, remaining GPU-hour budgets, limits, and free GPUs on the server.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "gpu_run",
+     "description": "Run a shell command on the leased GPUs (in a job container with your sandbox's image, "
+                    "mounted workspace and localhost). Waits up to wait_s; if the command finishes, returns its "
+                    "exit_code and output tail, otherwise it keeps running in the background: use gpu_logs / "
+                    "gpu_stop with the returned job_id.",
+     "inputSchema": {"type": "object", "properties": {
+         "lease_id": _LEASE,
+         "command": {"type": "string", "description": "Shell command, run with sh -c"},
+         "cwd": {"type": "string", "description": "Working directory (default: the sandbox's workdir)"},
+         "wait_s": {"type": "integer", "minimum": 0, "maximum": 300, "default": 60},
+         "tail": {"type": "integer", "minimum": 0, "maximum": 2000, "default": 100},
+         "notify_signal": {"type": "string", "enum": ["USR1", "USR2", "INT", "TERM", "HUP"],
+                           "description": "Optional: send this signal to the command notify_before_s seconds "
+                                          "before the lease expires (e.g. to checkpoint). The command must "
+                                          "handle it: unhandled, it terminates the process."},
+         "notify_before_s": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 300}},
+         "required": ["lease_id", "command"]}},
+    {"name": "gpu_logs",
+     "description": "Output of a job (last `tail` lines). With wait_s > 0, first waits for the job to finish.",
+     "inputSchema": {"type": "object", "properties": {
+         "job_id": _JOB, "tail": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 100},
+         "wait_s": {"type": "integer", "minimum": 0, "maximum": 300, "default": 0}},
+         "required": ["job_id"]}},
+    {"name": "gpu_stop",
+     "description": "Stop a running job (SIGTERM, then SIGKILL after a timeout). The lease stays granted.",
+     "inputSchema": {"type": "object", "properties": {"job_id": _JOB}, "required": ["job_id"]}},
+]
+
+
+async def call_tool(c: Coordinator, p: Principal, name: str, a: dict) -> dict:
+    if name == "gpu_request":
+        v = c.request(p, a["gpus"], a["hours"], a.get("purpose", ""))
+        if v["state"] == "queued" and a.get("wait_s"):
+            v2 = await c.wait(p, v["lease_id"], min(int(a["wait_s"]), 120))
+            v2.setdefault("notes", v.get("notes", []))
+            v = v2
+        return v
+    if name == "gpu_wait":
+        return await c.wait(p, a["lease_id"], min(int(a.get("wait_s", 120)), 300))
+    if name == "gpu_extend":
+        return c.extend(p, a["lease_id"], a["hours"])
+    if name == "gpu_release":
+        return c.release(p, a["lease_id"])
+    if name == "gpu_status":
+        return c.status(p)
+    if name == "gpu_run":
+        v = await c.submit_job(p, a["lease_id"], ["sh", "-c", a["command"]], cwd=a.get("cwd"), detach=True,
+                               notify_signal=a.get("notify_signal"), notify_before=a.get("notify_before_s"))
+        if v["state"] == "running":
+            v = dict(await c.wait_job(p, v["job_id"], min(int(a.get("wait_s", 60)), 300)),
+                     warnings=v.get("warnings", []))
+        v["output_tail"] = c.log_tail(int(v["job_id"][1:]), int(a.get("tail", 100)))
+        if v["state"] == "running":
+            v["hint"] = f"Still running. Check with gpu_logs(job_id='{v['job_id']}'), stop with gpu_stop."
+        return v
+    if name == "gpu_logs":
+        v = await c.wait_job(p, a["job_id"], min(int(a.get("wait_s", 0)), 300))
+        v["output_tail"] = c.log_tail(int(v["job_id"][1:]), int(a.get("tail", 100)))
+        return v
+    if name == "gpu_stop":
+        return await c.stop_job(p, a["job_id"])
+    raise ApiError(404, f"unknown tool {name!r}")
+
+
+def _err(id_, code, msg):
+    return {"jsonrpc": "2.0", "id": id_, "error": {"code": code, "message": msg}}
+
+
+async def handle_rpc(c: Coordinator, p: Principal, msg: dict) -> dict | None:
+    """Handle one JSON-RPC message; returns None for notifications."""
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+        return _err(None, -32600, "invalid request")
+    method, id_ = msg.get("method"), msg.get("id")
+    if "id" not in msg or method is None:  # notification (or a response from the client)
+        return None
+    params = msg.get("params") or {}
+    if method == "initialize":
+        want = params.get("protocolVersion")
+        return {"jsonrpc": "2.0", "id": id_, "result": {
+            "protocolVersion": want if want in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "gpucoord", "version": "0.1.0"},
+            "instructions": INSTRUCTIONS}}
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": id_, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": id_, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        name, args = params.get("name"), params.get("arguments") or {}
+        try:
+            out, is_err = c.annotate(p, await call_tool(c, p, name, args)), False
+        except ApiError as e:
+            out, is_err = {"error": e.msg}, True
+        except (KeyError, TypeError, ValueError) as e:
+            out, is_err = {"error": f"bad arguments: {e!r}"}, True
+        return {"jsonrpc": "2.0", "id": id_, "result": {
+            "content": [{"type": "text", "text": json.dumps(out, indent=1)}], "isError": is_err}}
+    return _err(id_, -32601, f"method not found: {method}")

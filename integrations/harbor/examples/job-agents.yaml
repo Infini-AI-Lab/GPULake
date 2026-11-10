@@ -1,0 +1,28 @@
+# Claude Code and Codex on GPU tasks, GPUs through gpucoord.
+#   export CLAUDE_CODE_OAUTH_TOKEN=... CLAUDE_FORCE_OAUTH=1   # or ANTHROPIC_API_KEY
+#   export CODEX_FORCE_AUTH_JSON=1                            # or OPENAI_API_KEY
+#   PYTHONPATH=~/gpucoord/integrations/harbor harbor run -c integrations/harbor/examples/job-agents.yaml -y \
+#       --plugin gpucoord_harbor:GpucoordPlugin   # verifier queue time outside Harbor's verifier timeout
+job_name: gpucoord-agents
+jobs_dir: jobs
+n_attempts: 1
+n_concurrent_trials: 4
+environment:
+  import_path: gpucoord_harbor:GpucoordDockerEnvironment
+  delete: true
+  kwargs:
+    gpucoord_config: ~/.gpucoord.yaml
+    gpucoord_user: harbor-eval
+    # gpucoord_verifier_gpus: 1        # default: the task's [environment] gpus; 0 = verifier runs without a GPU
+    # gpucoord_verifier_hours: 0.5
+    # gpucoord_shared_paths: [/app, /tests, /data]   # default: [workdir, /tests]
+agents:
+  - name: claude-code
+    model_name: anthropic/claude-sonnet-5-5
+    # optional: gpu_* MCP tools next to the gpurun CLI (token comes from /etc/gpucoord/env)
+    mcp_servers: [{name: gpu, transport: stdio, command: gpurun, args: [mcp]}]
+  - name: codex
+    model_name: openai/gpt-6.1-sol
+    mcp_servers: [{name: gpu, transport: stdio, command: gpurun, args: [mcp]}]
+datasets:
+  - path: integrations/harbor/examples/tasks

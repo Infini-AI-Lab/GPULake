@@ -1,0 +1,100 @@
+"""SQLite persistence: tokens, leases (also the usage ledger), jobs, pool."""
+from __future__ import annotations
+
+import json
+import sqlite3
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tokens(
+  hash TEXT PRIMARY KEY, user TEXT NOT NULL, agent TEXT NOT NULL, container TEXT,
+  created REAL NOT NULL, expires REAL, revoked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS leases(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, agent TEXT NOT NULL,
+  gpus INTEGER NOT NULL, hours REAL NOT NULL, purpose TEXT, state TEXT NOT NULL,
+  gpu_uuids TEXT NOT NULL DEFAULT '[]', priority REAL NOT NULL DEFAULT 0,
+  created REAL NOT NULL, granted REAL, expires REAL, ended REAL, end_reason TEXT,
+  extensions INTEGER NOT NULL DEFAULT 0, last_active REAL);
+CREATE INDEX IF NOT EXISTS leases_state ON leases(state);
+CREATE INDEX IF NOT EXISTS leases_user ON leases(user, agent);
+CREATE TABLE IF NOT EXISTS jobs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, lease_id INTEGER NOT NULL, user TEXT NOT NULL,
+  agent TEXT NOT NULL, argv TEXT NOT NULL, cwd TEXT, detach INTEGER NOT NULL,
+  state TEXT NOT NULL, exit_code INTEGER, created REAL NOT NULL, ended REAL,
+  container TEXT, error TEXT);
+CREATE INDEX IF NOT EXISTS jobs_lease ON jobs(lease_id);
+CREATE TABLE IF NOT EXISTS pool(uuid TEXT PRIMARY KEY, idx INTEGER, state TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+"""
+
+ACTIVE = ("granted",)
+OPEN = ("queued", "granted")
+
+
+class Store:
+    def __init__(self, path: str):
+        self.db = sqlite3.connect(path, isolation_level=None)  # autocommit
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript(SCHEMA)
+        self._add_column("tokens", "host", "INTEGER NOT NULL DEFAULT 0")
+        self._add_column("jobs", "notify_signal", "TEXT")
+        self._add_column("jobs", "notify_before", "REAL")
+        self._add_column("jobs", "notified_expires", "REAL")
+        # claim deadline + notices (older rows count as claimed and already notified)
+        self._add_column("leases", "assigned", "REAL", "UPDATE leases SET assigned=granted")
+        self._add_column("leases", "claimed", "REAL", "UPDATE leases SET claimed=granted")
+        self._add_column("leases", "missed_claims", "INTEGER NOT NULL DEFAULT 0")
+        self._add_column("leases", "queued_at", "REAL", "UPDATE leases SET queued_at=created")
+        self._add_column("leases", "notified_key", "TEXT", "UPDATE leases SET notified_key=state || ':0'")
+
+    def _add_column(self, table: str, col: str, decl: str, backfill: str | None = None):
+        if col not in {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}:
+            self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+            if backfill:
+                self.db.execute(backfill)
+
+    def q(self, sql, *args):
+        return [dict(r) for r in self.db.execute(sql, args).fetchall()]
+
+    def one(self, sql, *args):
+        r = self.db.execute(sql, args).fetchone()
+        return dict(r) if r else None
+
+    def x(self, sql, *args) -> int:
+        return self.db.execute(sql, args).lastrowid
+
+    # ---- leases
+    @staticmethod
+    def _lease(r):
+        if r is not None:
+            r["gpu_uuids"] = json.loads(r["gpu_uuids"])
+        return r
+
+    def lease(self, lid: int):
+        return self._lease(self.one("SELECT * FROM leases WHERE id=?", lid))
+
+    def leases(self, where="1", *args):
+        return [self._lease(r) for r in self.q(f"SELECT * FROM leases WHERE {where} ORDER BY id", *args)]
+
+    def update_lease(self, lid: int, **kw):
+        if "gpu_uuids" in kw:
+            kw["gpu_uuids"] = json.dumps(kw["gpu_uuids"])
+        sets = ", ".join(f"{k}=?" for k in kw)
+        self.db.execute(f"UPDATE leases SET {sets} WHERE id=?", (*kw.values(), lid))
+
+    # ---- jobs
+    @staticmethod
+    def _job(r):
+        if r is not None:
+            r["argv"] = json.loads(r["argv"])
+        return r
+
+    def job(self, jid: int):
+        return self._job(self.one("SELECT * FROM jobs WHERE id=?", jid))
+
+    def jobs(self, where="1", *args):
+        return [self._job(r) for r in self.q(f"SELECT * FROM jobs WHERE {where} ORDER BY id", *args)]
+
+    def update_job(self, jid: int, **kw):
+        sets = ", ".join(f"{k}=?" for k in kw)
+        self.db.execute(f"UPDATE jobs SET {sets} WHERE id=?", (*kw.values(), jid))

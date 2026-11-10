@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""gpurun - GPU coordinator client for agent sandboxes (Python 3.6+, stdlib only).
+
+  gpurun request GPUS HOURS -p "purpose" [-w WAIT_S]   request a lease (exit 0 granted, 3 queued, 4 denied)
+  gpurun wait LEASE [-t SECONDS]                        wait for a queued lease
+  gpurun extend LEASE HOURS                             extend a granted lease
+  gpurun release LEASE | --all                          release a lease (or all of yours)
+  gpurun status                                         leases, jobs, budgets, free GPUs
+  gpurun [run] [--detach] [--cwd DIR] LEASE -- CMD...   run CMD on the leased GPUs (streams output,
+                                                        exits with CMD's exit code)
+  gpurun logs [-f] [--tail N] JOB                       job output
+  gpurun stop JOB                                       stop a job
+  gpurun batch -g GPUS -t HOURS -p "purpose" -- CMD...  request + wait + run + release in one go
+  gpurun mcp                                            stdio MCP server (gpu_* tools) for agent harnesses
+
+Needs GPU_COORD_URL and GPU_COORD_TOKEN in the environment, or in /etc/gpucoord/env or
+~/.config/gpucoord/env (KEY=VALUE lines; GPU_COORD_ENV_FILE overrides the path).
+"""
+import argparse
+import http.client
+import json
+import os
+import signal
+import sys
+import time
+import urllib.error
+import urllib.request
+
+ERR = 125
+
+
+def die(msg, code=ERR):
+    sys.stderr.write("gpurun: %s\n" % msg)
+    sys.exit(code)
+
+
+ENV_FILES = ("~/.config/gpucoord/env", "/etc/gpucoord/env")
+
+
+def _env_file():
+    """KEY=VALUE file with GPU_COORD_URL / GPU_COORD_TOKEN. Some agent harnesses (e.g. Codex) strip
+    variables named *TOKEN* from the commands they run, so the launcher also writes this file."""
+    for p in [os.environ.get("GPU_COORD_ENV_FILE")] + list(ENV_FILES):
+        if p and os.path.isfile(os.path.expanduser(p)):
+            try:
+                lines = open(os.path.expanduser(p)).read().splitlines()
+            except OSError:
+                continue
+            return dict(l.split("=", 1) for l in lines if "=" in l and not l.startswith("#"))
+    return {}
+
+
+def cfg():
+    url, tok = os.environ.get("GPU_COORD_URL"), os.environ.get("GPU_COORD_TOKEN")
+    if not url or not tok:
+        f = _env_file()
+        url, tok = url or f.get("GPU_COORD_URL"), tok or f.get("GPU_COORD_TOKEN")
+    if not url or not tok:
+        die("GPU_COORD_URL and GPU_COORD_TOKEN must be set (or written to /etc/gpucoord/env)")
+    return url.rstrip("/"), tok
+
+
+def _call(method, path, body, timeout, stream):
+    url, tok = cfg()
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url + path, data=data, method=method,
+                                 headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"})
+    # Safe-to-repeat calls ride out a coordinator restart (a few seconds) instead of failing.
+    # A refused connection never reached the server, so any call can be retried.
+    safe = method == "GET" or path.endswith(("/release", "/stop"))
+    for attempt in range(16):
+        try:
+            r = urllib.request.urlopen(req, timeout=timeout)
+            break
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            refused = isinstance(getattr(e, "reason", e), ConnectionRefusedError)
+            if attempt == 15 or not (safe or refused):
+                raise
+            time.sleep(2)
+    if stream:
+        return r
+    v = json.loads(r.read().decode())
+    if isinstance(v, dict):  # news about this agent's other leases (granted, expired, ...)
+        for n in v.get("notices") or []:
+            sys.stderr.write("gpurun: notice: %s\n" % n)
+        sys.stderr.flush()
+    return v
+
+
+def api(method, path, body=None, timeout=330, stream=False, quiet=False):
+    """quiet=True raises instead of exiting (for the background lease watcher)."""
+    url, _ = cfg()
+    try:
+        return _call(method, path, body, timeout, stream)
+    except urllib.error.HTTPError as e:
+        if quiet:
+            raise
+        try:
+            msg = json.loads(e.read().decode()).get("error")
+        except Exception:
+            msg = str(e)
+        die(msg)
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        if quiet:
+            raise
+        die("cannot reach coordinator at %s: %s" % (url, e))
+
+
+def show(obj):
+    print(json.dumps(obj, indent=1))
+    sys.stdout.flush()
+
+
+def warn(v):
+    for w in v.get("warnings") or []:
+        sys.stderr.write("gpurun: warning: %s\n" % w)
+    for n in v.get("notes") or []:
+        sys.stderr.write("gpurun: note: %s\n" % n)
+
+
+def lease_exit(v):
+    return {"granted": 0, "queued": 3, "denied": 4}.get(v.get("state"), 5)
+
+
+def wait_lease(lease, timeout):
+    deadline = time.time() + timeout
+    while True:
+        left = deadline - time.time()
+        v = api("GET", "/v1/leases/%s?wait_s=%d" % (lease, max(0, min(left, 300))))
+        if v["state"] != "queued" or left <= 0:
+            return v
+
+
+THRESHOLDS = (60, 30, 20, 10, 5, 2, 1, 0.5)  # minutes left at which a warning is (re)printed
+
+
+def watch_lease(lease, stop):
+    """Background thread: print lease-expiry warnings to stderr while a job's output streams."""
+    interval = float(os.environ.get("GPURUN_WATCH_INTERVAL", "20"))
+    announced = None
+    delay = 0
+    while not stop.wait(delay):
+        delay = interval
+        try:
+            v = api("GET", "/v1/leases/%s" % lease, timeout=30, quiet=True)
+        except Exception:
+            continue
+        if v.get("state") != "granted":
+            if v.get("state") in ("expired", "reclaimed", "revoked"):
+                sys.stderr.write("gpurun: lease %s %s (%s); the job is being stopped\n"
+                                 % (lease, v["state"], v.get("end_reason")))
+                sys.stderr.flush()
+            return
+        mins = v.get("minutes_left")
+        if mins is None:
+            continue
+        if announced is not None and mins > announced:  # lease was extended
+            announced = None
+        if not v.get("warnings"):
+            continue
+        level = min([t for t in THRESHOLDS if t >= mins] or [mins])
+        if announced is None or level < announced:
+            announced = level
+            for w in v["warnings"]:
+                sys.stderr.write("gpurun: warning: %s (`gpurun extend %s <hours>` to extend)\n" % (w, lease))
+            sys.stderr.flush()
+
+
+def start_watch(lease):
+    import threading
+    stop = threading.Event()
+    t = threading.Thread(target=watch_lease, args=(lease, stop))
+    t.daemon = True
+    t.start()
+    return stop
+
+
+def follow(job, detach_on_exit=False, lease=None):
+    """Stream a job's output; returns its final job view."""
+    watch = start_watch(lease) if lease else None
+    try:
+        return _follow(job, detach_on_exit)
+    finally:
+        if watch:
+            watch.set()
+
+
+def _follow(job, detach_on_exit=False):
+    offset, stop_sent = 0, [False]
+
+    def on_signal(signum, frame):
+        if not stop_sent[0]:
+            stop_sent[0] = True
+            sys.stderr.write("\ngpurun: stopping %s ...\n" % job)
+            api("POST", "/v1/jobs/%s/stop" % job, timeout=120)
+        sys.exit(128 + signum)
+
+    if not detach_on_exit:
+        signal.signal(signal.SIGINT, on_signal)
+        signal.signal(signal.SIGTERM, on_signal)
+        signal.signal(signal.SIGHUP, on_signal)
+    out = getattr(sys.stdout, "buffer", sys.stdout)
+    for attempt in range(20):
+        try:
+            r = api("GET", "/v1/jobs/%s/logs?follow=1&offset=%d" % (job, offset), timeout=None, stream=True)
+            while True:
+                chunk = r.read1(65536) if hasattr(r, "read1") else r.readline()
+                if not chunk:
+                    break
+                out.write(chunk)
+                out.flush()
+                offset += len(chunk)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            sys.stderr.write("gpurun: log stream interrupted (%r); reconnecting\n" % e)
+            time.sleep(min(2 ** attempt, 10))
+            continue
+        v = api("GET", "/v1/jobs/%s?wait_s=30" % job)
+        if v["state"] not in ("starting", "running"):
+            return v
+    return api("GET", "/v1/jobs/%s" % job)
+
+
+def run(lease, argv, detach=False, cwd=None, notify_signal=None, notify_before=None):
+    if not argv:
+        die("no command given; usage: gpurun LEASE -- CMD...")
+    body = {"argv": argv, "cwd": cwd or os.getcwd(), "env": dict(os.environ), "detach": detach,
+            "user": "%d:%d" % (os.getuid(), os.getgid())}
+    if notify_signal:
+        body["notify_signal"] = notify_signal
+        if notify_before:
+            body["notify_before"] = notify_before
+    v = api("POST", "/v1/leases/%s/jobs" % lease, body, timeout=180)
+    if not detach:  # expiry warnings come from the lease watcher instead
+        v["warnings"] = [w for w in v.get("warnings") or [] if not w.startswith("lease expires")]
+    warn(v)
+    if v["state"] == "failed":
+        die("job failed to start: %s" % v.get("error"))
+    if detach:
+        show(v)
+        sys.stderr.write("gpurun: %s running detached; follow with `gpurun logs -f %s`, stop with "
+                         "`gpurun stop %s`\n" % (v["job_id"], v["job_id"], v["job_id"]))
+        return 0
+    v = follow(v["job_id"], lease=v["lease_id"])
+    if v.get("exit_code") is None:
+        die("%s ended without an exit code (%s)" % (v["job_id"], v.get("error") or v["state"]))
+    return v["exit_code"]
+
+
+def mcp_bridge():
+    """stdio MCP server that forwards every JSON-RPC message to the coordinator's /mcp endpoint.
+
+    For agent harnesses that start MCP servers as local processes (e.g. Harbor's task/agent
+    `mcp_servers` with transport stdio): no token in any config file, it comes from the environment
+    or /etc/gpucoord/env like every other gpurun command.
+    """
+    import threading
+    url, tok = cfg()
+    lock, threads = threading.Lock(), []
+
+    def send(obj):
+        with lock:
+            sys.stdout.write(json.dumps(obj) + "\n")
+            sys.stdout.flush()
+
+    def handle(line):
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            return send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+        ids = [m.get("id") for m in (msg if isinstance(msg, list) else [msg]) if isinstance(m, dict) and "id" in m]
+        req = urllib.request.Request(url + "/mcp", data=line.encode(), method="POST", headers={
+            "Authorization": "Bearer " + tok, "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream"})
+        for attempt in range(16):
+            try:
+                r = urllib.request.urlopen(req, timeout=360)
+                body = r.read()
+                if r.status == 202 or not body.strip():
+                    return
+                out = json.loads(body.decode())
+                for o in (out if isinstance(out, list) else [out]):
+                    send(o)
+                return
+            except urllib.error.HTTPError as e:
+                try:
+                    err = json.loads(e.read().decode())
+                    if isinstance(err, dict) and "error" in err and "jsonrpc" in err:
+                        for i in ids:
+                            send(dict(err, id=i))
+                        return
+                    text = err.get("error") if isinstance(err, dict) else str(err)
+                except ValueError:
+                    text = str(e)
+                break
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                text = "cannot reach gpucoord at %s: %s" % (url, e)
+                if isinstance(getattr(e, "reason", e), ConnectionRefusedError) and attempt < 15:
+                    time.sleep(2)  # never reached the server: safe to retry (coordinator restarting)
+                    continue
+                break
+        for i in ids:
+            send({"jsonrpc": "2.0", "id": i, "error": {"code": -32000, "message": text}})
+
+    for line in sys.stdin:
+        if line.strip():
+            t = threading.Thread(target=handle, args=(line,))
+            t.daemon = True
+            t.start()
+            threads.append(t)
+    for t in threads:
+        t.join(400)
+    return 0
+
+
+def new_lease(a):
+    """POST a lease; with --retry-denied, retry transient denials (own open leases, budget window)
+    until the --wait time is used up. Returns (view, seconds of --wait left)."""
+    t0 = time.time()
+    while True:
+        v = api("POST", "/v1/leases", {"gpus": a.gpus, "hours": a.hours, "purpose": a.purpose, "wait_s": 0})
+        left = a.wait - (time.time() - t0)
+        if v.get("state") != "denied" or not getattr(a, "retry_denied", False) or not v.get("retryable") \
+                or left <= 0:
+            return v, max(left, 0)
+        sys.stderr.write("gpurun: denied (%s); retrying for up to %ds more\n" % (v.get("reason"), left))
+        time.sleep(min(15, max(left, 1)))
+
+
+def main(argv):
+    # shorthand: gpurun [--detach] [--cwd D] L12 -- cmd...
+    cmds = {"request", "wait", "extend", "release", "status", "run", "logs", "stop", "batch", "mcp", "-h", "--help"}
+    if argv and argv[0] not in cmds:
+        argv = ["run"] + argv
+    ap = argparse.ArgumentParser(prog="gpurun", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("request")
+    p.add_argument("gpus", type=int)
+    p.add_argument("hours", type=float)
+    p.add_argument("-p", "--purpose", default="")
+    p.add_argument("-w", "--wait", type=float, default=0, help="seconds to wait if queued")
+    p.add_argument("--retry-denied", action="store_true", help="retry denials that clear by themselves (your other leases ending, budget window) within --wait")
+    p = sub.add_parser("wait")
+    p.add_argument("lease")
+    p.add_argument("-t", "--timeout", type=float, default=300)
+    p = sub.add_parser("extend")
+    p.add_argument("lease")
+    p.add_argument("hours", type=float)
+    p = sub.add_parser("release")
+    p.add_argument("lease", nargs="?")
+    p.add_argument("--all", action="store_true", help="release every open (queued or granted) lease of this agent")
+    sub.add_parser("status")
+    sig_help = ("send this signal (USR1, USR2, INT, TERM, HUP) to CMD before the lease expires, so it can "
+                "checkpoint; CMD must handle it (unhandled, it terminates the process)")
+    p = sub.add_parser("run")
+    p.add_argument("--detach", "-d", action="store_true")
+    p.add_argument("--cwd")
+    p.add_argument("--notify-signal", metavar="SIG", help=sig_help)
+    p.add_argument("--notify-before", metavar="DUR", help="how long before expiry, e.g. 5m (default 5m)")
+    p.add_argument("lease")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    p = sub.add_parser("logs")
+    p.add_argument("-f", "--follow", action="store_true")
+    p.add_argument("--tail", type=int)
+    p.add_argument("job")
+    p = sub.add_parser("stop")
+    p.add_argument("job")
+    sub.add_parser("mcp", help="run a stdio MCP server that forwards to the coordinator (for agent harnesses)")
+    p = sub.add_parser("batch")
+    p.add_argument("-g", "--gpus", type=int, required=True)
+    p.add_argument("-t", "--hours", type=float, required=True)
+    p.add_argument("-p", "--purpose", default="")
+    p.add_argument("-w", "--wait", type=float, default=600, help="max seconds to wait in the queue")
+    p.add_argument("--retry-denied", action="store_true", help="retry denials that clear by themselves (your other leases ending, budget window) within --wait")
+    p.add_argument("--cwd")
+    p.add_argument("--notify-signal", metavar="SIG", help=sig_help)
+    p.add_argument("--notify-before", metavar="DUR", help="how long before expiry, e.g. 5m (default 5m)")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    a = ap.parse_args(argv)
+
+    if a.cmd == "request":
+        # Create the lease without waiting, so its id is known before any long wait; the wait itself
+        # uses retriable GETs and survives a coordinator restart.
+        v, left = new_lease(a)
+        if v["state"] == "queued" and left > 0:
+            sys.stderr.write("gpurun: %s queued (position %s); waiting up to %ds\n"
+                             % (v["lease_id"], v.get("queue_position"), left))
+            v = wait_lease(v["lease_id"], left)
+        show(v)
+        return lease_exit(v)
+    if a.cmd == "wait":
+        v = wait_lease(a.lease, a.timeout)
+        show(v)
+        return lease_exit(v)
+    if a.cmd == "extend":
+        v = api("POST", "/v1/leases/%s/extend" % a.lease, {"hours": a.hours})
+        show(v)
+        return 0 if v.get("extended") else 4
+    if a.cmd == "release":
+        if a.all:
+            opened = [l["lease_id"] for l in api("GET", "/v1/status").get("leases", [])
+                      if l["state"] in ("queued", "granted")]
+            show([api("POST", "/v1/leases/%s/release" % l, {}) for l in opened])
+            return 0
+        if not a.lease:
+            die("give a lease id, or --all")
+        show(api("POST", "/v1/leases/%s/release" % a.lease, {}))
+        return 0
+    if a.cmd == "status":
+        show(api("GET", "/v1/status"))
+        return 0
+    if a.cmd == "run":
+        cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
+        return run(a.lease, cmd, a.detach, a.cwd, a.notify_signal, a.notify_before)
+    if a.cmd == "logs":
+        if a.follow:
+            j = api("GET", "/v1/jobs/%s" % a.job)
+            v = follow(a.job, detach_on_exit=True, lease=j["lease_id"] if j["state"] == "running" else None)
+            sys.stderr.write("gpurun: %s %s exit_code=%s\n" % (v["job_id"], v["state"], v.get("exit_code")))
+            return 0
+        url = "/v1/jobs/%s/logs" % a.job + ("?tail=%d" % a.tail if a.tail else "")
+        r = api("GET", url, stream=True)
+        out = getattr(sys.stdout, "buffer", sys.stdout)
+        out.write(r.read())
+        return 0
+    if a.cmd == "mcp":
+        return mcp_bridge()
+    if a.cmd == "stop":
+        show(api("POST", "/v1/jobs/%s/stop" % a.job, {}, timeout=120))
+        return 0
+    if a.cmd == "batch":
+        cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
+        if not cmd:
+            die("no command given")
+        v, left = new_lease(a)
+        warn(v)
+        if v["state"] == "queued":
+            sys.stderr.write("gpurun: %s queued (position %s); waiting up to %ds\n"
+                             % (v["lease_id"], v.get("queue_position"), left))
+            v = wait_lease(v["lease_id"], max(left, 1))
+        if v["state"] != "granted":
+            if v["state"] == "queued":
+                api("POST", "/v1/leases/%s/release" % v["lease_id"], {})
+            show(v)
+            die("no GPUs: %s" % (v.get("reason") or v["state"]), lease_exit(v))
+        lease = v["lease_id"]
+        sys.stderr.write("gpurun: %s granted GPUs %s until %s\n" % (lease, v.get("gpu_indices"), v.get("expires_at")))
+        try:
+            return run(lease, cmd, False, a.cwd, a.notify_signal, a.notify_before)
+        finally:
+            r = api("POST", "/v1/leases/%s/release" % lease, {})
+            sys.stderr.write("gpurun: released %s (%.3f GPU-h charged)\n" % (lease, r.get("charged_gpu_hours", 0)))
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

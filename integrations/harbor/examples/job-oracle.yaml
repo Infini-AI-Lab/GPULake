@@ -1,0 +1,17 @@
+# Oracle run of the example tasks (no LLM): checks the gpucoord + Harbor wiring end to end.
+#   PYTHONPATH=~/gpucoord/integrations/harbor harbor run -c integrations/harbor/examples/job-oracle.yaml -y \
+#       --plugin gpucoord_harbor:GpucoordPlugin   # verifier queue time outside Harbor's verifier timeout
+job_name: gpucoord-oracle
+jobs_dir: jobs
+n_attempts: 1
+n_concurrent_trials: 2
+environment:
+  import_path: gpucoord_harbor:GpucoordDockerEnvironment
+  delete: true
+  kwargs:
+    gpucoord_config: ~/.gpucoord.yaml   # the coordinator this job uses (admin socket + public URL)
+    gpucoord_user: harbor-oracle       # budgets/limits apply to this gpucoord user
+agents:
+  - name: oracle
+datasets:
+  - path: integrations/harbor/examples/tasks

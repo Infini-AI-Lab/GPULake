@@ -1,0 +1,145 @@
+"""gpuctl: host-side admin CLI (talks to the daemon's unix socket)."""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import socket
+import sys
+
+from .config import load_config
+
+CLIENT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "client", "gpurun")
+
+
+class UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=60)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(60)
+        self.sock.connect(self.path)
+
+
+def call(sock, method, path, body=None):
+    c = UnixHTTP(sock)
+    try:
+        c.request(method, path, body=json.dumps(body) if body is not None else None,
+                  headers={"Content-Type": "application/json"})
+    except (FileNotFoundError, ConnectionRefusedError):
+        sys.exit(f"gpuctl: daemon not running (no admin socket at {sock})")
+    r = c.getresponse()
+    data = json.loads(r.read() or b"null")
+    if r.status >= 400:
+        sys.exit(f"gpuctl: {data.get('error', data)}")
+    return data
+
+
+def print_status(s):
+    print(f"pool: {s['summary']['pool_gpus']} GPUs, {s['summary']['free_gpus']} free, "
+          f"{s['summary']['queued_requests']} queued")
+    print(f"{'idx':>3}  {'pool':9} {'lease':6} {'alloc':5} {'mem MiB':>8} {'util':>4}  uuid")
+    for g in s["gpus"]:
+        note = f"  (blocked: {g['lingering_job']} still stopping)" if g.get("lingering_job") else ""
+        print(f"{g['index']:>3}  {g['pool']:9} {g['lease'] or '-':6} {'yes' if g['allocatable'] else '-':5} "
+              f"{g['mem_used_mib']:>8} {g['util']:>3}%  {g['uuid']}{note}")
+    if s["leases"]:
+        print("\nleases:")
+        for l in s["leases"]:
+            extra = (f"gpus={l.get('gpu_indices')} left={l.get('minutes_left')}m" if l["state"] == "granted"
+                     else f"pos={l.get('queue_position')} eta={l.get('eta')}")
+            print(f"  {l['lease_id']:6} {l['state']:8} {l['agent']:30} {l['gpus']}x{l['hours']}h  {extra}  "
+                  f"{(l.get('purpose') or '')[:40]}")
+    if s["jobs"]:
+        print("\njobs:")
+        for j in s["jobs"]:
+            print(f"  {j['job_id']:6} {j['lease_id']:6} {j['state']:8} {' '.join(j['argv'])[:80]}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="gpuctl", description="GPU coordinator admin")
+    ap.add_argument("-c", "--config", default=os.environ.get("GPUCOORD_CONFIG"))
+    ap.add_argument("--json", action="store_true")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status")
+    pp = sub.add_parser("pool", help="add/remove GPUs (index or UUID)")
+    pp.add_argument("action", choices=["add", "remove"])
+    pp.add_argument("gpus", nargs="+")
+    pp.add_argument("--now", action="store_true", help="remove: revoke the lease holding it instead of draining")
+    lp = sub.add_parser("revoke", help="revoke a lease")
+    lp.add_argument("lease")
+    lp.add_argument("--reason", default="")
+    tp = sub.add_parser("token", help="manage agent tokens")
+    tsub = tp.add_subparsers(dest="tcmd", required=True)
+    tc = tsub.add_parser("create")
+    tc.add_argument("--user", required=True)
+    tc.add_argument("--agent", required=True)
+    tc.add_argument("--container", help="bind to this container name (else pinned on first use)")
+    tc.add_argument("--host", action="store_true",
+                    help="token for an agent running on this machine (not in a sandbox): only accepted from "
+                         "127.0.0.1, cannot run jobs")
+    tc.add_argument("--ttl", help="e.g. 7d")
+    tc.add_argument("-q", "--quiet", action="store_true", help="print only the token")
+    tr = tsub.add_parser("revoke")
+    tr.add_argument("--agent")
+    tr.add_argument("--user")
+    tsub.add_parser("list")
+    sub.add_parser("reload", help="reload the policy section of the config")
+    dp = sub.add_parser("docker-args", help="print `docker run` flags for an agent sandbox")
+    dp.add_argument("--user", required=True)
+    dp.add_argument("--agent", required=True)
+    dp.add_argument("--container")
+    dp.add_argument("--ttl")
+    a = ap.parse_args(argv)
+    cfg = load_config(a.config)
+    sock = cfg["server"]["admin_socket"]
+    env_dir = os.path.join(os.path.dirname(cfg["server"]["db"]), "env")
+
+    if a.cmd == "status":
+        s = call(sock, "GET", "/admin/status")
+        print(json.dumps(s, indent=1)) if a.json else print_status(s)
+    elif a.cmd == "pool":
+        for g in a.gpus:
+            print(json.dumps(call(sock, "POST", "/admin/pool", {"action": a.action, "gpu": g, "now": a.now})))
+    elif a.cmd == "revoke":
+        print(json.dumps(call(sock, "POST", f"/admin/leases/{a.lease}/revoke", {"reason": a.reason}), indent=1))
+    elif a.cmd == "token":
+        if a.tcmd == "create":
+            r = call(sock, "POST", "/admin/tokens", {"user": a.user, "agent": a.agent,
+                                                     "container": a.container, "ttl": a.ttl, "host": a.host})
+            print(r["token"] if a.quiet else json.dumps(r, indent=1))
+        elif a.tcmd == "revoke":
+            if not (a.agent or a.user):
+                sys.exit("gpuctl: give --agent and/or --user")
+            print(json.dumps(call(sock, "POST", "/admin/tokens/revoke", {"agent": a.agent, "user": a.user})))
+            if os.path.isdir(env_dir):
+                for f in os.listdir(env_dir):
+                    u, _, ag = f[:-4].partition("--")
+                    if f.endswith(".env") and (a.user in (None, u)) and (a.agent in (None, ag)):
+                        os.unlink(os.path.join(env_dir, f))
+        else:
+            for t in call(sock, "GET", "/admin/tokens"):
+                where = "host" if t["host"] else f"container={t['container']}"
+                print(f"{t['user']}/{t['agent']:24} {where} revoked={t['revoked']}")
+    elif a.cmd == "reload":
+        print(json.dumps(call(sock, "POST", "/admin/reload")))
+    elif a.cmd == "docker-args":
+        r = call(sock, "POST", "/admin/tokens", {"user": a.user, "agent": a.agent,
+                                                 "container": a.container, "ttl": a.ttl})
+        # The token goes in a 0600 env file, not on the docker command line (visible in `ps`).
+        os.makedirs(env_dir, mode=0o700, exist_ok=True)
+        path = os.path.join(env_dir, f"{a.user}--{a.agent}.env")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(f"GPU_COORD_URL={r['url']}\nGPU_COORD_TOKEN={r['token']}\n")
+        args = [f"--env-file {path}", f"-v {CLIENT}:/usr/local/bin/gpurun:ro"]
+        if a.container:
+            args.insert(0, f"--name {a.container}")
+        print(" ".join(args))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": ["Bash(gpurun:*)", "mcp__gpu"]
+  },
+  "env": {
+    "BASH_DEFAULT_TIMEOUT_MS": "600000",
+    "BASH_MAX_TIMEOUT_MS": "3600000"
+  },
+  "hooks": {
+    "SessionEnd": [
+      {
+        "hooks": [
+          { "type": "command", "command": "gpurun release --all >/dev/null 2>&1 || true", "timeout": 60 }
+        ]
+      }
+    ]
+  }
+}

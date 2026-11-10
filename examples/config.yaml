@@ -1,0 +1,42 @@
+# gpu-coordinatord config. Everything here is optional; see gpucoord/config.py for defaults.
+server:
+  listen: ["127.0.0.1:7070", "10.100.0.1:7070"]   # 10.100.0.1 = docker0 on this host
+  public_url: http://10.100.0.1:7070               # what sandboxes get as GPU_COORD_URL
+  admin_socket: ~/.gpucoord/admin.sock               # gpuctl; keep it short (<100 bytes)
+  db: ~/.gpucoord/gpucoord.db
+  log_dir: ~/.gpucoord/logs
+
+pool:
+  # GPUs the coordinator manages (indices or UUIDs). Seeds the pool on first start only;
+  # afterwards use `gpuctl pool add/remove`. GPUs not in the pool are never touched.
+  initial: [4, 5]
+  settle: 120s          # a pool GPU used by someone outside the coordinator must be idle this long
+  busy_mem_mib: 1024
+  respect_foreign: true # false = ignore other users' processes on pool GPUs (dev/tests only)
+
+runner:
+  shm_size: 32g
+  stop_timeout: 30      # SIGTERM -> SIGKILL
+  attach_grace: 15s     # foreground job is stopped this long after its gpurun client disappears
+  notify_before: 5m     # default lead time for the opt-in pre-expiry signal (--notify-signal)
+  extra_args: []        # extra `docker run` flags for job containers
+
+policy:
+  idle_reclaim: 15m     # granted lease with no jobs and no GPU activity -> reclaimed
+  claim_deadline: 5m    # a grant from the queue must reach the agent (any call) by then, else requeued
+  expiry_warning: 10m
+  expiry_grace: 2m      # jobs are stopped this long after expires_at
+  defaults:             # per agent ("user/agent")
+    max_gpus_per_lease: 2
+    max_hours_per_lease: 2
+    max_concurrent_gpus: 2
+    max_pending_requests: 1
+    max_extensions: 2
+    priority: 0
+    budgets:            # GPU-hours in a rolling window; all must hold
+      - {gpu_hours: 2, window: 8h}
+      - {gpu_hours: 12, window: 7d}
+  agents:               # fnmatch on "user/agent", merged over defaults in order
+    "zhuominc/bench-*": {priority: 10, max_hours_per_lease: 4}
+  users:                # summed over all of a user's agents; "default" applies to everyone
+    default: {max_concurrent_gpus: 2, budgets: [{gpu_hours: 8, window: 8h}]}

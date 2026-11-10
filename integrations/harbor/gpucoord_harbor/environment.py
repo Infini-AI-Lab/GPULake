@@ -1,0 +1,367 @@
+"""Harbor Docker environment whose trials get GPUs through gpucoord instead of attached devices.
+
+Use it in place of Harbor's `docker` environment:
+
+    environment:
+      import_path: gpucoord_harbor:GpucoordDockerEnvironment
+      kwargs: {gpucoord_config: ~/.gpucoord.yaml, gpucoord_user: my-eval}
+
+Per trial it:
+  * runs the task's `main` container **without GPUs**. Tasks that declare `[environment] gpus = N`
+    are accepted (Harbor's plain docker backend rejects them, hence the old `override_gpus: 0` plus a
+    device-pinning compose overlay);
+  * puts the task workdir and /tests on anonymous volumes (seeded from the image), so gpucoord job
+    containers, which mount the sandbox's volumes, see the agent's files and the tests;
+  * mints a gpucoord token bound to the container (agent identity = trial session id), plus a second
+    identity `<session>.verify` for the verifier, and installs the `gpurun` client, /etc/gpucoord/env,
+    the gpucoord skill + guide and short instructions where Harbor's agents read them;
+  * wraps the verifier's test script in `gpurun batch -g N` when the task declares GPUs, so tests
+    that need a GPU still get one (set `gpucoord_verifier_gpus: 0` to disable);
+  * on stop: releases everything, waits for the trial's job containers to exit, writes
+    `<trial_dir>/gpucoord_usage.json`, and revokes the tokens.
+
+MCP: add `{name: gpu, transport: stdio, command: gpurun, args: [mcp]}` to the agent's `mcp_servers`
+in the job config; the bridge reads the token from /etc/gpucoord/env.
+"""
+from __future__ import annotations
+
+import asyncio
+import http.client
+import json
+import os
+import shlex
+import socket
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlencode, urlparse
+
+from harbor.environments.docker.docker import DockerEnvironment
+from harbor.models.task.config import NetworkMode, NetworkPolicy
+
+# gpucoord checkout (for client/gpurun, the skill and the guide): this file's repo when run from the
+# checkout or an editable install; otherwise set GPUCOORD_REPO or the `gpucoord_repo` kwarg.
+_DEFAULT_REPO = Path(__file__).resolve().parents[3]
+
+# Where Harbor 0.21's installed agents read always-on instructions:
+#   claude-code runs with CLAUDE_CONFIG_DIR=/logs/agent/sessions, codex with CODEX_HOME=/tmp/codex-home.
+# The plain locations are for other harnesses started inside the container.
+DEFAULT_INSTRUCTION_FILES = {
+    "/logs/agent/sessions/CLAUDE.md": "claude-code/CLAUDE.md",
+    "/tmp/codex-home/AGENTS.md": "codex/AGENTS.md",
+    "~/.claude/CLAUDE.md": "claude-code/CLAUDE.md",
+    "~/.codex/AGENTS.md": "codex/AGENTS.md",
+}
+# Skill locations: Harbor copies ~/.claude/skills into CLAUDE_CONFIG_DIR; Codex reads ~/.agents/skills.
+SKILL_DIRS = ("~/.claude/skills", "~/.agents/skills", "~/.codex/skills")
+
+# trial_name -> live environment, so GpucoordPlugin's trial hooks can find a trial's environment.
+ENVIRONMENTS: dict[str, "GpucoordDockerEnvironment"] = {}
+
+
+class _Admin:
+    """Minimal client for the coordinator's admin API (unix socket, host only)."""
+
+    def __init__(self, sock: str):
+        self.sock = sock
+
+    def call(self, method: str, path: str, body: dict | None = None) -> dict:
+        c = http.client.HTTPConnection("localhost", timeout=30)
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(30)
+        try:
+            s.connect(self.sock)
+        except OSError as e:
+            raise RuntimeError(f"gpucoord admin socket {self.sock} unreachable: {e}") from e
+        c.sock = s
+        c.request(method, path, body=json.dumps(body) if body is not None else None,
+                  headers={"Content-Type": "application/json"})
+        r = c.getresponse()
+        data = json.loads(r.read() or b"null")
+        if r.status >= 400:
+            raise RuntimeError(f"gpucoord {method} {path}: {data}")
+        return data
+
+
+def _load_gpucoord_config(path: str) -> dict:
+    cfg = {"admin_socket": "~/.gpucoord/admin.sock", "public_url": "http://10.100.0.1:7070",
+           "stop_timeout": 30}
+    p = os.path.expanduser(path)
+    if os.path.exists(p):
+        import yaml
+        raw = yaml.safe_load(open(p)) or {}
+        cfg["admin_socket"] = raw.get("server", {}).get("admin_socket", cfg["admin_socket"])
+        cfg["public_url"] = raw.get("server", {}).get("public_url", cfg["public_url"])
+        cfg["stop_timeout"] = raw.get("runner", {}).get("stop_timeout", cfg["stop_timeout"])
+    cfg["admin_socket"] = os.path.expanduser(cfg["admin_socket"])
+    return cfg
+
+
+class GpucoordDockerEnvironment(DockerEnvironment):
+    def __init__(self, *args, gpucoord_config: str = "~/.gpucoord.yaml", gpucoord_user: str = "harbor",
+                 gpucoord_shared_paths: list[str] | None = None, gpucoord_verifier_gpus: int | None = None,
+                 gpucoord_verifier_hours: float = 0.5, gpucoord_verifier_wait_s: int = 3600,
+                 gpucoord_token_ttl: str = "2d", gpucoord_instruction_files: dict | None = None,
+                 gpucoord_repo: str | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._gc_repo = Path(os.path.expanduser(gpucoord_repo or os.environ.get("GPUCOORD_REPO") or _DEFAULT_REPO))
+        if not (self._gc_repo / "client/gpurun").is_file():
+            raise RuntimeError(f"gpucoord checkout not found at {self._gc_repo} (no client/gpurun); "
+                               "set the gpucoord_repo environment kwarg or GPUCOORD_REPO")
+        self._gc = _load_gpucoord_config(gpucoord_config)
+        self._gc_admin = _Admin(self._gc["admin_socket"])
+        self._gc_user = gpucoord_user
+        self._gc_agent = self.session_id
+        self._gc_shared_paths = gpucoord_shared_paths
+        task_gpus = int(self.task_env_config.gpus or 0)
+        self._gc_verifier_gpus = task_gpus if gpucoord_verifier_gpus is None else int(gpucoord_verifier_gpus)
+        self._gc_verifier_hours = float(gpucoord_verifier_hours)
+        self._gc_verifier_wait_s = int(gpucoord_verifier_wait_s)
+        self._gc_ttl = gpucoord_token_ttl
+        self._gc_instructions = DEFAULT_INSTRUCTION_FILES if gpucoord_instruction_files is None \
+            else dict(gpucoord_instruction_files)
+        self._gc_container: str | None = None
+        self._gc_verify_token: str | None = None
+        self._gc_verify_lease: str | None = None  # pre-acquired by GpucoordPlugin (outside Harbor's timer)
+        self._gc_trial = Path(self.trial_paths.trial_dir).name
+        ENVIRONMENTS[self._gc_trial] = self
+        self._gc_tmp = tempfile.TemporaryDirectory(prefix="gpucoord-harbor-")
+        self._gc_override = Path(self._gc_tmp.name) / f"{self.session_id}-gpucoord.yaml"
+        self._gc_override.write_text('{"services": {"main": {}}}\n')
+        # Tasks without internet (or with an allowlist) still need the coordinator: Harbor's egress
+        # sidecar owns the network namespace, so allow the coordinator's address there (job containers
+        # join the same namespace and keep the task's policy).
+        self._gc_host = urlparse(self._gc["public_url"]).hostname
+        ev = getattr(self, "_env_vars", None)
+        if ev is not None and getattr(self, "_enable_egress_control", False):
+            if ev.egress_control_initial_network_mode in (NetworkMode.NO_NETWORK.value, NetworkMode.ALLOWLIST.value):
+                hosts = (ev.egress_control_initial_allowed_hosts or "").split()
+                ev.egress_control_initial_network_mode = NetworkMode.ALLOWLIST.value
+                ev.egress_control_initial_allowed_hosts = " ".join(hosts + [self._gc_host])
+
+    # ------------------------------------------------------------------ Harbor hooks
+    @property
+    def capabilities(self):
+        # GPUs are provided through gpucoord: accept tasks with `gpus = N`, never attach devices.
+        return super().capabilities.model_copy(update={"gpus": True})
+
+    @property
+    def _docker_compose_paths(self) -> list[Path]:
+        paths = list(super()._docker_compose_paths)
+        override = getattr(self, "_gc_override", None)
+        return paths + [override] if override is not None else paths
+
+    async def _run_docker_compose_command(self, command, *args, **kwargs):
+        if command and command[0] == "up":  # the image exists now: we can read its WORKDIR
+            await asyncio.to_thread(self._gc_write_override)
+        return await super()._run_docker_compose_command(command, *args, **kwargs)
+
+    def _gc_policy(self, policy: NetworkPolicy) -> NetworkPolicy:
+        if policy.network_mode == NetworkMode.PUBLIC:
+            return policy
+        hosts = list(policy.allowed_hosts) if policy.network_mode == NetworkMode.ALLOWLIST else []
+        return NetworkPolicy(network_mode=NetworkMode.ALLOWLIST, allowed_hosts=hosts + [self._gc_host])
+
+    async def _apply_network_policy(self, network_policy: NetworkPolicy) -> None:
+        await super()._apply_network_policy(self._gc_policy(network_policy))
+
+    async def start(self, force_build: bool):
+        if self.network_policy.network_mode != NetworkMode.PUBLIC and not getattr(self, "_enable_egress_control", False):
+            raise RuntimeError("this task restricts network access, but Docker egress control is unavailable here; "
+                               "without it the sandbox could not reach the gpucoord coordinator")
+        await super().start(force_build)
+        try:
+            await self._gc_setup()
+        except Exception as e:
+            raise RuntimeError(f"gpucoord setup failed for {self.session_id}: {e}") from e
+
+    async def exec(self, command: str, cwd: str | None = None, env: dict[str, str] | None = None,
+                   timeout_sec: int | None = None, user: str | int | None = None):
+        if self._gc_verify_token and self._gc_is_verifier_command(command):
+            await self.gc_agent_ended()  # no-op if the plugin already did it
+            log = "2>>/logs/verifier/gpucoord.log"
+            if self._gc_verify_lease:  # GPUs already granted (GpucoordPlugin): just run on them
+                L = self._gc_verify_lease
+                command = (f"gpurun {L} -- bash -c {shlex.quote(command)} {log}; rc=$?; "
+                           f"gpurun release {L} >/dev/null {log}; exit $rc")
+                env = dict(env or {}, GPU_COORD_TOKEN=self._gc_verify_token)
+            elif self._gc_verifier_gpus > 0:
+                # Without the plugin the queue wait counts against Harbor's verifier timeout.
+                purpose = f"harbor verifier {self.session_id}"
+                command = (f"gpurun batch -g {self._gc_verifier_gpus} -t {self._gc_verifier_hours:g} "
+                           f"-w {self._gc_verifier_wait_s} --retry-denied -p {shlex.quote(purpose)} "
+                           f"-- bash -c {shlex.quote(command)} {log}")
+                env = dict(env or {}, GPU_COORD_TOKEN=self._gc_verify_token)
+        return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user)
+
+    # ------------------------------------------------------------------ called by GpucoordPlugin hooks
+    async def gc_agent_ended(self):
+        """The agent phase is over: give its GPUs back (stops its jobs) so others and the verifier can use them."""
+        if self._gc_container is None or getattr(self, "_gc_agent_done", False):
+            return
+        self._gc_agent_done = True
+        try:
+            await DockerEnvironment.exec(self, "gpurun release --all >/dev/null 2>&1 || true", user="root",
+                                         timeout_sec=120)
+        except Exception:
+            pass
+        await self._gc_end_open("harbor: agent phase ended", verifier=False)
+
+    async def gc_before_verification(self):
+        """Lease the verifier's GPUs *before* Harbor starts the verifier timer, so queue time doesn't
+        count against `[verifier] timeout_sec`."""
+        await self.gc_agent_ended()
+        if not self._gc_verify_token or self._gc_verifier_gpus <= 0 or self._gc_verify_lease:
+            return
+        purpose = shlex.quote(f"harbor verifier {self.session_id}")
+        t0 = time.monotonic()
+        r = await DockerEnvironment.exec(
+            self, f"gpurun request {self._gc_verifier_gpus} {self._gc_verifier_hours:g} -p {purpose} "
+                  f"-w {self._gc_verifier_wait_s} --retry-denied 2>>/logs/verifier/gpucoord.log",
+            user="root", env={"GPU_COORD_TOKEN": self._gc_verify_token},
+            timeout_sec=self._gc_verifier_wait_s + 300)
+        try:
+            v = json.loads(r.stdout or "")
+        except ValueError:
+            v = {}
+        if v.get("state") == "granted":
+            self._gc_verify_lease = v["lease_id"]
+            self.logger.info(f"gpucoord: verifier lease {v['lease_id']} GPUs {v.get('gpu_indices')} after "
+                             f"{time.monotonic() - t0:.0f}s in the queue")
+        else:  # the verifier command will try once more (gpurun batch) and fail clearly if it can't
+            self.logger.warning(f"gpucoord: no verifier GPUs for {self.session_id}: {v.get('reason') or v.get('state') or r.stdout}")
+            await self._gc_end_open("harbor: verifier lease not granted", verifier=True, agent=False)
+
+    async def stop(self, delete: bool):
+        ENVIRONMENTS.pop(self._gc_trial, None)
+        try:
+            if self._gc_container:
+                await self._gc_teardown()
+        except Exception as e:  # never block Harbor's own cleanup
+            self.logger.warning(f"gpucoord teardown for {self.session_id} failed: {e}")
+        finally:
+            await super().stop(delete)
+
+    # ------------------------------------------------------------------ gpucoord
+    @staticmethod
+    def _gc_is_verifier_command(command: str) -> bool:
+        return "/tests/" in command and "/logs/verifier" in command and "gpurun batch" not in command
+
+    def _gc_image_workdir(self) -> str | None:
+        image = self.task_env_config.docker_image if getattr(self, "_use_prebuilt", False) \
+            else getattr(self, "_main_image_name", None)
+        if not image:
+            return None
+        r = subprocess.run(["docker", "image", "inspect", "-f", "{{.Config.WorkingDir}}", image],
+                           capture_output=True, text=True)
+        return r.stdout.strip() or None if r.returncode == 0 else None
+
+    def _gc_write_override(self):
+        workdir = self.task_env_config.workdir or self._gc_image_workdir() or "/app"
+        paths = self._gc_shared_paths if self._gc_shared_paths is not None else [workdir, "/tests"]
+        shared = []
+        for p in paths:
+            if p and p != "/" and p not in shared:
+                shared.append(p)
+        main = {
+            # Anonymous volumes: seeded from the image on creation; job containers use --volumes-from.
+            "volumes": shared + [f"{self._gc_repo / 'client' / 'gpurun'}:/usr/local/bin/gpurun:ro"],
+            "environment": {"GPU_COORD_URL": self._gc["public_url"],
+                            "BASH_DEFAULT_TIMEOUT_MS": "600000", "BASH_MAX_TIMEOUT_MS": "3600000"},
+            "labels": {"gpucoord.harbor.session": self.session_id},
+        }
+        self._gc_override.write_text(json.dumps({"services": {"main": main}}, indent=1))
+        self._gc_shared = shared
+
+    async def _gc_call(self, method, path, body=None):
+        return await asyncio.to_thread(self._gc_admin.call, method, path, body)
+
+    async def _gc_setup(self):
+        r = await self._run_docker_compose_command(["ps", "-q", "main"])
+        cid = (r.stdout or "").strip().splitlines()[0]
+        name = subprocess.run(["docker", "inspect", "-f", "{{.Name}}", cid], capture_output=True, text=True,
+                              check=True).stdout.strip().lstrip("/")
+        tok = (await self._gc_call("POST", "/admin/tokens", {
+            "user": self._gc_user, "agent": self._gc_agent, "container": name, "ttl": self._gc_ttl}))["token"]
+        self._gc_container = name
+        self._gc_verify_token = (await self._gc_call("POST", "/admin/tokens", {
+            "user": self._gc_user, "agent": self._gc_agent + ".verify", "container": name,
+            "ttl": self._gc_ttl}))["token"]
+
+        stage = Path(self._gc_tmp.name) / "stage"
+        (stage / "skill" / "gpucoord").mkdir(parents=True, exist_ok=True)
+        (stage / "skill" / "gpucoord" / "SKILL.md").write_text(
+            (self._gc_repo / "integrations/skill/gpucoord/SKILL.md").read_text())
+        (stage / "skill" / "gpucoord" / "guide.md").write_text((self._gc_repo / "docs/AGENT_GUIDE.md").read_text())
+        for i, (dest, src) in enumerate(self._gc_instructions.items()):
+            (stage / f"instr-{i}.md").write_text((self._gc_repo / "integrations" / src).read_text())
+        envf = stage / "env"
+        envf.write_text(f"GPU_COORD_URL={self._gc['public_url']}\nGPU_COORD_TOKEN={tok}\n")
+        await self.upload_dir(stage, "/opt/gpucoord-harbor")
+        envf.unlink()
+
+        homes = ['/root']
+        if self.default_user not in (None, "root", 0):
+            homes.append(f'$(getent passwd {shlex.quote(str(self.default_user))} | cut -d: -f6)')
+        script = ["set -e", "mkdir -p /etc/gpucoord",
+                  "mv /opt/gpucoord-harbor/env /etc/gpucoord/env", "chmod 644 /etc/gpucoord/env",
+                  "chmod -R a+rX /opt/gpucoord-harbor"]
+        for h in homes:
+            for d in SKILL_DIRS:
+                p = d.replace("~", h)
+                script += [f'mkdir -p "{p}"', f'cp -r /opt/gpucoord-harbor/skill/gpucoord "{p}/"']
+        for i, dest in enumerate(self._gc_instructions):
+            targets = [dest.replace("~", h) for h in homes] if dest.startswith("~") else [dest]
+            for t in targets:
+                script += [f'mkdir -p "$(dirname "{t}")"',
+                           f'{{ [ -f "{t}" ] && echo; cat /opt/gpucoord-harbor/instr-{i}.md; }} >> "{t}"']
+        if self.default_user not in (None, "root", 0):
+            u = shlex.quote(str(self.default_user))
+            script += [f'chown -R {u} "{h}/.claude" "{h}/.agents" "{h}/.codex" 2>/dev/null || true'
+                       for h in homes[1:]]
+            script += [f"chown -R {u} /logs/agent/sessions /tmp/codex-home 2>/dev/null || true"]
+        res = await DockerEnvironment.exec(self, " && ".join(script), user="root")
+        if res.return_code != 0:
+            raise RuntimeError(f"installing gpucoord files failed: {res.stdout} {res.stderr}")
+        self.logger.info(f"gpucoord: {self._gc_user}/{self._gc_agent} bound to {name}; shared {self._gc_shared}")
+
+    async def _gc_end_open(self, reason: str, verifier: bool = True, agent: bool = True):
+        """Revoke (host side, admin API) the trial's leases that are still open, e.g. when the sandbox
+        died before `gpurun release --all` could run in it."""
+        try:
+            usage = await self._gc_call("GET", "/admin/leases?" + urlencode({"user": self._gc_user, "agent": self._gc_agent})) \
+                if agent else {"leases": []}
+            if verifier:
+                v = await self._gc_call("GET", "/admin/leases?" + urlencode({"user": self._gc_user, "agent": self._gc_agent + ".verify"}))
+                usage["leases"] += v["leases"]
+            for l in usage["leases"]:
+                if l["state"] in ("queued", "granted"):
+                    await self._gc_call("POST", f"/admin/leases/{l['lease_id']}/revoke", {"reason": reason})
+        except Exception as e:
+            self.logger.warning(f"gpucoord: could not end open leases of {self._gc_agent}: {e}")
+
+    async def _gc_teardown(self):
+        for tok in (None, self._gc_verify_token):
+            try:
+                await DockerEnvironment.exec(self, "gpurun release --all >/dev/null 2>&1 || true", user="root",
+                                             env={"GPU_COORD_TOKEN": tok} if tok else None, timeout_sec=120)
+            except Exception:
+                pass  # sandbox already gone: revoked below
+        await self._gc_end_open("harbor: trial ended")
+        # job containers share this container's volumes and network: let them exit before `compose down`
+        deadline = time.monotonic() + float(self._gc["stop_timeout"]) + 60
+        while time.monotonic() < deadline:
+            left = subprocess.run(["docker", "ps", "-q", "--filter", f"label=gpucoord.sandbox={self._gc_container}"],
+                                  capture_output=True, text=True).stdout.split()
+            if not left:
+                break
+            await asyncio.sleep(2)
+        try:
+            usage = await self._gc_call("GET", "/admin/leases?" + urlencode({"user": self._gc_user, "agent_prefix": self._gc_agent}))
+            out = Path(self.trial_paths.agent_dir).parent / "gpucoord_usage.json"
+            out.write_text(json.dumps(dict(usage, user=self._gc_user, agent=self._gc_agent,
+                                           container=self._gc_container), indent=1))
+        finally:
+            for agent in (self._gc_agent, self._gc_agent + ".verify"):
+                await self._gc_call("POST", "/admin/tokens/revoke", {"user": self._gc_user, "agent": agent})

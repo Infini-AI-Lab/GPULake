@@ -1,0 +1,253 @@
+# gpucoord — GPU coordinator for sandboxed coding agents
+
+Agents run in Docker sandboxes **without GPUs**. They ask the coordinator for
+`N GPUs × T hours`; when a lease is granted, their GPU commands run in a **job
+container** next to the sandbox that has exactly the leased GPUs:
+
+```
+┌─ agent sandbox (no GPUs) ───────────┐  HTTP + bearer token  ┌─ host: gpu-coordinatord ─────────────┐
+│ agent ── MCP tools ─────────────────┼─────────────────────▶ │ /mcp   MCP (streamable HTTP)          │
+│       └─ $ gpurun L3 -- python b.py ┼─────────────────────▶ │ /v1    REST                           │
+│ /work  (volume)                     │ ◀── output, exit code │ scheduler · policy · SQLite ledger   │
+└─────────────────────────────────────┘                       │ docker run --gpus device=<leased>     │
+            ▲ shares volumes + network namespace               │   --volumes-from <sandbox>            │
+            └──────────────── job container ◀──────────────────│   --network container:<sandbox>       │
+                                                               │ pool: the GPUs you give it (e.g. 4,5) │
+                                                               └───────────────────────────────────────┘
+```
+
+* **Same image, same files, same localhost.** The job uses the sandbox's image, its
+  volumes at the same paths, and its network namespace. A server started in a job
+  is on `localhost` from the sandbox. The sandbox's user, dropped capabilities,
+  seccomp/AppArmor options, read-only rootfs and tmpfs mounts are copied onto the job.
+* **Hard enforcement.** A job sees only its leased GPUs. When the lease expires
+  (plus a grace period), is released, or is reclaimed, its job containers are stopped.
+
+## Run it
+
+```bash
+uv venv .venv && uv pip install -e '.[test]'
+cp examples/config.yaml ~/.gpucoord.yaml      # set pool.initial to the GPUs agents may use
+.venv/bin/gpu-coordinatord -c ~/.gpucoord.yaml
+.venv/bin/gpuctl -c ~/.gpucoord.yaml status
+```
+
+### Deploy as a service (systemd user unit)
+
+```bash
+cp examples/config.yaml ~/.gpucoord.yaml                  # pool.initial: [4, 5]
+cp examples/gpucoord.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now gpucoord
+loginctl enable-linger $USER                             # keep it running after logout
+tail -f ~/.gpucoord/daemon.log                            # the user journal may not be readable here
+gpuctl -c ~/.gpucoord.yaml status
+```
+
+* The unit restarts the daemon if it crashes.
+* Leases and jobs live in SQLite (`~/.gpucoord/gpucoord.db`). Running job containers are
+  re-attached after a restart or crash.
+* More than one coordinator can share a Docker host. Give each its own `server.instance`,
+  port, admin socket and database. Job containers are named `<instance>-j<N>` and labelled
+  `gpucoord.instance=<instance>`, so one coordinator never adopts or removes another's jobs.
+
+Launch a sandbox (see `examples/launch_sandbox.sh`):
+
+```bash
+docker run -d $(gpuctl docker-args --user alice --agent agent-17 --container agent-17) \
+  -v /path/to/ws:/work -w /work my-agent-image sleep infinity
+```
+
+`docker-args` creates a token bound to that container name and prints
+`--name …  --env-file ~/.gpucoord/env/<user>--<agent>.env  -v …/client/gpurun:/usr/local/bin/gpurun:ro`.
+The env file sets `GPU_COORD_URL` and `GPU_COORD_TOKEN`. Give each sandbox its own agent name.
+Sandboxes on any user-defined bridge network can reach the host at the docker0 IP
+(`10.100.0.1` on this host). A sandbox with `--network none` cannot reach the coordinator.
+
+## Coding-agent harnesses (Claude Code, Codex)
+
+- **[`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md):** the guide written for models. It covers how leases
+  and jobs work, the rules, recipes, and what to do for each error.
+- **[`integrations/`](integrations/README.md):** a shared Agent Skill, `CLAUDE.md` / `AGENTS.md`
+  blocks, MCP and harness configs, an in-sandbox installer, and `launch_agent.py`, which runs Claude
+  Code or Codex in a gpucoord sandbox:
+  ```bash
+  integrations/launch_agent.py --agent claude --name alice-t7 --workspace ~/work/t7 --image IMG --prompt "..."
+  ```
+- **[`integrations/harbor/`](integrations/harbor/README.md):** Harbor evaluation jobs. Set
+  `environment.import_path: gpucoord_harbor:GpucoordDockerEnvironment`. Each trial then runs in a GPU-less
+  sandbox with its own gpucoord identity and the harness files above. The verifier leases the task's
+  `gpus = N` for the tests. Leases, job containers and tokens are cleaned up at trial end, and per-trial
+  GPU-hours go to `gpucoord_usage.json`.
+
+## Agent interface
+
+**Shell** (`client/gpurun`, Python 3.6+ standard library only):
+
+```bash
+gpurun request 2 0.5 -p "TP2 decode bench"   # exit 0 granted, 3 queued, 4 denied (JSON on stdout)
+gpurun wait L3                               # if queued
+gpurun L3 -- python bench.py --tp 2          # streams output, returns the command's exit code
+gpurun --detach L3 -- python -m sglang.launch_server --port 30000   # then curl localhost:30000
+gpurun logs -f J7 ; gpurun stop J7
+gpurun extend L3 0.5 ; gpurun release L3 ; gpurun status
+gpurun batch -g 1 -t 0.25 -p "unit tests" -- pytest tests/gpu   # request+wait+run+release
+```
+
+* While a foreground job's output streams, `gpurun` checks its lease every 20 s. When the lease
+  nears expiry it prints a warning to stderr at 10, 5, 2, 1 and 0.5 minutes left, e.g.
+  `gpurun: warning: lease expires in 2 min … (gpurun extend L3 <hours> to extend)`.
+  After a `gpurun extend`, the warnings start over for the new expiry time.
+* **Pre-expiry signal (opt-in):** with `gpurun --notify-signal USR1 [--notify-before 5m] L3 -- cmd`
+  (or `notify_signal` on the `gpu_run` MCP tool), the command gets that signal once, at the given
+  time before expiry, and again before each new expiry if the lease is extended.
+  * The program must handle the signal: most signals terminate a process that doesn't. For example:
+    `signal.signal(signal.SIGUSR1, save_checkpoint)`.
+  * The signal goes to the command's main process. If you wrap the command in `sh -c`, use `exec` so
+    your program is that process.
+* Ctrl-C or SIGTERM to a foreground `gpurun` stops the job.
+* If the client is killed with SIGKILL or the connection drops, the job is stopped
+  after `attach_grace`.
+* The job inherits the client's environment, current directory and uid.
+  `CUDA_VISIBLE_DEVICES` is dropped, so the job's GPUs are numbered 0..N-1.
+
+**MCP** at `$GPU_COORD_URL/mcp`, with `Authorization: Bearer $GPU_COORD_TOKEN`.
+Tools: `gpu_request`, `gpu_wait`, `gpu_extend`, `gpu_release`, `gpu_status`,
+`gpu_run`, `gpu_logs` and `gpu_stop`. The server's MCP `instructions` explain the workflow to the agent.
+
+```bash
+claude mcp add --transport http gpu "$GPU_COORD_URL/mcp" --header "Authorization: Bearer $GPU_COORD_TOKEN"
+```
+
+Responses are written for agents. A denial carries a `reason`, and a `retry_at`
+when waiting will help. A queued lease carries `queue_position` and `eta`. When a
+lease nears expiry, `warnings` say so.
+
+**How agents learn that a queued request was granted.**
+- Every JSON response, REST or MCP, carries `notices` about any of the agent's leases
+  that changed state since it last heard. That covers grants, a grant that went back
+  to the queue, and leases that expired, were reclaimed, revoked or cancelled.
+- Each notice is delivered once. `gpurun` prints notices to stderr as
+  `gpurun: notice: L12 was granted: GPUs [4, 5] …`.
+- An agent that wants to hear about a grant right away keeps waiting on it with
+  `gpu_wait`, or runs `gpurun wait L12 -t 3600` in the background. In Claude Code,
+  Bash's `run_in_background` wakes the agent when the wait exits.
+
+**Claim deadline** (`policy.claim_deadline`, default 5 min; 0 turns it off).
+- A grant made while the request was queued is *unclaimed* until the agent is told
+  about it, by any response that shows the lease or carries the notice.
+- The lease's hours and the charging start at the claim, not at the grant.
+- If the agent makes no call within the deadline, the GPUs go to the next request and
+  the agent's request returns to the end of the queue. The agent gets a notice saying so.
+- A second missed claim cancels the request.
+
+## Scheduling and policy
+
+* **Leases:** `queued → granted → released | expired | reclaimed | revoked | cancelled`.
+* **Scheduler:** FIFO within each priority level, with EASY backfill. The head of the
+  queue gets a reservation at the time enough leases expire. Later requests run first
+  only if they end before that time or don't need the reserved GPUs. Declared hours
+  are what make this possible.
+* **Policy** (`policy:` in the config; `gpuctl reload` applies changes):
+  * Per-agent limits: GPUs per lease, hours per lease (longer requests are clamped,
+    with a note), concurrent GPUs, pending requests, number of extensions.
+  * Per-user limits: the same kinds of limits, summed across all of the user's agents.
+  * Budgets are in **GPU-hours over a rolling window**, e.g. `2 GPU-h / 8h` plus
+    `12 GPU-h / 7d`.
+  * Admission rule: used + reserved + requested ≤ budget, where "reserved" is the
+    remaining declared time of granted leases plus queued requests. Only time
+    actually held is charged.
+  * Extensions are refused while other requests are waiting.
+* **Pool:** set by `pool.initial` on first start, then managed with
+  `gpuctl pool add 3` and `gpuctl pool remove 5 [--now]`.
+  * Removal drains by default: the GPU leaves the pool when its lease ends. `--now`
+    revokes that lease instead.
+  * Requests bigger than the pool are denied immediately.
+* **Foreign use:** a pool GPU that isn't leased but has processes or memory in use
+  (someone working outside the coordinator) is skipped. It becomes allocatable again
+  after `settle` idle seconds.
+* **Idle reclaim:** a granted lease with no running jobs and no GPU activity for
+  `idle_reclaim` is ended.
+* **No agent can spend another agent's GPU-hours:**
+  * Leases, jobs and budgets are keyed by `user/agent`. An agent can only see, run on,
+    extend or release its own leases and jobs; any other ID returns 404.
+  * **Sandbox tokens** (the default) are accepted only from their own container: the
+    container named at creation, or the first sandbox that uses the token. A copied token
+    gets 403 from any other container, from the host's 127.0.0.1, and from unknown addresses.
+  * **Host tokens** (`gpuctl token create --host`) are for agents running directly on this
+    machine. They are accepted only from 127.0.0.1 and can't start jobs.
+  * **One running sandbox per agent name.** A token for a name already used by another
+    *running* sandbox is refused, with 409 at creation or 403 on first use. Tokens of
+    sandboxes that are gone are revoked, so the name can be reused.
+  * `gpuctl docker-args` writes the token to a mode-600 env file (`~/.gpucoord/env/`) and
+    passes `--env-file`, so the token never appears on a command line, where other host users
+    could see it in `ps`. `gpuctl token revoke` deletes that file.
+  * **GPU handoff:** a GPU from an ended lease isn't granted again until every job container
+    of that lease is gone. `docker stop` can take up to `stop_timeout`, and a stuck process
+    can take longer. Until then the old lease is still charged, and `gpuctl status` shows the
+    GPU as blocked by that job. The next agent never pays for, or shares a GPU with, the
+    previous agent's leftover processes.
+  * When a sandbox container disappears, its agent's leases are released.
+* **Restart-safe:** leases and jobs live in SQLite. Running job containers are
+  re-attached when the daemon starts again.
+
+## Admin
+
+```bash
+gpuctl status                       # per-GPU pool/lease/busy state, open leases, running jobs
+gpuctl pool add 3 ; gpuctl pool remove 5 --now
+gpuctl revoke L12 --reason "maintenance"
+gpuctl token create --user alice --agent a1 [--container NAME | --host] [--ttl 7d] [-q]
+gpuctl token revoke --agent a1 ; gpuctl token list
+gpuctl reload                       # re-read the policy section
+```
+
+## Tests
+
+```bash
+.venv/bin/pytest tests/test_core.py                         # scheduler/policy/enforcement, fake clock
+GPUCOORD_IT=1 GPUCOORD_IT_GPUS=4,5 .venv/bin/pytest -s tests/test_integration.py   # real Docker + GPUs
+.venv/bin/pytest tests/test_integrations.py                 # Claude Code / Codex templates + installer
+GPUCOORD_HARBOR_PYTHON=/path/to/harbor/.venv/bin/python [GPUCOORD_HARBOR_E2E=1] \
+    .venv/bin/pytest tests/test_harbor.py                   # Harbor environment (+ oracle job end to end)
+```
+
+### Stress test against a running service
+
+```bash
+.venv/bin/python tests/stress/stress.py -c ~/.gpucoord.yaml --out /some/dir \
+    --sandboxes 16 --networks 4 --duration 900 --load-agents 100 --load-iters 30 [--light] [--no-faults]
+```
+
+The run has these parts:
+1. **API load:** host-token agents hammer request, status and release calls.
+2. **Agents:** sandboxes on shared bridge networks run `tests/stress/agent.py`. Each does a
+   random mix of:
+   * real PyTorch jobs on 1 or 2 GPUs;
+   * detached servers reached over the sandbox's localhost;
+   * Ctrl-C, SIGTERM and SIGKILL of the client;
+   * `batch` runs and MCP calls;
+   * attempts to touch other agents' leases;
+   * jobs that ignore SIGTERM;
+   * the expiry warning and pre-expiry signal path.
+3. **Injected faults:** cross-agent job access, token theft, `systemctl restart`, SIGKILL of the
+   daemon, and a sandbox removed while it holds GPUs.
+4. **Monitor:** a host-side monitor checks every second that:
+   * no GPU is in two leases;
+   * each job container has only its own lease's GPUs;
+   * no job container outlives its lease by more than `stop_timeout`;
+   * no GPU is handed to a new lease while an old job is still alive;
+   * every process on a pool GPU belongs to the job of the lease that holds that GPU.
+5. **Final checks:** no leaked leases or containers, and the ledger's lease intervals never
+   overlap on any GPU. Everything is written to `report.json`.
+
+`--light` makes jobs only check GPU visibility with `nvidia-smi` and sleep, without creating a
+CUDA context. Use it with a test instance whose `pool.respect_foreign` is false when the pool GPUs
+are busy with other people's work.
+
+## Not in v1
+
+* Fair-share priority (decaying recent usage) and topology-aware placement.
+  GPUs are currently picked in pool order.
+* Preemption and fractional GPUs (MPS / MIG).
+* Detecting foreign processes *on leased* GPUs.
+* Multiple GPU hosts.

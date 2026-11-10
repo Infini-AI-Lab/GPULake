@@ -1,0 +1,13 @@
+[project]
+name = "gpucoord-harbor"
+version = "0.1.0"
+description = "Harbor environment that gives trials GPUs through gpucoord"
+requires-python = ">=3.10"
+dependencies = ["harbor>=0.21", "pyyaml"]
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["gpucoord_harbor"]

@@ -1,0 +1,17 @@
+# gpucoord settings for Codex running inside a gpucoord sandbox container.
+# install_in_sandbox.sh appends this to $CODEX_HOME/config.toml and fills in the URL.
+
+# The container is the sandbox. Codex's own sandbox would block the network that gpurun needs.
+# To keep Codex's sandbox instead, use:
+#   sandbox_mode = "workspace-write"
+#   [sandbox_workspace_write]
+#   network_access = true
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
+
+[mcp_servers.gpu]
+url = "__GPU_COORD_URL__/mcp"
+bearer_token_env_var = "GPU_COORD_TOKEN"
+startup_timeout_sec = 20
+# gpu_wait and gpu_run may hold a call for up to 300 s
+tool_timeout_sec = 360

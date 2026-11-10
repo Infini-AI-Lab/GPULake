@@ -1,0 +1,796 @@
+"""Coordinator core: identity, leases, scheduling, enforcement, pool, jobs."""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import hashlib
+import json
+import logging
+import math
+import secrets
+import time
+from dataclasses import dataclass
+
+from .config import parse_duration
+from .inventory import resolve
+from .policy import Policy, usage
+from .runner import RunnerError, Sandbox
+
+log = logging.getLogger("gpucoord")
+
+OPEN = "('queued','granted')"
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, msg: str):
+        super().__init__(msg)
+        self.status = status
+        self.msg = msg
+
+
+@dataclass
+class Principal:
+    user: str
+    agent: str
+    token_hash: str
+    container: str | None
+    remote: str | None = None
+
+
+def iso(t: float | None) -> str | None:
+    if t is None or math.isinf(t):
+        return None
+    return dt.datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
+
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def parse_id(s, prefix: str) -> int:
+    s = str(s).strip()
+    if s[:1].upper() == prefix:
+        s = s[1:]
+    if not s.isdigit():
+        raise ApiError(400, f"bad id {s!r}; expected like {prefix}12")
+    return int(s)
+
+
+LOOPBACK = ("127.0.0.1", "::1")
+SIGNALS = ("USR1", "USR2", "INT", "TERM", "HUP")
+
+
+def norm_signal(s: str) -> str:
+    s = str(s).upper()
+    s = s[3:] if s.startswith("SIG") else s
+    if s not in SIGNALS:
+        raise ApiError(400, f"notify_signal must be one of {', '.join(SIGNALS)}")
+    return "SIG" + s
+
+
+class Coordinator:
+    def __init__(self, cfg: dict, store, inventory, runner, clock=time.time):
+        self.cfg = cfg
+        self.store = store
+        self.inv = inventory
+        self.runner = runner
+        self.clock = clock
+        self.policy = Policy(cfg["policy"])
+        self.settle = parse_duration(cfg["pool"]["settle"])
+        self.busy_mem = int(cfg["pool"]["busy_mem_mib"])
+        self.respect_foreign = bool(cfg["pool"].get("respect_foreign", True))
+        self.tick_s = parse_duration(cfg["server"]["tick"])
+        self.public_url = cfg["server"]["public_url"]
+        self.own_leftover = float(cfg["runner"].get("stop_timeout", 30)) + 30
+        self.notify_before = parse_duration(cfg["runner"].get("notify_before", "5m"))
+        self._ev = asyncio.Event()
+        self.gpus: dict[str, object] = {}         # uuid -> GpuInfo (latest)
+        self.foreign_at: dict[str, float] = {}    # uuid -> last time seen busy outside any lease
+        self.released_at: dict[str, float] = {}   # uuid -> last lease end
+        self.eta: dict[int, float] = {}
+        self.attached: dict[int, int] = {}        # job id -> attached log followers
+        self.detached_at: dict[int, float] = {}   # job id -> when it last had no follower
+        self._sb_cache: dict[str, tuple[float, Sandbox | None]] = {}
+        self._last_liveness = 0.0
+        self._tasks: set[asyncio.Task] = set()
+        self.refresh_inventory()
+        self._seed_pool()
+
+    # ================================================================ utilities
+    def notify(self):
+        self._ev.set()
+        self._ev = asyncio.Event()
+
+    async def wait_change(self, timeout: float):
+        ev = self._ev
+        try:
+            await asyncio.wait_for(ev.wait(), max(0.0, timeout))
+        except asyncio.TimeoutError:
+            pass
+
+    def spawn(self, coro):
+        t = asyncio.get_running_loop().create_task(coro)
+        self._tasks.add(t)
+        t.add_done_callback(self._tasks.discard)
+        return t
+
+    def reload_policy(self, pcfg: dict):
+        self.policy = Policy(pcfg)
+        self.cfg["policy"] = pcfg
+
+    # ================================================================ identity
+    def create_token(self, user: str, agent: str, container: str | None = None, ttl: float | None = None,
+                     host: bool = False) -> str:
+        """Sandbox token (default): only accepted from its container (named here, or pinned on first use).
+        Host token: only accepted from this machine's loopback; cannot run jobs."""
+        if host and container:
+            raise ApiError(400, "a host token cannot be bound to a container")
+        tok = "gct_" + secrets.token_urlsafe(24)
+        now = self.clock()
+        self.store.x("INSERT INTO tokens(hash,user,agent,container,created,expires,host) VALUES(?,?,?,?,?,?,?)",
+                     _hash(tok), user, agent, container, now, now + ttl if ttl else None, int(host))
+        return tok
+
+    async def identity_conflict(self, user: str, agent: str, container: str) -> str | None:
+        """Name of another *running* sandbox that already uses this user/agent identity, if any.
+
+        Budgets and leases are keyed by user/agent, so two live sandboxes with the same agent name
+        would spend each other's GPU-hours. Tokens of sandboxes that are gone are revoked here.
+        """
+        rows = self.store.q("SELECT * FROM tokens WHERE revoked=0 AND host=0 AND user=? AND agent=? "
+                            "AND container IS NOT NULL AND container != ?", user, agent, container)
+        for t in rows:
+            sb = await self.sandbox(t["container"], max_age=0)
+            if sb is not None and sb.running:
+                return t["container"]
+            self.store.x("UPDATE tokens SET revoked=1 WHERE hash=?", t["hash"])
+        return None
+
+    def revoke_tokens(self, agent: str | None = None, user: str | None = None, release=True) -> int:
+        rows = self.store.q("SELECT * FROM tokens WHERE revoked=0 AND agent=COALESCE(?,agent) AND user=COALESCE(?,user)",
+                            agent, user)
+        for r in rows:
+            self.store.x("UPDATE tokens SET revoked=1 WHERE hash=?", r["hash"])
+            if release:
+                for l in self.store.leases(f"user=? AND agent=? AND state IN {OPEN}", r["user"], r["agent"]):
+                    self.end_lease(l, "revoked", "agent token revoked")
+        self.schedule()
+        return len(rows)
+
+    async def authenticate(self, token: str | None, remote: str | None) -> Principal:
+        if not token:
+            raise ApiError(401, "missing bearer token (GPU_COORD_TOKEN)")
+        r = self.store.one("SELECT * FROM tokens WHERE hash=?", _hash(token))
+        now = self.clock()
+        if not r or r["revoked"] or (r["expires"] and r["expires"] < now):
+            raise ApiError(401, "invalid, revoked or expired token")
+        p = Principal(r["user"], r["agent"], r["hash"], r["container"], remote)
+        if r["host"]:
+            if remote not in LOOPBACK:
+                raise ApiError(403, f"host token used from {remote}; host tokens only work from this machine "
+                                    "(http://127.0.0.1)")
+            return p
+        if remote in LOOPBACK:
+            raise ApiError(403, "this token belongs to a sandbox; requests must come from that sandbox container")
+        if p.container:
+            sb = await self.sandbox(p.container)
+            if sb is None or remote not in sb.ips:
+                raise ApiError(403, f"token is bound to container {p.container!r}; request came from {remote}")
+            return p
+        name = await self.runner.container_by_ip(remote)
+        if not name:
+            raise ApiError(403, f"request from {remote} does not come from a known container")
+        other = await self.identity_conflict(p.user, p.agent, name)
+        if other:
+            raise ApiError(403, f"agent {p.user}/{p.agent} is already in use by running sandbox {other!r}")
+        # trust-on-first-use: pin the token to the calling sandbox
+        self.store.x("UPDATE tokens SET container=? WHERE hash=?", name, r["hash"])
+        p.container = name
+        log.info("token for %s/%s pinned to container %s", p.user, p.agent, name)
+        return p
+
+    async def sandbox(self, ref: str, max_age: float = 10) -> Sandbox | None:
+        t, sb = self._sb_cache.get(ref, (0, None))
+        if time.monotonic() - t > max_age:
+            sb = await self.runner.inspect(ref)
+            self._sb_cache[ref] = (time.monotonic(), sb)
+        return sb
+
+    # ================================================================ inventory & pool
+    def refresh_inventory(self):
+        now = self.clock()
+        held = self._held()
+        for g in self.inv.gpus():
+            self.gpus[g.uuid] = g
+            busy = bool(g.pids) or g.mem_used_mib >= self.busy_mem
+            if busy and g.uuid not in held and now - self.released_at.get(g.uuid, -1e18) > self.own_leftover:
+                self.foreign_at[g.uuid] = now
+
+    def _busy(self, uuid) -> bool:
+        g = self.gpus.get(uuid)
+        return g is None or bool(g.pids) or g.mem_used_mib >= self.busy_mem
+
+    def _allocatable(self, uuid, now, lingering=None) -> bool:
+        lingering = self._lingering() if lingering is None else lingering
+        if uuid in lingering:
+            return False
+        if not self.respect_foreign:
+            return uuid in self.gpus
+        return not self._busy(uuid) and now - self.foreign_at.get(uuid, -1e18) >= self.settle
+
+    def _lingering(self) -> dict[str, int]:
+        """GPUs of leases that already ended but whose job containers are still alive (uuid -> job id).
+
+        Those GPUs are not handed to the next lease until the containers are gone; otherwise the old
+        agent's processes could keep running on GPU time charged to the new one.
+        """
+        out = {}
+        for j in self.store.jobs("state IN ('starting','running')"):
+            l = self.store.lease(j["lease_id"])
+            if l and l["state"] != "granted":
+                for u in l["gpu_uuids"]:
+                    out[u] = j["id"]
+        return out
+
+    def _seed_pool(self):
+        if self.store.one("SELECT v FROM meta WHERE k='pool_seeded'"):
+            return
+        for spec in self.cfg["pool"].get("initial") or []:
+            g = resolve(list(self.gpus.values()), spec)
+            self.store.x("INSERT OR REPLACE INTO pool(uuid,idx,state) VALUES(?,?,'active')", g.uuid, g.index)
+        self.store.x("INSERT OR REPLACE INTO meta(k,v) VALUES('pool_seeded','1')")
+
+    def pool(self):
+        return self.store.q("SELECT * FROM pool ORDER BY idx")
+
+    def _held(self) -> dict[str, int]:
+        return {u: l["id"] for l in self.store.leases("state='granted'") for u in l["gpu_uuids"]}
+
+    def pool_add(self, spec) -> dict:
+        g = resolve(list(self.gpus.values()), spec)
+        self.store.x("INSERT OR REPLACE INTO pool(uuid,idx,state) VALUES(?,?,'active')", g.uuid, g.index)
+        self.schedule()
+        return {"added": g.uuid, "index": g.index}
+
+    def pool_remove(self, spec, now_mode=False) -> dict:
+        g = resolve(list(self.gpus.values()), spec)
+        if not self.store.one("SELECT 1 FROM pool WHERE uuid=?", g.uuid):
+            raise ApiError(404, f"{g.uuid} is not in the pool")
+        lid = self._held().get(g.uuid)
+        if lid is None:
+            self.store.x("DELETE FROM pool WHERE uuid=?", g.uuid)
+            res = {"removed": g.uuid}
+        else:
+            self.store.x("UPDATE pool SET state='draining' WHERE uuid=?", g.uuid)
+            res = {"draining": g.uuid, "held_by": f"L{lid}"}
+            if now_mode:
+                self.end_lease(self.store.lease(lid), "revoked", "GPU removed from pool by admin")
+                self.store.x("DELETE FROM pool WHERE uuid=?", g.uuid)
+                res = {"removed": g.uuid, "revoked": f"L{lid}"}
+        self.schedule()
+        return res
+
+    # ================================================================ leases
+    def _scope_leases(self, user, agent=None):
+        since = self.clock() - self.policy.max_window
+        where = f"user=? AND (state IN {OPEN} OR (granted IS NOT NULL AND (ended IS NULL OR ended > ?)))"
+        if agent is None:
+            return self.store.leases(where, user, since)
+        return self.store.leases(where + " AND agent=?", user, since, agent)
+
+    def own_lease(self, p: Principal, lid) -> dict:
+        l = self.store.lease(parse_id(lid, "L"))
+        if not l or l["user"] != p.user or l["agent"] != p.agent:
+            raise ApiError(404, f"no lease {lid} for this agent")
+        return self._claim(l)
+
+    def _claim(self, l: dict) -> dict:
+        """The owner has been told about this grant: the lease clock (and charging) starts now."""
+        if l["state"] != "granted" or l["claimed"] is not None:
+            return l
+        now = self.clock()
+        self.store.update_lease(l["id"], claimed=now, granted=now, expires=now + l["hours"] * 3600,
+                                last_active=now)
+        log.info("L%d claimed by %s/%s", l["id"], l["user"], l["agent"])
+        self.notify()
+        return self.store.lease(l["id"])
+
+    def capacity(self) -> int:
+        return len([r for r in self.pool() if r["state"] == "active"])
+
+    def request(self, p: Principal, gpus: int, hours: float, purpose: str = "") -> dict:
+        now = self.clock()
+        d = self.policy.admit(p.user, p.agent, int(gpus), float(hours), self.capacity(),
+                              self._scope_leases(p.user, p.agent), self._scope_leases(p.user), now)
+        if not d.ok:
+            return {"state": "denied", "reason": d.reason, "retry_at": iso(d.retry_at), "notes": d.notes,
+                    "retryable": d.retryable,
+                    "budgets": self.budgets(p)}
+        lid = self.store.x("INSERT INTO leases(user,agent,gpus,hours,purpose,state,priority,created,queued_at) "
+                           "VALUES(?,?,?,?,?,'queued',?,?,?)", p.user, p.agent, int(gpus), d.hours,
+                           (purpose or "")[:500], self.policy.priority(p.user, p.agent), now, now)
+        log.info("L%d requested by %s/%s: %d GPU x %.2fh (%s)", lid, p.user, p.agent, gpus, d.hours, purpose)
+        self.schedule()
+        v = self.lease_view(self.store.lease(lid))
+        if d.notes:
+            v["notes"] = d.notes
+        return v
+
+    async def wait(self, p: Principal, lid, wait_s: float) -> dict:
+        l = self.own_lease(p, lid)
+        deadline = time.monotonic() + max(0.0, min(float(wait_s), 600))
+        while l["state"] == "queued" and time.monotonic() < deadline:
+            await self.wait_change(deadline - time.monotonic())
+            l = self.store.lease(l["id"])
+        return self.lease_view(l)
+
+    def extend(self, p: Principal, lid, hours: float) -> dict:
+        l = self.own_lease(p, lid)
+        if l["state"] != "granted":
+            raise ApiError(409, f"L{l['id']} is {l['state']}, not granted")
+        now = self.clock()
+        waiting = len(self.store.leases("state='queued' AND gpus<=?", self.capacity()))
+        d = self.policy.check_extend(l, float(hours), self._scope_leases(p.user, p.agent),
+                                     self._scope_leases(p.user), waiting, now)
+        if not d.ok:
+            v = self.lease_view(l)
+            v.update(extended=False, reason=d.reason, retry_at=iso(d.retry_at))
+            return v
+        self.store.update_lease(l["id"], expires=max(l["expires"], now) + float(hours) * 3600,
+                                extensions=l["extensions"] + 1, hours=l["hours"] + float(hours))
+        self.notify()
+        v = self.lease_view(self.store.lease(l["id"]))
+        v["extended"] = True
+        return v
+
+    def release(self, p: Principal, lid) -> dict:
+        l = self.own_lease(p, lid)
+        if l["state"] in ("queued", "granted"):
+            self.end_lease(l, "released", "released by agent")
+            self.schedule()
+        return self.lease_view(self.store.lease(l["id"]))
+
+    def end_lease(self, l: dict, state: str, reason: str):
+        now = self.clock()
+        if l["state"] == "queued":
+            state = "cancelled" if state == "released" else state
+        self.store.update_lease(l["id"], state=state, ended=now, end_reason=reason)
+        for u in l["gpu_uuids"]:
+            self.released_at[u] = now
+        for j in self.store.jobs("lease_id=? AND state IN ('starting','running')", l["id"]):
+            if j["container"]:
+                self.spawn(self.runner.stop(j["container"]))
+        log.info("L%d %s: %s", l["id"], state, reason)
+        self.notify()
+
+    # ================================================================ scheduling
+    def schedule(self):
+        """FIFO by priority with EASY backfill (one reservation for the head of the queue)."""
+        now = self.clock()
+        pool = [r["uuid"] for r in self.pool() if r["state"] == "active"]
+        held = self._held()
+        lingering = self._lingering()
+        free = [u for u in pool if u not in held and self._allocatable(u, now, lingering)]
+        cap = len(pool)
+        queued = self._queue()
+        self.eta = {}
+        shadow, extra = None, 0
+        for l in queued:
+            n = l["gpus"]
+            if n > cap:
+                self.end_lease(l, "cancelled", f"the pool now has only {cap} GPU(s)")
+                continue
+            if shadow is None:
+                if n <= len(free):
+                    self._grant(l, free[:n], now)
+                    free = free[n:]
+                    continue
+                shadow, extra = self._shadow(n, len(free), now, set(pool), lingering)
+                self.eta[l["id"]] = shadow
+                continue
+            if n <= len(free):
+                if now + l["hours"] * 3600 <= shadow:
+                    self._grant(l, free[:n], now)
+                    free = free[n:]
+                elif n <= extra:
+                    extra -= n
+                    self._grant(l, free[:n], now)
+                    free = free[n:]
+
+    def _queue(self) -> list[dict]:
+        """Queued leases in service order: priority, then time (re)queued."""
+        return sorted(self.store.leases("state='queued'"),
+                      key=lambda l: (-l["priority"], l["queued_at"] or l["created"], l["id"]))
+
+    def _shadow(self, need: int, nfree: int, now: float, pool: set, lingering=()) -> tuple[float, int]:
+        events = [(max(l["expires"], now), sum(1 for u in l["gpu_uuids"] if u in pool))
+                  for l in self.store.leases("state='granted'")]
+        events += [(now + self.own_leftover, 1) for u in lingering if u in pool]
+        events.sort()
+        avail = nfree
+        for t, k in events:
+            avail += k
+            if avail >= need:
+                return t, avail - need
+        return math.inf, 0  # can't be satisfied from leases alone (foreign use): no reservation
+
+    def _grant(self, l: dict, uuids: list[str], now: float):
+        dl = self.policy.claim_deadline
+        if dl > 0:  # unclaimed until the agent hears about it; provisional expiry covers the deadline
+            self.store.update_lease(l["id"], state="granted", gpu_uuids=uuids, assigned=now, granted=None,
+                                    claimed=None, expires=now + dl + l["hours"] * 3600, last_active=now)
+        else:
+            self.store.update_lease(l["id"], state="granted", gpu_uuids=uuids, assigned=now, granted=now,
+                                    claimed=now, expires=now + l["hours"] * 3600, last_active=now)
+        log.info("L%d granted %s to %s/%s", l["id"], uuids, l["user"], l["agent"])
+        self.notify()
+
+    # ================================================================ enforcement loop
+    async def tick(self):
+        now = self.clock()
+        self.refresh_inventory()
+        running_by_lease: dict[int, int] = {}
+        for j in self.store.jobs("state IN ('starting','running')"):
+            running_by_lease[j["lease_id"]] = running_by_lease.get(j["lease_id"], 0) + 1
+            if not j["detach"] and j["state"] == "running" and self.attached.get(j["id"], 0) == 0:
+                since = self.detached_at.setdefault(j["id"], now)
+                if now - since >= self.runner.attach_grace and j["container"]:
+                    log.info("J%d: client detached for %.0fs; stopping", j["id"], now - since)
+                    self.detached_at[j["id"]] = math.inf
+                    self.spawn(self.runner.stop(j["container"]))
+        self._send_expiry_signals(now)
+        for l in self.store.leases("state='granted'"):
+            if l["claimed"] is None:
+                if now - l["assigned"] >= self.policy.claim_deadline:
+                    self._missed_claim(l, now)
+                continue
+            if running_by_lease.get(l["id"]) or any(self._busy(u) for u in l["gpu_uuids"]):
+                self.store.update_lease(l["id"], last_active=now)
+                l["last_active"] = now
+            if now >= l["expires"] + self.policy.expiry_grace:
+                self.end_lease(l, "expired", "lease time (plus grace) ran out")
+            elif now - (l["last_active"] or l["granted"]) >= self.policy.idle_reclaim:
+                self.end_lease(l, "reclaimed", f"idle (no jobs, no GPU activity) for "
+                                               f"{self.policy.idle_reclaim/60:.0f} min")
+        held = self._held()
+        for r in self.pool():
+            if r["state"] == "draining" and r["uuid"] not in held:
+                self.store.x("DELETE FROM pool WHERE uuid=?", r["uuid"])
+                log.info("pool: drained and removed %s", r["uuid"])
+        if time.monotonic() - self._last_liveness > 30:
+            self._last_liveness = time.monotonic()
+            await self._sandbox_liveness()
+            if hasattr(self.runner, "prune_logs"):
+                self.runner.prune_logs()
+        self.schedule()
+
+    def _missed_claim(self, l: dict, now: float):
+        missed = l["missed_claims"] + 1
+        self.store.update_lease(l["id"], missed_claims=missed)
+        mins = self.policy.claim_deadline / 60
+        if missed >= 2:
+            self.end_lease(self.store.lease(l["id"]), "cancelled",
+                           f"GPUs were granted twice but not claimed within {mins:g} min either time")
+            return
+        for u in l["gpu_uuids"]:
+            self.released_at[u] = now
+        self.store.update_lease(l["id"], state="queued", gpu_uuids=[], assigned=None, expires=None,
+                                queued_at=now)
+        log.info("L%d: grant not claimed within %g min; back to the end of the queue", l["id"], mins)
+        self.notify()
+
+    def _send_expiry_signals(self, now: float):
+        """Send each opted-in job its signal once per expiry time (again after an extension)."""
+        for j in self.store.jobs("state='running' AND notify_signal IS NOT NULL"):
+            l = self.store.lease(j["lease_id"])
+            if (l is None or l["state"] != "granted" or not j["container"] or now - j["created"] < 5
+                    or now < l["expires"] - j["notify_before"] or j["notified_expires"] == l["expires"]):
+                continue
+            self.store.update_job(j["id"], notified_expires=l["expires"])
+            log.info("J%d: sending %s (L%d expires in %.0fs)", j["id"], j["notify_signal"], l["id"],
+                     l["expires"] - now)
+            self.spawn(self.runner.signal(j["container"], j["notify_signal"]))
+
+    async def _sandbox_liveness(self):
+        """Release leases of agents whose (pinned) sandbox container is gone."""
+        for t in self.store.q("SELECT * FROM tokens WHERE revoked=0 AND container IS NOT NULL"):
+            if not self.store.leases(f"user=? AND agent=? AND state IN {OPEN}", t["user"], t["agent"]):
+                continue
+            sb = await self.sandbox(t["container"], max_age=0)
+            if sb is None or not sb.running:
+                for l in self.store.leases(f"user=? AND agent=? AND state IN {OPEN}", t["user"], t["agent"]):
+                    self.end_lease(l, "revoked", f"sandbox {t['container']} is gone")
+
+    async def reconcile(self):
+        """After a restart: re-attach to running job containers, clean up the rest."""
+        conts = await self.runner.list_job_containers()
+        for j in self.store.jobs("state IN ('starting','running')"):
+            c = conts.pop(j["id"], None)
+            l = self.store.lease(j["lease_id"])
+            if c and c[1] and l and l["state"] == "granted":
+                await self.runner.reattach(j["id"], c[0])
+                log.info("reattached J%d (%s)", j["id"], c[0])
+            else:
+                if c:
+                    await self.runner.remove(c[0])
+                self.store.update_job(j["id"], state="lost", ended=self.clock(), error="lost across restart")
+        for jid, (name, _) in conts.items():
+            await self.runner.remove(name)
+
+    async def run(self):
+        await self.reconcile()
+        while True:
+            try:
+                await self.tick()
+            except Exception:
+                log.exception("tick failed")
+            await asyncio.sleep(self.tick_s)
+
+    # ================================================================ jobs
+    async def submit_job(self, p: Principal, lid, argv: list[str], cwd: str | None = None,
+                         env: dict | None = None, user: str | None = None, detach: bool = False,
+                         notify_signal: str | None = None, notify_before: float | None = None) -> dict:
+        """notify_signal: opt-in signal (e.g. USR1) sent to the job's main process notify_before seconds
+        before the lease expires, so it can checkpoint. Unhandled, most signals terminate a process."""
+        l = self.own_lease(p, lid)
+        if l["state"] != "granted":
+            raise ApiError(409, f"L{l['id']} is {l['state']}; request GPUs first")
+        if not argv or not all(isinstance(a, str) for a in argv):
+            raise ApiError(400, "argv must be a non-empty list of strings")
+        if notify_signal:
+            notify_signal = norm_signal(notify_signal)
+            notify_before = float(notify_before if notify_before is not None else self.notify_before)
+            if not 0 < notify_before <= 3600:
+                raise ApiError(400, "notify_before must be in (0, 3600] seconds")
+        else:
+            notify_signal, notify_before = None, None
+        if not p.container:
+            raise ApiError(400, "cannot run jobs: this token is not bound to a sandbox container "
+                                "(jobs are started next to the calling container)")
+        sb = await self.sandbox(p.container, max_age=0)
+        if sb is None or not sb.running:
+            raise ApiError(409, f"sandbox container {p.container!r} is not running")
+        cwd = cwd or sb.workdir
+        warnings = []
+        if not sb.shared_path(cwd):
+            warnings.append(f"cwd {cwd} is not on a volume/bind mount of your sandbox, so files you created "
+                            f"there are NOT visible to the job. Shared mounts: {sb.mounts or 'none'}")
+        if env is None:
+            env = dict(e.split("=", 1) for e in sb.env if "=" in e)
+        # A sandbox that runs as a non-root user can't ask for another user (e.g. root) in its jobs.
+        if user is None or (sb.user and sb.user.split(":")[0] not in ("0", "root")):
+            user = sb.user
+        now = self.clock()
+        jid = self.store.x("INSERT INTO jobs(lease_id,user,agent,argv,cwd,detach,state,created,notify_signal,"
+                           "notify_before) VALUES(?,?,?,?,?,?,'starting',?,?,?)", l["id"], p.user, p.agent,
+                           json.dumps(argv), cwd, int(bool(detach)), now, notify_signal, notify_before)
+        self.store.update_lease(l["id"], last_active=now)
+        try:
+            name = await self.runner.start(jid, l["id"], l["gpu_uuids"], sb, argv, cwd, env, user)
+        except RunnerError as e:
+            self.store.update_job(jid, state="failed", ended=self.clock(), error=str(e)[-2000:])
+            v = self.job_view(self.store.job(jid))
+            v["warnings"] = warnings
+            return v
+        self.store.update_job(jid, state="running", container=name)
+        self.detached_at[jid] = self.clock()
+        if self.store.lease(l["id"])["state"] != "granted":  # lease ended while starting
+            self.spawn(self.runner.stop(name))
+        log.info("J%d started on L%d: %s", jid, l["id"], argv)
+        v = self.job_view(self.store.job(jid))
+        v["warnings"] = warnings + self.lease_view(self.store.lease(l["id"]))["warnings"]
+        return v
+
+    def on_job_exit(self, jid: int, code, error):
+        j = self.store.job(jid)
+        if not j:
+            return
+        now = self.clock()
+        self.store.update_job(jid, state="exited" if code is not None else "lost", exit_code=code,
+                              ended=now, error=error)
+        l = self.store.lease(j["lease_id"])
+        if l and l["state"] != "granted" and l["granted"] is not None and (l["ended"] or 0) < now:
+            # the lease ended before its job died: the GPUs were blocked until now, so charge them
+            self.store.update_lease(l["id"], ended=now, last_active=now)
+        else:
+            self.store.update_lease(j["lease_id"], last_active=now)
+        self.attached.pop(jid, None)
+        self.detached_at.pop(jid, None)
+        log.info("J%d exited: code=%s error=%s", jid, code, error)
+        self.notify()
+        self.schedule()
+
+    def own_job(self, p: Principal, jid) -> dict:
+        j = self.store.job(parse_id(jid, "J"))
+        if not j or j["user"] != p.user or j["agent"] != p.agent:
+            raise ApiError(404, f"no job {jid} for this agent")
+        return j
+
+    async def stop_job(self, p: Principal, jid) -> dict:
+        j = self.own_job(p, jid)
+        if j["state"] in ("starting", "running") and j["container"]:
+            await self.runner.stop(j["container"])
+            for _ in range(50):
+                if self.store.job(j["id"])["state"] not in ("starting", "running"):
+                    break
+                await self.wait_change(0.2)
+        return self.job_view(self.store.job(j["id"]))
+
+    async def wait_job(self, p: Principal, jid, wait_s: float) -> dict:
+        j = self.own_job(p, jid)
+        deadline = time.monotonic() + max(0.0, min(float(wait_s), 600))
+        while j["state"] in ("starting", "running") and time.monotonic() < deadline:
+            await self.wait_change(deadline - time.monotonic())
+            j = self.store.job(j["id"])
+        return self.job_view(j)
+
+    def attach(self, jid: int):
+        self.attached[jid] = self.attached.get(jid, 0) + 1
+        self.detached_at.pop(jid, None)
+
+    def detach(self, jid: int):
+        self.attached[jid] = max(0, self.attached.get(jid, 1) - 1)
+        if self.attached[jid] == 0:
+            self.detached_at[jid] = self.clock()
+
+    def log_tail(self, jid: int, lines: int = 50) -> str:
+        try:
+            with open(self.runner.log_path(jid), "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 65536))
+                data = f.read().decode(errors="replace")
+        except OSError:
+            return ""
+        return "\n".join(data.splitlines()[-lines:])
+
+    # ================================================================ views
+    def lease_view(self, l: dict, owner: bool = True) -> dict:
+        """owner=True: the lease's agent will see this view, which claims an unclaimed grant."""
+        if owner:
+            l = self._claim(l)
+        now = self.clock()
+        v = {"lease_id": f"L{l['id']}", "state": l["state"], "gpus": l["gpus"], "hours": round(l["hours"], 3),
+             "purpose": l["purpose"], "requested_at": iso(l["created"]), "warnings": []}
+        if l["granted"] is not None:
+            v["gpu_uuids"] = l["gpu_uuids"]
+            v["gpu_indices"] = [getattr(self.gpus.get(u), "index", None) for u in l["gpu_uuids"]]
+            v["granted_at"] = iso(l["granted"])
+            v["expires_at"] = iso(l["expires"])
+            end = l["ended"] if l["ended"] is not None else now
+            v["charged_gpu_hours"] = round(l["gpus"] * (end - l["granted"]) / 3600, 3)
+        if l["state"] == "granted" and l["claimed"] is None:  # only admins see this state
+            v["unclaimed"] = True
+            v["gpu_uuids"] = l["gpu_uuids"]
+            v["claim_by"] = iso(l["assigned"] + self.policy.claim_deadline)
+        elif l["state"] == "granted":
+            left = l["expires"] - now
+            v["minutes_left"] = round(left / 60, 1)
+            v["cuda_visible_devices"] = ",".join(l["gpu_uuids"])
+            if left <= self.policy.expiry_warning:
+                v["warnings"].append(
+                    f"lease expires in {max(left, 0)/60:.0f} min (hard stop {self.policy.expiry_grace/60:.0f} min "
+                    "later): save your work, then gpu_extend or release")
+            v["hint"] = (f"Run GPU commands with `gpurun L{l['id']} -- <cmd>` (or the gpu_run tool). "
+                         f"Release with `gpurun release L{l['id']}` as soon as you are done.")
+        if l["state"] == "queued" and l["missed_claims"]:
+            v["missed_claims"] = l["missed_claims"]
+        if l["state"] == "queued":
+            q = self._queue()
+            v["queue_position"] = 1 + [x["id"] for x in q].index(l["id"])
+            v["eta"] = iso(self.eta.get(l["id"]))
+            v["hint"] = f"Queued. Wait with `gpurun wait L{l['id']}` (or gpu_wait)."
+        if l["ended"] is not None:
+            v["ended_at"] = iso(l["ended"])
+            v["end_reason"] = l["end_reason"]
+        return v
+
+    def annotate(self, p: Principal, resp):
+        """Attach notices about this agent's lease changes it has not seen yet to a response.
+
+        Every agent-facing JSON response goes through here, so an agent learns that a queued request
+        was granted (or that a lease expired, was reclaimed, ...) on its next call of any kind.
+        Telling the agent about a grant claims it.
+        """
+        if not isinstance(resp, dict):
+            return resp
+        shown = set()
+        for v in [resp] + list(resp.get("leases") or []):
+            if isinstance(v, dict) and "requested_at" in v and isinstance(v.get("lease_id"), str):
+                shown.add(v["lease_id"])
+        now = self.clock()
+        notices = []
+        for l in self.store.leases("user=? AND agent=? AND (state IN ('queued','granted') OR ended > ?)",
+                                   p.user, p.agent, now - 7 * 86400):
+            key = f"{l['state']}:{l['missed_claims']}"
+            if key == l["notified_key"]:
+                continue
+            if f"L{l['id']}" not in shown:
+                l = self._claim(l)
+                text = self._notice(l)
+                if text:
+                    notices.append(text)
+            self.store.update_lease(l["id"], notified_key=key)
+        if notices:
+            resp = dict(resp, notices=notices)
+        return resp
+
+    def _notice(self, l: dict) -> str | None:
+        lid, st = f"L{l['id']}", l["state"]
+        if st == "granted":
+            idx = [getattr(self.gpus.get(u), "index", None) for u in l["gpu_uuids"]]
+            return (f"{lid} was granted: GPUs {idx}, the lease runs from now until {iso(l['expires'])}. "
+                    f"Run jobs with `gpurun {lid} -- <cmd>` (or gpu_run); release it when done.")
+        if st == "queued" and l["missed_claims"]:
+            pos = 1 + [x["id"] for x in self._queue()].index(l["id"])
+            return (f"{lid} was granted but not claimed within {self.policy.claim_deadline/60:g} min, so the GPUs "
+                    f"went to the next request; it is back in the queue at position {pos}. Use gpu_wait / "
+                    f"`gpurun wait {lid}` to be told as soon as it is granted again.")
+        if st in ("expired", "reclaimed", "revoked", "cancelled"):
+            return f"{lid} {st}: {l['end_reason']}."
+        return None
+
+    def job_view(self, j: dict) -> dict:
+        v = {"job_id": f"J{j['id']}", "lease_id": f"L{j['lease_id']}", "state": j["state"], "argv": j["argv"],
+             "cwd": j["cwd"], "detach": bool(j["detach"]), "started_at": iso(j["created"])}
+        if j["exit_code"] is not None:
+            v["exit_code"] = j["exit_code"]
+        if j["ended"] is not None:
+            v["ended_at"] = iso(j["ended"])
+        if j["error"]:
+            v["error"] = j["error"]
+        if j.get("notify_signal"):
+            v["notify_signal"] = j["notify_signal"]
+            v["notify_before_s"] = j["notify_before"]
+            v["signal_sent"] = j["notified_expires"] is not None
+        return v
+
+    def budgets(self, p: Principal) -> list[dict]:
+        now = self.clock()
+        al, ul = self.policy.agent_limits(p.user, p.agent), self.policy.user_limits(p.user)
+        return (self.policy.budget_report("agent", al.budgets, self._scope_leases(p.user, p.agent), now)
+                + self.policy.budget_report("user", ul.budgets, self._scope_leases(p.user), now))
+
+    def pool_summary(self) -> dict:
+        now = self.clock()
+        pool = self.pool()
+        held = self._held()
+        lingering = self._lingering()
+        return {"pool_gpus": len([r for r in pool if r["state"] == "active"]),
+                "free_gpus": len([r for r in pool if r["state"] == "active" and r["uuid"] not in held
+                                  and self._allocatable(r["uuid"], now, lingering)]),
+                "queued_requests": len(self.store.leases("state='queued'"))}
+
+    def status(self, p: Principal) -> dict:
+        now = self.clock()
+        mine = self.store.leases("user=? AND agent=? AND (state IN ('queued','granted') OR ended > ?)",
+                                 p.user, p.agent, now - 86400)
+        jobs = self.store.jobs("user=? AND agent=? AND (state IN ('starting','running') OR ended > ?)",
+                               p.user, p.agent, now - 3600)
+        lim = self.policy.agent_limits(p.user, p.agent)
+        return {"agent": f"{p.user}/{p.agent}", "sandbox": p.container,
+                "leases": [self.lease_view(l) for l in mine[-10:]],
+                "jobs": [self.job_view(j) for j in jobs[-10:]],
+                "server": self.pool_summary(), "budgets": self.budgets(p),
+                "limits": {"max_gpus_per_lease": lim.max_gpus_per_lease,
+                           "max_hours_per_lease": lim.max_hours_per_lease,
+                           "max_concurrent_gpus": lim.max_concurrent_gpus,
+                           "idle_reclaim_min": self.policy.idle_reclaim / 60}}
+
+    def admin_status(self) -> dict:
+        now = self.clock()
+        held = self._held()
+        lingering = self._lingering()
+        gpus = []
+        pool = {r["uuid"]: r for r in self.pool()}
+        for u, g in sorted(self.gpus.items(), key=lambda kv: kv[1].index):
+            st = pool.get(u, {}).get("state", "unmanaged")
+            gpus.append({"index": g.index, "uuid": u, "pool": st,
+                         "lease": f"L{held[u]}" if u in held else None,
+                         "lingering_job": f"J{lingering[u]}" if u in lingering else None,
+                         "busy": self._busy(u), "mem_used_mib": g.mem_used_mib, "util": g.util,
+                         "allocatable": st == "active" and u not in held
+                                        and self._allocatable(u, now, lingering)})
+        return {"gpus": gpus, "summary": self.pool_summary(),
+                "leases": [dict(self.lease_view(l, owner=False), agent=f"{l['user']}/{l['agent']}")
+                           for l in self.store.leases(f"state IN {OPEN}")],
+                "jobs": [self.job_view(j) for j in self.store.jobs("state IN ('starting','running')")]}
