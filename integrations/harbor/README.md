@@ -5,18 +5,21 @@ Trials run in GPU-less sandboxes and lease GPUs from gpucoord, so many concurren
 GPU pool. Without it, each GPU trial has a device pinned through a compose overlay
 (`override_gpus: 0` + `gpu_overlay_nvidia.yaml`).
 
-Tested with Harbor 0.21.0 (Docker backend, Linux), Claude Code 2.1.321 and Codex 0.164.0. See
+Built for **Harbor 0.25.0** (latest release, Docker backend, Linux). Also tested with Harbor 0.21.0 and
+the 0.15.0 fork in MLE-Bench. Agents: Claude Code 2.1.32x and Codex 0.164.0. See
 [Verification](#verification).
 
 ## Quick start
 
 ```bash
 # 1. a coordinator is running (see ../../README.md), e.g. the systemd service with ~/.gpucoord.yaml
-# 2. make the package importable by Harbor: either
+# 2. Harbor itself, e.g. in this checkout (tests/test_harbor.py uses it by default):
+uv venv .venv-harbor && uv pip install --python .venv-harbor/bin/python "harbor==0.25.0"
+# 3. make the package importable by Harbor: either
 export PYTHONPATH=~/gpucoord/integrations/harbor
 #    or install it into Harbor's virtualenv (editable, so it finds client/gpurun in this checkout)
 uv pip install --python /path/to/harbor/.venv/bin/python -e ~/gpucoord/integrations/harbor
-# 3. run (always pass the plugin, see below)
+# 4. run (always pass the plugin, see below)
 harbor run -c integrations/harbor/examples/job-oracle.yaml -y --plugin gpucoord_harbor:GpucoordPlugin   # no LLM
 harbor run -c integrations/harbor/examples/job-agents.yaml -y --plugin gpucoord_harbor:GpucoordPlugin   # Claude Code + Codex
 ```
@@ -28,7 +31,15 @@ in the queue inside that budget ends in `VerifierTimeoutError`. The plugin hooks
 - **`VERIFICATION_START`:** Harbor emits it *before* starting the verifier timer, so the plugin leases
   the verifier's GPUs then, waiting as long as needed. The tests then run on the granted lease.
 
-Harbor 0.21 only takes plugins on the command line; the `plugins:` key in job configs is ignored.
+Harbor (0.21–0.25) only takes plugins on the command line; the `plugins:` key in job configs is ignored.
+
+**What the environment changes relative to Harbor's `docker` environment (0.25):**
+- **No GPU for the sandbox.** Harbor ≥ 0.24 reserves `[environment] gpus = N` for the main container
+  with a Compose device request; the gpucoord environment requests none. The agent and the verifier
+  lease GPUs instead, and the task's `gpus` value sets the verifier's lease.
+- **`auto_mounting` defaults to true.** Harbor 0.25 changed it to false, copying `/logs` out after each
+  phase instead of bind-mounting it. GPU job containers see only the sandbox's mounts, so `/logs/verifier`
+  must be a mount. If you set `--ek auto_mounting=false`, `/logs` goes on a shared volume instead.
 
 The job config only changes the environment:
 
@@ -101,6 +112,44 @@ either.
   instructions. Saying "this sandbox has no GPU" helps weaker agents.
 
 Example tasks: `examples/tasks/gpu-smoke` and `examples/tasks/gpu-offline` (with `allow_internet = false`).
+
+## Agent installation on locked-down task images (e.g. MLE-Bench)
+
+**How Harbor installs installed agents (`claude-code`, `codex`, …):** in every trial, after the
+container starts, `agent.setup()` runs `install()` and then `configure()`, inside the container:
+- `install()` downloads and installs the CLI; for Claude Code and Codex that means `apt-get install nodejs npm …`
+  plus npm or a bootstrap script.
+- `configure()` writes the per-trial config, MCP servers and skills.
+- Harbor's network policies apply `[agent]` restrictions only to `agent.run()`; setup runs under the
+  `[environment]` baseline.
+
+**What MLE-Bench tasks do differently:**
+- They strip apt sources at image **build** time (`rm -rf /etc/apt/sources.list*`).
+- They start an iptables firewall (`restrict-network.sh`) as the container **entrypoint**, which allows
+  only LLM API hosts.
+- Both take effect before Harbor's install runs, so a runtime install of Claude Code or Codex fails
+  (`E: Package 'nodejs' has no installation candidate`, or setup timeouts).
+- The tasks pre-bake mini-swe-agent instead. Harbor itself never removes apt sources.
+
+**Ways to run Claude Code / Codex on such images:**
+
+| Approach | How |
+|---|---|
+| Mount this host's CLIs | `gpucoord_agent_clis: true` (this integration). Harbor finds `claude` / `codex` on `PATH` and skips `install()`, with no image rebuild. |
+| Bake them into the image | Add `nodejs` + `npm install -g @anthropic-ai/claude-code @openai/codex` to the Dockerfile (MLE-Bench `RUNNING_NATIVE_AGENTS.md`). Harbor reuses a baked CLI whose version matches; with Harbor ≥ 0.25 add `--ak skip_install=true` to skip `install()` entirely. |
+
+**Logins and the firewall:** Codex logged in with a ChatGPT account (`CODEX_FORCE_AUTH_JSON=1`) talks to
+`chatgpt.com`, which `restrict-network.sh` blocks. Either:
+- set `ALLOWED_HOSTS=chatgpt.com` for the `harbor run` process (the tasks' compose file passes it in);
+- use API keys (`api.openai.com` and `api.anthropic.com` are allowed);
+- for test runs that don't need the anti-cheat firewall, add a compose overlay through
+  `extra_docker_compose` that drops `NET_ADMIN`. The script then prints `NOT firewalled` and starts
+  normally:
+  ```yaml
+  services:
+    main:
+      cap_add: !override [SYS_ADMIN]   # keep SYS_ADMIN for ncu; without NET_ADMIN there is no iptables firewall
+  ```
 
 ## Policy for evaluation jobs
 

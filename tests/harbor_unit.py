@@ -33,6 +33,19 @@ def main():
     assert e.capabilities.gpus is True                           # tasks with gpus = N are accepted
     assert e._gc_verifier_gpus == 2 and make(gpucoord_verifier_gpus=0)._gc_verifier_gpus == 0
     assert e._docker_compose_paths[-1] == e._gc_override         # our override is applied last
+    assert e._effective_gpus == 0                                 # the sandbox itself never reserves GPUs
+    if hasattr(e, "auto_mounting"):                               # Harbor >= 0.25: /logs must be bind-mounted
+        assert e.auto_mounting is True
+        assert any(str(m.get("target")) == "/logs/verifier" for m in e._host_mounts), e._host_mounts
+        nm = make(auto_mounting=False)                            # explicit opt-out: /logs on a shared volume
+        nm._gc_image_workdir = lambda: "/work"
+        nm._gc_write_override()
+        assert "/logs" in json.loads(nm._gc_override.read_text())["services"]["main"]["volumes"]
+    if hasattr(e, "_write_resources_compose_file"):              # Harbor >= 0.24 writes a GPU device request
+        import asyncio, inspect
+        w = e._write_resources_compose_file()
+        path = asyncio.run(w) if inspect.iscoroutine(w) else w
+        assert path is None or "nvidia" not in Path(path).read_text(), Path(path).read_text()
     # the verifier command Harbor builds is recognised; agent commands are not
     vcmd = build_execution_command("/tests/test.sh", stdout_path="/logs/verifier/test-stdout.txt")
     assert e._gc_is_verifier_command(vcmd), vcmd
@@ -65,7 +78,7 @@ def main():
     p = e._gc_policy(NetworkPolicy(network_mode=NetworkMode.ALLOWLIST, allowed_hosts=["pypi.org"]))
     assert p.allowed_hosts == ["pypi.org", host]
     off = make(NetworkPolicy(network_mode=NetworkMode.NO_NETWORK))
-    if off._enable_egress_control:
+    if getattr(off, "_enable_egress_control", False):          # Harbor >= 0.2x: egress sidecar
         assert off._env_vars.egress_control_initial_network_mode == "allowlist"
         assert off._env_vars.egress_control_initial_allowed_hosts == host
     from gpucoord_harbor import GpucoordPlugin

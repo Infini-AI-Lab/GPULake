@@ -1,7 +1,8 @@
 """Harbor integration tests.
 
 Harbor lives in its own virtualenv, so these run it as a subprocess. Point at it with
-GPUCOORD_HARBOR_PYTHON=/path/to/venv/bin/python (default: the interpreter of `harbor` on PATH).
+GPUCOORD_HARBOR_PYTHON=/path/to/venv/bin/python (default: ./.venv-harbor, else the interpreter of
+`harbor` on PATH). Tested with Harbor 0.25.0 (also 0.21.0 and the 0.15.0 MLE-Bench fork).
 
   pytest tests/test_harbor.py                                   # unit checks (no Docker, no GPUs)
   GPUCOORD_HARBOR_E2E=1 GPUCOORD_IT_GPUS=4,5 pytest -s tests/test_harbor.py   # + oracle job on real GPUs
@@ -27,6 +28,9 @@ def harbor_python():
     p = os.environ.get("GPUCOORD_HARBOR_PYTHON")
     if p:
         return p
+    local = ROOT / ".venv-harbor" / "bin" / "python"  # `uv venv .venv-harbor && uv pip install harbor`
+    if local.exists():
+        return str(local)
     h = shutil.which("harbor")
     if h:
         first = open(h, "rb").readline().decode(errors="replace")

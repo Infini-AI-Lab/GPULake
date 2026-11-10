@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import http.client
+import inspect
 import json
 import os
 import shlex
@@ -38,6 +39,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
+from harbor.environments.base import BaseEnvironment
 from harbor.environments.docker.docker import DockerEnvironment
 from harbor.models.task.config import NetworkMode, NetworkPolicy
 
@@ -50,7 +52,8 @@ _DEFAULT_REPO = Path(__file__).resolve().parents[3]
 # The plain locations are for other harnesses started inside the container.
 DEFAULT_INSTRUCTION_FILES = {
     "/logs/agent/sessions/CLAUDE.md": "claude-code/CLAUDE.md",
-    "/tmp/codex-home/AGENTS.md": "codex/AGENTS.md",
+    "/installed-agent/codex-home/AGENTS.md": "codex/AGENTS.md",  # Harbor >= 0.25 CODEX_HOME
+    "/tmp/codex-home/AGENTS.md": "codex/AGENTS.md",              # Harbor 0.21 CODEX_HOME
     "~/.claude/CLAUDE.md": "claude-code/CLAUDE.md",
     "~/.codex/AGENTS.md": "codex/AGENTS.md",
 }
@@ -122,6 +125,12 @@ class GpucoordDockerEnvironment(DockerEnvironment):
                  gpucoord_token_ttl: str = "2d", gpucoord_instruction_files: dict | None = None,
                  gpucoord_repo: str | None = None, gpucoord_snapshot: bool = False,
                  gpucoord_agent_clis: bool | list[str] = False, **kwargs):
+        # GPU jobs see the sandbox's mounts (--volumes-from). Harbor >= 0.25 no longer bind-mounts
+        # /logs/{agent,verifier,artifacts} by default (auto_mounting=False; logs are copied out after each
+        # phase), which would hide /logs/verifier from the verifier's GPU job. Bind them, as Harbor did
+        # before; if a job sets auto_mounting=false explicitly, /logs goes on a shared volume instead.
+        if "auto_mounting" in inspect.signature(BaseEnvironment.__init__).parameters:
+            kwargs.setdefault("auto_mounting", True)
         super().__init__(*args, **kwargs)
         self._gc_repo = Path(os.path.expanduser(gpucoord_repo or os.environ.get("GPUCOORD_REPO") or _DEFAULT_REPO))
         if not (self._gc_repo / "client/gpurun").is_file():
@@ -171,6 +180,13 @@ class GpucoordDockerEnvironment(DockerEnvironment):
     def capabilities(self):
         # GPUs are provided through gpucoord: accept tasks with `gpus = N`, never attach devices.
         return super().capabilities.model_copy(update={"gpus": True})
+
+    @property
+    def _effective_gpus(self) -> int:
+        # Harbor >= 0.24 reserves `[environment] gpus` for the sandbox with a Compose device request.
+        # With gpucoord the sandbox never holds GPUs (agent and verifier lease them), so request none.
+        # The task's own value still sizes the verifier's lease (self._gc_verifier_gpus).
+        return 0
 
     @property
     def _docker_compose_paths(self) -> list[Path]:
@@ -288,6 +304,8 @@ class GpucoordDockerEnvironment(DockerEnvironment):
     def _gc_write_override(self):
         workdir = self.task_env_config.workdir or self._gc_image_workdir() or "/app"
         paths = self._gc_shared_paths if self._gc_shared_paths is not None else [workdir, "/tests"]
+        if getattr(self, "auto_mounting", True) is False:  # Harbor >= 0.25 with auto_mounting=false
+            paths = list(paths) + ["/logs"]
         shared = []
         for p in paths:
             if p and p != "/" and p not in shared:
@@ -354,7 +372,7 @@ class GpucoordDockerEnvironment(DockerEnvironment):
             u = shlex.quote(str(self.default_user))
             script += [f'chown -R {u} "{h}/.claude" "{h}/.agents" "{h}/.codex" 2>/dev/null || true'
                        for h in homes[1:]]
-            script += [f"chown -R {u} /logs/agent/sessions /tmp/codex-home 2>/dev/null || true"]
+            script += [f"chown -R {u} /logs/agent/sessions /tmp/codex-home /installed-agent 2>/dev/null || true"]
         res = await DockerEnvironment.exec(self, " && ".join(script), user="root")
         if res.return_code != 0:
             raise RuntimeError(f"installing gpucoord files failed: {res.stdout} {res.stderr}")
