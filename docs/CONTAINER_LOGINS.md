@@ -131,6 +131,12 @@ sessions to the agent, and lets the container write back to them.
 Use it as `CLAUDE_CODE_OAUTH_TOKEN` instead of the short-lived access token above. Store it like a
 password, e.g. in a mode-600 file outside the repo, and export it only in the shell that starts the run.
 
+**Observed failure (2026-11-10, Harbor 0.25):** a Claude Code trial copied the access token from
+`~/.claude/.credentials.json` at job start. About 4 minutes later it failed with
+`Failed to authenticate: OAuth token revoked. Please log in again`, while 5 other trials in the same job
+finished. Claude sessions running on the host refresh and replace that token, so a copied access token
+can stop working at any time. For anything longer than a quick test, use a `claude setup-token` token.
+
 ## Cautions
 
 - **Refresh tokens.** Copying a whole login file (`.credentials.json`, Codex `auth.json`) gives the
