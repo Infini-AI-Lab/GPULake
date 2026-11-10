@@ -6,6 +6,8 @@
   gpurun extend LEASE HOURS                             extend a granted lease
   gpurun release LEASE | --all                          release a lease (or all of yours)
   gpurun status                                         leases, jobs, budgets, free GPUs
+  gpurun gpus                                           GPU model, compute capability, nvcc -arch to compile
+                                                        for (no GPU needed; don't probe with nvidia-smi jobs)
   gpurun [run] [--detach] [--cwd DIR] LEASE -- CMD...   run CMD on the leased GPUs (streams output,
                                                         exits with CMD's exit code)
   gpurun logs [-f] [--tail N] JOB                       job output
@@ -353,7 +355,7 @@ def new_lease(a):
 
 def main(argv):
     # shorthand: gpurun [--detach] [--cwd D] L12 -- cmd...
-    cmds = {"request", "wait", "extend", "release", "status", "run", "logs", "stop", "batch", "mcp", "submit", "job",
+    cmds = {"request", "wait", "extend", "release", "status", "gpus", "run", "logs", "stop", "batch", "mcp", "submit", "job",
             "jobs", "-h", "--help"}
     if argv and argv[0] not in cmds:
         argv = ["run"] + argv
@@ -375,6 +377,7 @@ def main(argv):
     p.add_argument("lease", nargs="?")
     p.add_argument("--all", action="store_true", help="release every open (queued or granted) lease of this agent")
     sub.add_parser("status")
+    sub.add_parser("gpus")
     sig_help = ("send this signal (USR1, USR2, INT, TERM, HUP) to CMD before the lease expires, so it can "
                 "checkpoint; CMD must handle it (unhandled, it terminates the process)")
     p = sub.add_parser("run")
@@ -452,6 +455,9 @@ def main(argv):
         return 0
     if a.cmd == "status":
         show(api("GET", "/v1/status"))
+        return 0
+    if a.cmd == "gpus":
+        show(api("GET", "/v1/gpus"))
         return 0
     if a.cmd == "run":
         cmd = a.command[1:] if a.command[:1] == ["--"] else a.command

@@ -1097,6 +1097,40 @@ class Coordinator:
                                   and self._allocatable(r["uuid"], now, lingering)]),
                 "queued_requests": len(self.store.leases("state='queued'"))}
 
+    def gpu_models(self) -> list[dict]:
+        """The pool's GPU models, with the compile flags an agent needs to build for them in its GPU-less
+        sandbox (where nvcc -arch=native silently falls back to a default architecture)."""
+        groups: dict[tuple, dict] = {}
+        for r in self.pool():
+            g = self.gpus.get(r["uuid"])
+            if r["state"] != "active" or g is None:
+                continue
+            m = groups.setdefault((g.name, g.compute_cap, g.mem_total_mib), {
+                "name": g.name, "count": 0, "compute_capability": g.compute_cap or None,
+                "memory_gib": round(g.mem_total_mib / 1024, 1), "max_sm_clock_mhz": g.max_sm_clock_mhz or None})
+            m["count"] += 1
+            if g.compute_cap and "." in g.compute_cap:
+                major, minor = g.compute_cap.split(".", 1)
+                m["nvcc_arch"] = f"sm_{major}{minor}"
+                if int(major) >= 9:  # arch-specific features (Hopper wgmma/TMA, Blackwell tcgen05) need the 'a' target
+                    m["nvcc_arch_specific"] = f"sm_{major}{minor}a"
+                m["torch_cuda_arch_list"] = g.compute_cap
+        return list(groups.values())
+
+    def gpu_info(self) -> dict:
+        models = self.gpu_models()
+        out = {"gpus": models, "cuda_driver": getattr(self.inv, "cuda_driver", "") or None,
+               "server": self.pool_summary()}
+        archs = sorted({m["nvcc_arch"] for m in models if m.get("nvcc_arch")})
+        if archs:
+            tl = ";".join(sorted({m["torch_cuda_arch_list"] for m in models if m.get("torch_cuda_arch_list")}))
+            out["hint"] = (f"Compile in your sandbox, without a GPU: nvcc -arch={archs[0]}"
+                           + (f" (or {', '.join(archs[1:])})" if archs[1:] else "")
+                           + "; never -arch=native here (no GPU in the sandbox, so nvcc silently builds for a "
+                           f"default architecture). PyTorch extensions: export TORCH_CUDA_ARCH_LIST=\"{tl}\"."
+                           + (f" The driver supports CUDA up to {out['cuda_driver']}." if out["cuda_driver"] else ""))
+        return out
+
     def status(self, p: Principal) -> dict:
         now = self.clock()
         mine = self.store.leases("user=? AND agent=? AND (state IN ('queued','granted') OR ended > ?)",
@@ -1114,7 +1148,7 @@ class Coordinator:
                 "job_defaults": {"snapshot": snap},
                 "leases": [self.lease_view(l) for l in mine[-10:]],
                 "jobs": [self.job_view(j) for j in jobs[-10:]],
-                "server": self.pool_summary(), "budgets": self.budgets(p),
+                "server": self.pool_summary(), "gpu_models": self.gpu_models(), "budgets": self.budgets(p),
                 "limits": {"max_gpus_per_lease": lim.max_gpus_per_lease,
                            "max_hours_per_lease": lim.max_hours_per_lease,
                            "max_concurrent_gpus": lim.max_concurrent_gpus,

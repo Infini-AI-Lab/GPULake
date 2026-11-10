@@ -14,6 +14,8 @@ class GpuInfo:
     util: int = 0
     pids: list[int] = field(default_factory=list)
     procs: list[tuple[int, int]] = field(default_factory=list)  # (pid, used MiB; -1 if NVML doesn't say)
+    compute_cap: str = ""      # e.g. "9.0"
+    max_sm_clock_mhz: int = 0
 
 
 class NvmlInventory:
@@ -21,6 +23,26 @@ class NvmlInventory:
         import pynvml
         self.nv = pynvml
         pynvml.nvmlInit()
+        self._static: dict[int, tuple[str, int]] = {}
+        try:
+            v = pynvml.nvmlSystemGetCudaDriverVersion()
+            self.cuda_driver = f"{v // 1000}.{v % 1000 // 10}"
+        except Exception:
+            self.cuda_driver = ""
+
+    def _static_info(self, i, h) -> tuple[str, int]:
+        if i not in self._static:
+            nv = self.nv
+            try:
+                cc = "%d.%d" % nv.nvmlDeviceGetCudaComputeCapability(h)
+            except Exception:
+                cc = ""
+            try:
+                clk = int(nv.nvmlDeviceGetMaxClockInfo(h, nv.NVML_CLOCK_SM))
+            except Exception:
+                clk = 0
+            self._static[i] = (cc, clk)
+        return self._static[i]
 
     def gpus(self) -> list[GpuInfo]:
         nv = self.nv
@@ -44,14 +66,17 @@ class NvmlInventory:
                         procs[p.pid] = max(procs.get(p.pid, -1), used // 2**20 if isinstance(used, int) else -1)
                 except nv.NVMLError:
                     pass
+            cc, clk = self._static_info(i, h)
             out.append(GpuInfo(uuid, i, name, mem.used // 2**20, mem.total // 2**20, util, sorted(procs),
-                               sorted(procs.items())))
+                               sorted(procs.items()), cc, clk))
         return out
 
 
 class FakeInventory:
     def __init__(self, n: int = 4):
-        self.state = {f"GPU-fake-{i}": GpuInfo(f"GPU-fake-{i}", i, "FakeGPU", 0, 81920) for i in range(n)}
+        self.state = {f"GPU-fake-{i}": GpuInfo(f"GPU-fake-{i}", i, "FakeGPU", 0, 81920, compute_cap="9.0",
+                                               max_sm_clock_mhz=1980) for i in range(n)}
+        self.cuda_driver = "12.8"
 
     def gpus(self) -> list[GpuInfo]:
         return list(self.state.values())

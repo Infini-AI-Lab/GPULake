@@ -15,25 +15,27 @@ PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 INSTRUCTIONS = """\
 GPU coordinator for a shared GPU server. Your sandbox has no GPUs; GPU work runs in a
 job container next to your sandbox (same image, same mounted workspace, same localhost).
+Other agents share the GPUs: hold one only while something runs on it.
 
-Workflow:
- 1. gpu_request(gpus, hours, purpose) -> a lease (granted / queued / denied, with a reason).
-    Ask for what you need: hours is a hard limit (jobs are killed after it + a short grace).
- 2. If queued: gpu_wait(lease_id). If denied: read `reason` / `retry_at`.
- 3. Run GPU commands with the shell command `gpurun <lease_id> -- <cmd>` (streams output,
-    returns the exit code), or with gpu_run(lease_id, command).
-    Long jobs / servers: `gpurun --detach <lease_id> -- <cmd>`, then `gpurun logs -f <job_id>`.
-    A server started in a job is reachable on localhost from your sandbox.
-    Jobs are stopped when the lease expires (plus a short grace). To checkpoint first, handle a
-    signal in your program and run with `gpurun --notify-signal USR1 <lease_id> -- <cmd>`.
- 4. gpu_release(lease_id) as soon as you are done. Idle leases are reclaimed; usage counts
-    against your GPU-hour budget (see gpu_status).
+Default workflow (iterating on GPU code):
+ 1. gpu_info() once: the GPU model and what to compile for (nvcc -arch=sm_XX, TORCH_CUDA_ARCH_LIST).
+    Compile in your sandbox for that target; never -arch=native here (there is no GPU to detect).
+ 2. Copy the built candidate to its own directory (runs/vN/) and gpu_submit(gpus, hours, command):
+    it returns a job_id at once, starts when a GPU is free and gives it back when it exits.
+    hours is an honest hard limit (0.05 = 3 min). Put correctness + benchmark in one job.
+ 3. Keep working on the CPU meanwhile; gpu_logs(job_id, wait_s=...) for the result.
 
-Any response may carry `notices` about your leases (e.g. a queued request was granted, or a lease
-expired). A grant made while you were queued becomes yours (and its clock starts) when you are told
-about it; if you make no call within a few minutes of the grant, the GPUs go to the next request and
-your request is queued again. To hear about a grant right away, keep calling gpu_wait, or run
-`gpurun wait <lease_id> -t 3600` in the background.
+Interactive work (a server you query, a debugger, long training): gpu_request(gpus, hours, purpose)
+-> a lease (granted / queued / denied, with a reason); if queued gpu_wait(lease_id); run with
+`gpurun <lease_id> -- <cmd>` or gpu_run(lease_id, command) (`gpurun --detach` for servers, reachable
+on localhost); gpu_release(lease_id) as soon as you are done. Idle leases are reclaimed; usage counts
+against your GPU-hour budget (see gpu_status). Jobs are stopped when the lease expires; to checkpoint
+first, handle a signal and run with `gpurun --notify-signal USR1 <lease_id> -- <cmd>`.
+
+Any response may carry `notices` (a queued request was granted, a submitted job finished, a lease
+expired). A grant made while you were queued becomes yours when you are told about it; if you make no
+call within a few minutes, the GPUs go to the next request. To hear about a grant right away, keep
+calling gpu_wait, or run `gpurun wait <lease_id> -t 3600` in the background.
 """
 
 _LEASE = {"type": "string", "description": "Lease id, e.g. L12"}
@@ -67,6 +69,11 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"lease_id": _LEASE}, "required": ["lease_id"]}},
     {"name": "gpu_status",
      "description": "Your leases, jobs, remaining GPU-hour budgets, limits, and free GPUs on the server.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "gpu_info",
+     "description": "The pool's GPU models: name, compute capability, memory, and the nvcc -arch / "
+                    "TORCH_CUDA_ARCH_LIST to compile for them in your GPU-less sandbox. Needs no GPU; use it "
+                    "instead of an nvidia-smi job.",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "gpu_run",
      "description": "Run a shell command on the leased GPUs (in a job container with your sandbox's image, "
@@ -136,6 +143,8 @@ async def call_tool(c: Coordinator, p: Principal, name: str, a: dict) -> dict:
         return c.release(p, a["lease_id"])
     if name == "gpu_status":
         return c.status(p)
+    if name == "gpu_info":
+        return c.gpu_info()
     if name == "gpu_run":
         v = await c.submit_job(p, a["lease_id"], ["sh", "-c", a["command"]], cwd=a.get("cwd"), detach=True,
                                notify_signal=a.get("notify_signal"), notify_before=a.get("notify_before_s"),

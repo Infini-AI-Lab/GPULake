@@ -17,7 +17,9 @@ Many agents share a few GPUs. A GPU you hold while you think, edit or compile is
 and the queue (yours included) grows. Work like this:
 
 1. **CPU first, without a lease:** write code, `nvcc`/build extensions (compiling needs no GPU), fix
-   compile errors, run CPU-side checks. Only actual GPU execution needs a GPU.
+   compile errors, run CPU-side checks. Only actual GPU execution needs a GPU. `gpurun gpus` tells you
+   the GPU model and what to compile for (e.g. `nvcc -arch=sm_90`); **never `-arch=native`** in the
+   sandbox: with no GPU, nvcc silently builds for a default architecture. Rewrite build scripts that use it.
 2. **Submit each GPU step as a short job** and keep working while it waits and runs:
    ```bash
    gpurun submit -g 1 -t 0.05 -p "bench v3" -- ./runs/v3/bench   # returns at once with a job id (J…)
@@ -38,7 +40,8 @@ and the queue (yours included) grows. Work like this:
 6. **One or two jobs in flight:** wait for a result before you submit more than one ahead; a flooded
    queue delays everyone, and the coordinator caps your pending requests.
 
-MCP equivalents: `gpu_submit` → `gpu_logs(job_id, wait_s=…)`; `gpu_status` shows everything.
+MCP equivalents: `gpu_submit` → `gpu_logs(job_id, wait_s=…)`; `gpu_status` shows everything;
+`gpu_info` the GPU model and compile target.
 
 **Interactive work (a debugger, a server you query many times, a long training run):** lease instead.
 `gpurun request <gpus> <hours> -p "<purpose>" -w 300` (exit 0 granted, 3 queued, 4 denied), run with
@@ -46,6 +49,32 @@ MCP equivalents: `gpu_submit` → `gpu_logs(job_id, wait_s=…)`; `gpu_status` s
 and `gpurun release <lease>` the moment you are done. Idle leases are reclaimed. `gpurun batch -g 1 -t
 0.25 -- <cmd>` is a blocking one-shot (request, run, release). Before finishing the task: `gpurun status`,
 then `gpurun release --all` if anything is open.
+
+## Make each GPU job count
+
+A job's time should go to your kernels, not to compiling or starting up (in a measured run of 8 agents,
+over half of all GPU job time was in jobs that also ran `nvcc`). Guide §6.0 has the details and a job script.
+
+- **Know the target, don't probe:** `gpurun gpus` (MCP `gpu_info`) gives name, compute capability and
+  `nvcc_arch` with no GPU. PyTorch extensions: `export TORCH_CUDA_ARCH_LIST=9.0` (the value it reports)
+  before building. Hopper `wgmma`/`setmaxnreg` code needs `-arch=sm_90a`.
+- **Submit binaries, not builds:** compile into `runs/vN/` in the sandbox; the job only runs them. A
+  task's `build.sh` that compiles *and* runs: do the compile part yourself, submit the run part.
+- **Check what you can on the CPU:** `nvcc -Xptxas -v` (registers, spills, shared memory per kernel),
+  `cuobjdump -res-usage`/`-sass` tell you about occupancy and spills before you spend a job.
+- **One job = one complete experiment, failing fast:** `set -e`; a quick correctness check first, then
+  the benchmark; several variants or sizes in one script; write results to `runs/vN/out.txt` and print
+  one summary line per variant.
+- **Benchmark well, once:** warm up, time with CUDA events, report the median of ≥ 20 runs. Don't re-run
+  a slow reference implementation in every job: save its output to a file the first time and compare
+  against that.
+- **Profilers are expensive:** `ncu` replays each profiled kernel once per metric pass; always narrow it (`--kernel-name
+  regex:mykernel --launch-count 1 --set basic`) and use `nsys profile --trace=cuda --sample=none`.
+  Profile only when the numbers don't explain themselves, and give the job more time (`-t`).
+- **JIT caches on the workspace:** Triton, TorchInductor and CUDA compile on first launch inside the job;
+  set `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `CUDA_CACHE_PATH` to directories in your workspace
+  so the next job reuses them.
+- **Size `-t` from evidence:** `gpurun job J` shows the last run's `run_s`; ask for ~1.5–2× that.
 
 ## Rules that prevent most mistakes
 

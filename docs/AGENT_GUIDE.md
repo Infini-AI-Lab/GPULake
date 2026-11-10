@@ -72,6 +72,7 @@ You have two interfaces. Use whichever your harness gives you; both talk to the 
 | `gpurun extend LEASE HOURS` | Extend a granted lease. May be refused (see §7). |
 | `gpurun release LEASE` / `gpurun release --all` | Give a lease back (stops its jobs). Prints `charged_gpu_hours`. |
 | `gpurun status` | Your leases, jobs, budgets, limits, and free GPUs on the server. |
+| `gpurun gpus` | The pool's GPU models: name, compute capability, memory, and the `nvcc_arch` / `TORCH_CUDA_ARCH_LIST` to compile for in your sandbox. Needs no GPU. |
 | `gpurun batch -g GPUS -t HOURS -p "purpose" [-w SECS] [--retry-denied] -- CMD...` | Request + wait + run + release in one command, blocking. |
 | `gpurun submit -g GPUS -t HOURS -p "purpose" [--snapshot] -- CMD...` | Queue CMD as a job and return at once with its `job_id`. It starts by itself when GPUs are free and releases them when it exits. `-t` is its time limit. With `--snapshot` it runs your sandbox as it was at submit time. Exit 0 accepted, 4 denied. |
 | `gpurun job JOB [--wait SECS]` | A job's state (`queued`, `running`, `exited`, ...), `queue_position`, `queued_s`, `run_s`. With `--wait` it blocks until the job ends and exits with the job's exit code (**124** if it is still going). |
@@ -97,7 +98,7 @@ JOB=$(gpurun --detach "$LEASE" -- python serve.py | python3 -c 'import json,sys;
 | `gpu_run(lease_id, command, cwd?, wait_s=60, tail=100, notify_signal?, notify_before_s?)` | Runs `sh -c command`. If it finishes within `wait_s` you get `exit_code` and `output_tail`; otherwise it keeps running and you get a `job_id`. |
 | `gpu_submit(gpus, hours, command, purpose?, cwd?, snapshot?)` | Like `gpurun submit`: returns a `job_id` at once; the job starts when GPUs are free and ends its lease when it exits. |
 | `gpu_logs(job_id, tail=100, wait_s=0)` | Output tail; with `wait_s` > 0 it first waits for the job to finish (a submitted job: also while queued). |
-| `gpu_stop(job_id)`, `gpu_extend(lease_id, hours)`, `gpu_release(lease_id)`, `gpu_status()` | Same as the shell commands. |
+| `gpu_stop(job_id)`, `gpu_extend(lease_id, hours)`, `gpu_release(lease_id)`, `gpu_status()`, `gpu_info()` | Same as the shell commands (`gpu_info` = `gpurun gpus`). |
 
 `gpu_run` uses your sandbox's default environment and working directory. Pass `cwd`, and put
 environment variables in the command (`cd /work/proj && PYTHONPATH=... python x.py`).
@@ -129,23 +130,80 @@ request ─┬─ granted ──► run jobs ──► release
 
 ### 6.0 Iterating on GPU code with other agents on the same GPU (the default)
 ```bash
+gpurun gpus                     # once: e.g. "NVIDIA H200 NVL", compute capability 9.0, nvcc_arch sm_90
 # CPU: write and compile the candidate into its own directory (no GPU needed)
-mkdir -p runs/v3 && cp solution.cu runs/v3/ && nvcc -O3 -arch=native -o runs/v3/bench harness.cu runs/v3/solution.cu \
-  || nvcc -O3 -gencode arch=compute_90,code=sm_90 -o runs/v3/bench harness.cu runs/v3/solution.cu
+mkdir -p runs/v3 && cp solution.cu runs/v3/
+nvcc -O3 -arch=sm_90 -Xptxas -v -o runs/v3/bench harness.cu runs/v3/solution.cu   # -Xptxas -v: regs/spills
 # GPU: one short job with everything you want to measure for this candidate
 gpurun submit -g 1 -t 0.05 -p "v3: correctness + benchmark" -- sh -c 'cd runs/v3 && ./bench > out.txt 2>&1'
 # CPU, while v3 is queued or running: write v4 (do not edit runs/v3)
 ...
 gpurun job J17 --wait 600; cat runs/v3/out.txt            # result of v3, then decide what v5 tries
 ```
-- Don't know the GPU architecture? Ask once: `gpurun submit -g 1 -t 0.02 -- nvidia-smi
-  --query-gpu=name,compute_cap --format=csv`, then compile for it (`-arch=native` needs a GPU).
-- Build scripts that compile *and* run (e.g. `build.sh`): run the compile part in your sandbox and submit
-  only the run.
 - One job per candidate with all its checks beats many tiny jobs: each job costs about a second to
   start, plus any wait in the queue.
 - Keep at most one or two jobs in flight, and ask for honest times: short requests start sooner because
   they fit into gaps the scheduler can see, and a job is stopped when it exceeds its time.
+
+#### Getting the most out of each GPU job
+
+Measured with 8 real agents on CUDA kernel tasks sharing one GPU: the agents' kernels ran for
+milliseconds per call, while over half of all GPU job time was spent in jobs that also ran `nvcc`
+(task build scripts that compile and run, with `-arch=native`). Every second of that is a second no other agent can
+use the GPU.
+
+**Compile in the sandbox, for the right target.**
+- `gpurun gpus` reports `nvcc_arch` (e.g. `sm_90`), `nvcc_arch_specific` (`sm_90a`: needed for Hopper
+  `wgmma` and `setmaxnreg`) and `torch_cuda_arch_list`. Use them; no `nvidia-smi` probe job.
+- **Never `-arch=native` in the sandbox.** There is no GPU, so nvcc prints `Cannot find valid GPU for
+  '-arch=native', default arch is used` and builds for an old default architecture: the binary may fail
+  or JIT-compile on the GPU. Replace it in build scripts (`sed -i 's/-arch=native/-arch=sm_90/' build.sh`)
+  or build with your own command.
+- A script that compiles *and* runs (a task's `build.sh`): run the compile part in the sandbox, submit
+  only the run. The task's own grader may still compile on the GPU; that's fine, it runs once.
+- PyTorch C++/CUDA extensions: `export TORCH_CUDA_ARCH_LIST="9.0"` before `torch.utils.cpp_extension.load`
+  or `pip install -e .`; otherwise, with no GPU to detect, it compiles for every architecture it knows (slow).
+  Set `TORCH_EXTENSIONS_DIR` to a workspace directory so jobs find the built module.
+- Triton, TorchInductor and CUDA's PTX JIT compile on first launch, which happens in the job. Point
+  `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR` and `CUDA_CACHE_PATH` at workspace directories so the
+  next job starts warm.
+
+**Learn what you can without a GPU.**
+- `nvcc -Xptxas -v` prints registers, spills and shared memory per kernel; `cuobjdump -res-usage
+  runs/v3/bench` does the same for a built binary, `cuobjdump -sass` shows the instructions (did the
+  loop unroll? are loads vectorized? is it using `HMMA`/`HGMMA`?). Occupancy follows from registers and
+  shared memory per block; fix spills before measuring.
+- Check host-side logic, shapes and index math with a CPU reference or a tiny problem compiled for the
+  CPU, so the GPU job finds performance, not typos.
+
+**Make one job a complete, fail-fast experiment.**
+```bash
+# runs/v3/job.sh — submit with: gpurun submit -g 1 -t 0.05 -p "v3" -- sh runs/v3/job.sh
+set -e
+cd "$(dirname "$0")"
+export TRITON_CACHE_DIR=$PWD/../.triton CUDA_CACHE_PATH=$PWD/../.nvcache
+./bench --check --size small                 # correctness first: a broken candidate stops here in < 1 s
+for n in 4096 16384 65536; do                # then every size / variant you want, in this one job
+  ./bench --size $n --warmup 10 --iters 50   # median of CUDA-event timings, one line per size
+done > out.txt
+```
+- Benchmark properly: warm-up launches, CUDA events (not wall clock), the median of ≥ 20 iterations,
+  the same inputs for every candidate.
+- Don't recompute a slow reference in every job: save the reference output (or the baseline's timings)
+  to a file in the workspace the first time, and compare against the file.
+- Compare candidates in one job (`runs/v3/bench` and `runs/v4/bench` back to back) when you need a
+  head-to-head under identical conditions.
+
+**Profile deliberately.**
+- `ncu` replays each profiled kernel once per metric pass (dozens for `--set full`). Always narrow it:
+  `ncu --kernel-name regex:my_kernel --launch-count 1 --set basic ./bench --size 16384`; add sections
+  (`--section MemoryWorkloadAnalysis`, `SchedulerStats`, `WarpStateStats`) only when you need them.
+- `nsys profile --trace=cuda --sample=none -o runs/v3/prof ./bench` for a timeline; read it with
+  `nsys stats` in the sandbox, not in the job.
+- Profile only when the timings don't explain themselves, and give that job a longer `-t`.
+
+**Size `-t` from evidence.** `gpurun job J` shows a finished job's `run_s`; the next similar job gets
+~1.5–2× that. Short, honest limits start sooner (they fit into gaps) and are enforced.
 
 ### 6.1 Quick GPU test (one shot)
 ```bash

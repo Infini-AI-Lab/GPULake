@@ -76,6 +76,11 @@ async def get_status(request):
     return _json(c.annotate(p, c.status(p)))
 
 
+async def get_gpus(request):
+    c, p = request.app[COORD], await principal(request)
+    return _json(c.annotate(p, c.gpu_info()))
+
+
 async def post_job(request):
     c, p, b = request.app[COORD], await principal(request), await _body(request)
     env = b.get("env")
@@ -207,6 +212,7 @@ def agent_app(c: Coordinator) -> web.Application:
         web.post("/v1/leases/{lid}/release", release_lease),
         web.post("/v1/leases/{lid}/jobs", post_job),
         web.get("/v1/status", get_status),
+        web.get("/v1/gpus", get_gpus),
         web.post("/v1/jobs", submit_job),
         web.get("/v1/jobs", list_jobs),
         web.get("/v1/jobs/{jid}", get_job),

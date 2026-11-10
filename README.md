@@ -93,6 +93,7 @@ gpurun extend L3 0.5 ; gpurun release L3 ; gpurun status
 gpurun batch -g 1 -t 0.25 -p "unit tests" -- pytest tests/gpu   # request+wait+run+release
 gpurun submit -g 1 -t 0.05 -p "bench v3" -- ./runs/v3/bench      # queue a job, return at once (J9)
 gpurun job J9 --wait 600 ; gpurun logs J9                      # its exit code / output; gpurun jobs
+gpurun gpus      # GPU model + what to compile for (nvcc -arch=sm_90, TORCH_CUDA_ARCH_LIST), no GPU needed
 ```
 
 **Sharing a GPU between many agents: `gpurun submit`.** An agent iterating on GPU code (write, compile,
@@ -132,7 +133,7 @@ runs:
   `CUDA_VISIBLE_DEVICES` is dropped, so the job's GPUs are numbered 0..N-1.
 
 **MCP** at `$GPU_COORD_URL/mcp`, with `Authorization: Bearer $GPU_COORD_TOKEN`.
-Tools: `gpu_request`, `gpu_wait`, `gpu_extend`, `gpu_release`, `gpu_status`,
+Tools: `gpu_request`, `gpu_wait`, `gpu_extend`, `gpu_release`, `gpu_status`, `gpu_info`,
 `gpu_run`, `gpu_submit`, `gpu_logs` and `gpu_stop`. The server's MCP `instructions` explain the workflow to the agent.
 
 ```bash
