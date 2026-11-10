@@ -127,7 +127,7 @@ class GpucoordDockerEnvironment(DockerEnvironment):
                  gpucoord_verifier_hours: float = 0.5, gpucoord_verifier_wait_s: int = 3600,
                  gpucoord_token_ttl: str = "2d", gpucoord_instruction_files: dict | None = None,
                  gpucoord_repo: str | None = None, gpucoord_snapshot: bool = False,
-                 gpucoord_agent_clis: bool | list[str] = False, **kwargs):
+                 gpucoord_agent_clis: bool | list[str] = False, gpucoord_skill_dir: str | None = None, **kwargs):
         # GPU jobs see the sandbox's mounts (--volumes-from). Harbor >= 0.25 no longer bind-mounts
         # /logs/{agent,verifier,artifacts} by default (auto_mounting=False; logs are copied out after each
         # phase), which would hide /logs/verifier from the verifier's GPU job. Bind them, as Harbor did
@@ -159,6 +159,8 @@ class GpucoordDockerEnvironment(DockerEnvironment):
         self._gc_clis = {c: host_cli(c) for c in clis}
         self._gc_instructions = DEFAULT_INSTRUCTION_FILES if gpucoord_instruction_files is None \
             else dict(gpucoord_instruction_files)
+        # directory with the agents' gpucoord skill (SKILL.md, optional guide.md); default: this repo's
+        self._gc_skill_dir = Path(gpucoord_skill_dir).expanduser() if gpucoord_skill_dir else None
         self._gc_container: str | None = None
         self._gc_verify_token: str | None = None
         self._gc_verify_lease: str | None = None  # pre-acquired by GpucoordPlugin (outside Harbor's timer)
@@ -343,9 +345,10 @@ class GpucoordDockerEnvironment(DockerEnvironment):
 
         stage = Path(self._gc_tmp.name) / "stage"
         (stage / "skill" / "gpucoord").mkdir(parents=True, exist_ok=True)
-        (stage / "skill" / "gpucoord" / "SKILL.md").write_text(
-            (self._gc_repo / "integrations/skill/gpucoord/SKILL.md").read_text())
-        (stage / "skill" / "gpucoord" / "guide.md").write_text((self._gc_repo / "docs/AGENT_GUIDE.md").read_text())
+        skill_dir = self._gc_skill_dir or self._gc_repo / "integrations/skill/gpucoord"
+        guide = skill_dir / "guide.md" if (skill_dir / "guide.md").exists() else self._gc_repo / "docs/AGENT_GUIDE.md"
+        (stage / "skill" / "gpucoord" / "SKILL.md").write_text((skill_dir / "SKILL.md").read_text())
+        (stage / "skill" / "gpucoord" / "guide.md").write_text(guide.read_text())
         for i, (dest, src) in enumerate(self._gc_instructions.items()):
             (stage / f"instr-{i}.md").write_text((self._gc_repo / "integrations" / src).read_text())
         envf = stage / "env"

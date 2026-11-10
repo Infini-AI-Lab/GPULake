@@ -35,6 +35,7 @@ DEFAULTS: dict = {
         # before it is handed out again.
         "settle": "120s",
         "busy_mem_mib": 1024,
+        "hidden_grace": "10s",  # GPU memory in use with no process visible must last this long to count
         # false: hand out pool GPUs even while processes outside the coordinator use them
         # (dev boxes / tests whose jobs need no GPU memory). Keep true in production.
         "respect_foreign": True,

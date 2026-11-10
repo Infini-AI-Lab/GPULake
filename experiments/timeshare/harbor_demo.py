@@ -23,6 +23,9 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 BIN = os.path.join(ROOT, ".venv", "bin")
 INSTANCE, PORT = "gpucoord-demo", 17076
 TASK_DIRS = [os.path.expanduser("~/MLE-Bench/mle_tasks/kernel-generation"), os.path.expanduser("~/MLE-Bench/gpu_tasks")]
+INSTRUCTION_TARGETS = {"/logs/agent/sessions/CLAUDE.md": "CLAUDE.md", "~/.claude/CLAUDE.md": "CLAUDE.md",
+                       "/installed-agent/codex-home/AGENTS.md": "AGENTS.md", "/tmp/codex-home/AGENTS.md": "AGENTS.md",
+                       "~/.codex/AGENTS.md": "AGENTS.md"}
 MODELS = {"claude-code": "anthropic/claude-sonnet-5-5", "codex": "openai/gpt-6.1-sol"}
 
 
@@ -61,8 +64,8 @@ def job_config(out, cfg, agent, tasks, a):
         "environment": {
             "import_path": "gpucoord_harbor:GpucoordDockerEnvironment", "delete": True,
             "extra_docker_compose": [os.path.join(HERE, "no-firewall.yaml")] if a.no_firewall else [],
-            "kwargs": {"gpucoord_config": cfg, "gpucoord_user": "demo", "gpucoord_agent_clis": True,
-                       "gpucoord_snapshot": True, "gpucoord_verifier_wait_s": 14400}},
+            "kwargs": dict({"gpucoord_config": cfg, "gpucoord_user": "demo", "gpucoord_agent_clis": True,
+                            "gpucoord_snapshot": True, "gpucoord_verifier_wait_s": 14400}, **playbook_kwargs(a))},
         "agents": [{"name": agent, "model_name": MODELS[agent], "override_timeout_sec": a.agent_timeout,
                     "mcp_servers": [{"name": "gpu", "transport": "stdio", "command": "gpurun", "args": ["mcp"]}]}],
         "datasets": [{"path": d, "task_names": ts} for d, ts in by_dir.items()],
@@ -70,6 +73,16 @@ def job_config(out, cfg, agent, tasks, a):
     path = os.path.join(out, f"job-{agent}.yaml")
     json.dump(job, open(path, "w"), indent=1)
     return path
+
+
+def playbook_kwargs(a):
+    """share: the integration's own instructions and skill (gpurun submit, short jobs). Any other name: the
+    instruction files and skill in playbooks/<name>/ (CLAUDE.md, AGENTS.md, SKILL.md, guide.md)."""
+    if a.playbook == "share":
+        return {}
+    d = os.path.join(HERE, "playbooks", a.playbook)
+    return {"gpucoord_skill_dir": d,
+            "gpucoord_instruction_files": {t: os.path.join(d, f) for t, f in INSTRUCTION_TARGETS.items()}}
 
 
 def login_env():
@@ -89,6 +102,8 @@ def main():
     ap.add_argument("--harbor", default=os.path.join(ROOT, ".venv-harbor", "bin", "harbor"))
     ap.add_argument("--no-firewall", action="store_true", default=True,
                     help="drop the tasks' iptables egress firewall (default; testing only)")
+    ap.add_argument("--playbook", default="share", help="share (default) or a directory name under playbooks/, "
+                                                           "e.g. hold: one lease for the whole session")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     out = os.path.abspath(a.out)
@@ -117,7 +132,8 @@ def main():
     rcs = {ag: p.wait() for ag, p in procs.items()}
     t1 = time.time()
     time.sleep(3)
-    json.dump({"t0": t0, "t1": t1, "gpu": a.gpu, "rcs": rcs, "jobs": jobs, "agent_timeout": a.agent_timeout},
+    json.dump({"t0": t0, "t1": t1, "gpu": a.gpu, "rcs": rcs, "jobs": jobs, "agent_timeout": a.agent_timeout,
+               "playbook": a.playbook},
               open(os.path.join(out, "meta.json"), "w"), indent=1)
     daemon.terminate()
     daemon.wait(15)

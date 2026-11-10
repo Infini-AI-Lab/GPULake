@@ -844,3 +844,43 @@ async def test_usage_report_held_vs_job_vs_util():
     assert a2["queue_wait_s"]["max"] == pytest.approx(10)        # waited for a1's release
     from gpucoord.report import format_report
     assert "held but idle" in format_report(r)
+
+
+async def test_process_that_exits_before_attribution_is_not_foreign():
+    """NVML lists a short-lived process (e.g. nvcc -arch=native's GPU probe in our own job); it exits before
+    its cgroup is read. That is not foreign use, and must not make the GPU sit out a settle period."""
+    from gpucoord.runner import GONE
+    c, clock, inv, runner = make(pool=(0,))
+    p = SB()
+    v = c.annotate(p, c.request(p, 1, 1, "bench"))
+    u = v["gpu_uuids"][0]
+    runner.pid_lease[300] = GONE
+    inv.set_procs(u, [(300, 2112)])
+    await c.tick()
+    assert "foreign" not in c.lease_view(c.store.lease(int(v["lease_id"][1:])))
+    assert u not in c.foreign_at
+    inv.set_procs(u, [])
+    c.release(p, v["lease_id"])
+    assert c.request(SB("a2"), 1, 1, "next")["state"] == "granted"   # no settle wait
+
+
+async def test_memory_without_a_process_must_last_to_count_as_foreign():
+    """NVML shows memory in use but no process for a moment while a CUDA process starts or exits (our own
+    job's nvcc -arch=native, ncu, nsys). Only a lasting state (e.g. a process NVML can't map) is foreign."""
+    c, clock, inv, runner = make(pool=(0,))
+    p = SB()
+    v = c.annotate(p, c.request(p, 1, 1, "bench"))
+    lid, u = int(v["lease_id"][1:]), v["gpu_uuids"][0]
+    inv.set_procs(u, [], extra_mem_mib=1343)          # blip
+    await c.tick()
+    clock.advance(3)
+    await c.tick()
+    inv.set_procs(u, [])
+    clock.advance(1)
+    await c.tick()
+    assert c.store.lease(lid)["foreign_since"] is None and u not in c.foreign_at
+    inv.set_procs(u, [], extra_mem_mib=20000)         # lasting
+    for _ in range(12):
+        clock.advance(1)
+        await c.tick()
+    assert c.store.lease(lid)["foreign_since"] is not None and u in c.foreign_at

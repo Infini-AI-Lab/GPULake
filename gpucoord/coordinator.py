@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from .config import parse_duration
 from .inventory import resolve
 from .policy import Policy, usage
-from .runner import RunnerError, Sandbox
+from .runner import GONE, RunnerError, Sandbox
 
 log = logging.getLogger("gpucoord")
 
@@ -35,6 +35,16 @@ class Principal:
     token_hash: str
     container: str | None
     remote: str | None = None
+
+
+def _proc_info(pid: int) -> str:
+    def rd(name):
+        try:
+            with open(f"/proc/{pid}/{name}", "rb") as f:
+                return f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError as e:
+            return f"<{type(e).__name__}>"
+    return f"cgroup={rd('cgroup')[:200]!r} cmd={rd('cmdline')[:200]!r}"
 
 
 def iso(t: float | None) -> str | None:
@@ -88,6 +98,8 @@ class Coordinator:
         self.foreign_at: dict[str, float] = {}    # uuid -> last time seen used by something not leased there
         self._own_active: set[int] = set()        # granted leases whose own job processes are on their GPUs
         self._contention_t: float | None = None
+        self._hidden_since: dict[str, float] = {}
+        self.hidden_grace = parse_duration(cfg["pool"].get("hidden_grace", "10s"))
         self.released_at: dict[str, float] = {}   # uuid -> last lease end
         self.eta: dict[int, float] = {}
         self.attached: dict[int, int] = {}        # job id -> attached log followers
@@ -537,20 +549,24 @@ class Coordinator:
             log.warning("GPU process attribution failed: %s", e)
             return
         own_active = set()
+        hidden: dict[str, float] = {}  # uuid -> since when its memory is in use with no process visible
         for l in leases:
             lid, found = l["id"], []
             for u in l["gpu_uuids"]:
                 g = self.gpus.get(u)
                 if g is None:
                     continue
+                # a process that exited between the NVML listing and its attribution is nobody's: counting
+                # it as foreign would make the GPU sit out a settle period after this lease for nothing
+                procs = [(p, m) for p, m in g.procs if owner.get(p) != GONE]
                 if l["sandbox"] is None:
                     # cooperative lease (host token): the agent runs on the GPU directly, so its processes
                     # can't be told apart from anyone else's; all of them count as its own, except other
                     # leases' job containers
-                    mine = [(p, m) for p, m in g.procs if owner.get(p) in (None, lid)]
+                    mine = [(p, m) for p, m in procs if owner.get(p) in (None, lid)]
                 else:
-                    mine = [(p, m) for p, m in g.procs if owner.get(p) == lid]
-                other = [(p, m) for p, m in g.procs if (p, m) not in mine]
+                    mine = [(p, m) for p, m in procs if owner.get(p) == lid]
+                other = [(p, m) for p, m in procs if (p, m) not in mine]
                 if mine:
                     own_active.add(lid)
                 if other:
@@ -559,8 +575,12 @@ class Coordinator:
                         mem = max(g.mem_used_mib - sum(m for _, m in mine if m > 0), 0)
                     found.append({"gpu": g.index, "uuid": u, "processes": len(other), "mem_mib": mem})
                 elif not g.procs and g.mem_used_mib >= self.busy_mem and l["sandbox"] is not None:
-                    # memory in use but no process visible (e.g. one in a PID namespace NVML can't map)
-                    found.append({"gpu": g.index, "uuid": u, "processes": None, "mem_mib": g.mem_used_mib})
+                    # memory in use but no process visible (e.g. one in a PID namespace NVML can't map).
+                    # The same shows for a moment while a CUDA process starts or exits (e.g. the lease's own
+                    # job running nvcc -arch=native, ncu, nsys), so only a lasting state counts.
+                    since = hidden.setdefault(u, self._hidden_since.get(u, now))
+                    if now - since >= self.hidden_grace:
+                        found.append({"gpu": g.index, "uuid": u, "processes": None, "mem_mib": g.mem_used_mib})
             if found:
                 for f in found:
                     self.foreign_at[f["uuid"]] = now  # after this lease, the GPU must settle before a re-grant
@@ -569,6 +589,10 @@ class Coordinator:
                     upd["foreign_since"] = now
                     log.warning("L%d (%s/%s): GPU %s also used outside the lease (%s)", lid, l["user"], l["agent"],
                                 [f["gpu"] for f in found], ", ".join(f"{f['mem_mib']} MiB" for f in found))
+                    for u in l["gpu_uuids"]:  # evidence, to tell real sharing from misattribution
+                        for pid, mem in getattr(self.gpus.get(u), "procs", []):
+                            if owner.get(pid) != lid:
+                                log.warning("  pid %s (%s MiB) owner=%s: %s", pid, mem, owner.get(pid), _proc_info(pid))
                 else:
                     upd["contended_s"] = l["contended_s"] + dt_
                 self.store.update_lease(lid, **upd)
@@ -577,6 +601,7 @@ class Coordinator:
                                         contended_s=l["contended_s"] + dt_)
                 log.info("L%d: GPUs no longer shared (%.0f s contended in total)", lid, l["contended_s"] + dt_)
         self._own_active = own_active
+        self._hidden_since = hidden
 
     @staticmethod
     def _foreign_text(l: dict) -> str:

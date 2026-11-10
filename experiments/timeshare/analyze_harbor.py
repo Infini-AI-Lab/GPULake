@@ -58,8 +58,8 @@ def main():
             "session": (T(ae.get("started_at")), T(ae.get("finished_at"))),
             "verify": (T(ve.get("started_at")), T(ve.get("finished_at"))),
             "jobs": [(j["started"], j["ended"] or now) for j in aj],
-            "submitted": sum(1 for x in al if x["autorun_job"]),
-            "lease_only": sum(1 for x in al if not x["autorun_job"]),
+            "submitted": sum(1 for j in aj if any(x["autorun_job"] == j["id"] for x in al)),
+            "cancelled": sum(1 for x in al if x["autorun_job"] and not x["granted"]),
             "held": [(x["granted"], x["ended"] or now) for x in al if x["granted"]],
             "waits": [x["granted"] - x["created"] for x in al if x["granted"]],
             "vjobs": [(j["started"], j["ended"] or now) for j in vj],
@@ -74,14 +74,14 @@ def main():
     runs = [iv for t in trials for iv in t["jobs"] + t["vjobs"]]
     helds = [iv for t in trials for iv in t["held"] + t["vheld"]]
     win = [s for s in samples if t0 <= s["t"] <= t1]
-    util = [s["util"] for s in win if s["util"] is not None]
+    util = [s["util"] for s in win if s["util"] is not None and s["lease_id"]]  # while one of our leases held it
     sess_iv = [t["session"] for t in trials if t["session"][0] and t["session"][1]]
     peak = max(sum(1 for s, e in sess_iv if s <= x < e) for x, _ in sess_iv)
     lines = [f"{len(trials)} trials ({', '.join(sorted({t['agent'] for t in trials}))}), 1 GPU (GPU {meta['gpu']}), "
              f"{span / 60:.1f} min from first agent start to last verification; up to {peak} agents at once",
              f"GPU: lease held {100 * total(helds) / span:.0f}%, running jobs {100 * total(runs) / span:.0f}%, "
              f"held but idle {100 * max(total(helds) - total(runs), 0) / span:.0f}%"
-             + (f", SM util mean {statistics.mean(util):.0f}% (active {100 * sum(1 for u in util if u > 0) / len(util):.0f}% of samples)"
+             + (f", SM util while leased {statistics.mean(util):.0f}% (active in {100 * sum(1 for u in util if u > 0) / len(util):.0f}% of samples)"
                 if util else ""), "",
              "| task | agent | reward | session | GPU jobs (submitted / on leases) | GPU job time | lease held | "
              "queue wait mean / max |", "|---|---|---|---|---|---|---|---|"]
@@ -89,7 +89,8 @@ def main():
         s0, s1 = t["session"]
         w = t["waits"]
         lines.append(f"| {t['task']} | {t['agent']} | {t['reward']}{' (' + t['exception'] + ')' if t['exception'] else ''} | "
-                     f"{(s1 - s0) / 60:.1f} min | {len(t['jobs'])} ({t['submitted']} / {len(t['jobs']) - t['submitted']}) | "
+                     f"{(s1 - s0) / 60:.1f} min | {len(t['jobs'])} ({t['submitted']} / {len(t['jobs']) - t['submitted']})"
+                     + (f", {t['cancelled']} cancelled" if t["cancelled"] else "") + " | "
                      f"{total(t['jobs']):.0f} s | {total(t['held']):.0f} s | "
                      + (f"{statistics.mean(w):.0f} / {max(w):.0f} s" if w else "-") + " |")
     text = "\n".join(lines)
@@ -106,8 +107,14 @@ def main():
     n = len(trials)
     fig, (ax0, ax) = plt.subplots(2, 1, figsize=(12, 1.6 + 0.42 * n), sharex=True,
                                   gridspec_kw={"height_ratios": [1, max(n / 3, 2)]})
-    if win:
-        ax0.fill_between([(s["t"] - t0) / 60 for s in win], [s["util"] or 0 for s in win], step="post", color="#F58518", alpha=0.8)
+    if win:  # ours (a lease holds the GPU) vs someone else's process on it
+        xs = [(s["t"] - t0) / 60 for s in win]
+        ax0.fill_between(xs, [(s["util"] or 0) if s["lease_id"] else 0 for s in win], step="post", color="#F58518",
+                         alpha=0.8, label="our jobs")
+        if any(not s["lease_id"] and s["util"] for s in win):
+            ax0.fill_between(xs, [0 if s["lease_id"] else (s["util"] or 0) for s in win], step="post", color="#9D9D9D",
+                             alpha=0.7, label="another user (outside gpucoord)")
+            ax0.legend(loc="upper left", fontsize=7, frameon=False)
     ax0.set_ylabel("SM util %", fontsize=8)
     ax0.set_ylim(0, 105)
     ax0.set_title(f"{n} agents on different problems sharing GPU {meta['gpu']}", fontsize=10, loc="left")

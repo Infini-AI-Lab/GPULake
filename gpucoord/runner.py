@@ -21,11 +21,17 @@ from dataclasses import dataclass, field
 _CID = re.compile(r"(?:docker-|/docker/)([0-9a-f]{64})")
 
 
+GONE = "gone"  # attribute(): the process exited before it could be attributed (e.g. nvcc -arch=native's probe)
+
+
 def container_of_pid(pid: int) -> str | None:
-    """Docker container id a host process runs in (from its cgroup), or None for a host process."""
+    """Docker container id a host process runs in (from its cgroup); None for a host process; GONE if the
+    process no longer exists (NVML listed it, but it exited before we looked)."""
     try:
         with open(f"/proc/{pid}/cgroup") as f:
             m = _CID.search(f.read())
+    except FileNotFoundError:
+        return GONE
     except OSError:
         return None
     return m.group(1) if m else None
@@ -121,9 +127,9 @@ class DockerRunner:
     # ------------------------------------------------------------- GPU process attribution
     async def attribute(self, pids: list[int]) -> dict[int, int | None]:
         """pid -> id of the lease whose job container runs it; None for anything else (host processes,
-        other users' containers, other coordinator instances)."""
+        other users' containers, other coordinator instances); GONE for processes that already exited."""
         cids = {pid: container_of_pid(pid) for pid in pids}
-        unknown = sorted({c for c in cids.values() if c and c not in self._cid_lease})
+        unknown = sorted({c for c in cids.values() if c and c != GONE and c not in self._cid_lease})
         if unknown:
             rc, out, _ = await sh("docker", "inspect", "--type", "container", "-f",
                                   '{{.Id}} {{index .Config.Labels "gpucoord.instance"}} '
@@ -136,7 +142,7 @@ class DockerRunner:
                 self._cid_lease.setdefault(c, None)
             if len(self._cid_lease) > 4096:
                 self._cid_lease.clear()
-        return {pid: (self._cid_lease.get(c) if c else None) for pid, c in cids.items()}
+        return {pid: GONE if c == GONE else (self._cid_lease.get(c) if c else None) for pid, c in cids.items()}
 
     # ------------------------------------------------------------- sandboxes
     async def inspect(self, ref: str) -> Sandbox | None:

@@ -201,7 +201,11 @@ lease nears expiry, `warnings` say so.
   * **Charging is unchanged.**
   * **Host-token (cooperative) leases are exempt:** the agent runs on the GPU directly, so its processes
     can't be told from anyone else's.
-  * **NVML shows memory in use but no processes:** this counts as foreign use too.
+  * **NVML shows memory in use but no processes:** this counts as foreign use too, once it has lasted
+    `pool.hidden_grace` (default 10 s). The same state shows for a moment while a CUDA process starts or
+    exits (`nvcc -arch=native`'s GPU probe, `ncu`, `nsys` in the lease's own job); counting those blips made
+    the GPU sit out a settle period after the lease for nothing.
+  * The first warning of an episode is logged with each unattributed PID's cgroup and command line.
 * **Snapshots (opt-in):** by default a job runs on the sandbox's *image*, and only the sandbox's volumes are
   live. A snapshot job instead starts from `docker commit --pause=false` of the sandbox, so it sees
   everything the agent changed: patched installed libraries, pip installs, files outside the volumes.

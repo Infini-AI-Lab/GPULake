@@ -521,3 +521,18 @@ def test_submit_queues_runs_snapshot_from_submit_time_and_frees_gpus(env):
     r = ex("gpurun", "job", "J999999")
     assert r.returncode != 0
     ex("rm", "-f", "/opt/cand.txt")
+
+
+def test_short_lived_gpu_processes_in_own_job_are_not_foreign(env):
+    """A job that starts and ends many short CUDA processes (like nvcc -arch=native's GPU probe): NVML lists
+    some of them after they already exited. They must not be reported as foreign use."""
+    shutil.copy(os.path.join(ROOT, "tests", "cuda_ctx.py"), os.path.join(env["ws"], "cuda_ctx.py"))
+    v = jout(ex("gpurun", "request", "1", "0.1", "-p", "short-lived cuda", "-w", "60"))
+    assert v["state"] == "granted", v
+    r = ex("gpurun", v["lease_id"], "--", "sh", "-c", "for i in $(seq 40); do python3 cuda_ctx.py 0.05 >/dev/null; done",
+           timeout=300)
+    assert r.returncode == 0, r.stderr
+    log = open(os.path.join(env["tmp"], "daemon.log")).read()
+    lid = v["lease_id"]
+    assert f"{lid} (it/agent-1): GPU" not in log, [l for l in log.splitlines() if "outside the lease" in l]
+    jout(ex("gpurun", "release", lid))
