@@ -2,6 +2,9 @@
 
     python3 experiments/timeshare/analyze.py DIR      # needs matplotlib for the figures
 
+DIR holds run directories (<policy>-n<N>/); they may be symlinks into other sweeps' directories, e.g. to
+combine reruns, and each run is read from the coord.db next to its real directory.
+
 Per run (policy, N agents on 1 GPU):
   makespan        until the last agent finished
   session         mean time an agent took for its fixed amount of work
@@ -111,10 +114,11 @@ def timeline(ax, r, agents, xmax=None):
 
 def main():
     d = sys.argv[1]
-    db = os.path.join(d, "coord.db")
     runs = []
     for rd in sorted(glob.glob(os.path.join(d, "*-n*"))):
         if os.path.exists(os.path.join(rd, "result.json")):
+            # a run dir may be a symlink into another sweep: use that sweep's coordinator database
+            db = os.path.join(os.path.dirname(os.path.realpath(rd)), "coord.db")
             r, agents = load(rd, db)
             runs.append((r, agents, metrics(r, agents)))
     order = {"hold": 0, "batch": 1, "submit": 2}

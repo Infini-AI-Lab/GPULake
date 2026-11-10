@@ -7,58 +7,77 @@ Method and scripts: [README.md](README.md).
 
 * **Requesting the GPU for the whole session wastes ~70% of it.** In both experiments a lease held for an
   agent's session ran jobs only ~30% of the time; the rest the agent was thinking, editing or compiling, and
-  every other agent waited.
+  every other agent waited. With real kernels, SM utilization while such a lease held the GPU was 24–29%.
 * **Short submitted jobs let N agents share one GPU** until the GPU itself is the limit: with 8 emulated
-  agents the GPU ran jobs 98% of the time and all 8 finished in 10 min instead of 33 min; 8 real coding agents
-  (Claude Code, Codex) on 8 different CUDA problems all solved them in 5.6 min on one GPU.
+  agents running real kernels the GPU ran jobs 92% of the time at 99% SM utilization, and all 8 finished in
+  10 min instead of 33 min; 8 real coding agents (Claude Code, Codex) on 8 different CUDA problems all solved
+  them in 5.6 min on one GPU.
 * **Pipelining CPU and GPU work** (`gpurun submit`, then prepare the next candidate while the job is queued or
-  running) helps most below saturation: 1 agent finishes 19% sooner, 4 agents spend 21% less time blocked.
+  running) helps most below saturation: 1 agent finishes 20% sooner, 2 agents spend 48% less time blocked.
   Once the GPU is saturated (≥ 8 agents here) the GPU is the bottleneck either way.
 
-## E1: emulated agents (1 GPU, `--gpu-mode sleep`)
+## E1: emulated agents (1 GPU)
 
 Each agent: 12 iterations of ~15 s CPU work (half of it independent of the last result) and ~5 s GPU work
 (lognormal, σ = 0.5); 180 s CPU + 62 s GPU per agent on average, i.e. an agent needs the GPU ~26% of its
-time, so one GPU saturates at ~4 agents. Same seed, so every policy gets the same work.
+time, so one GPU saturates at ~4 agents. Same seed, so every policy gets the same work. Policies: see
+[README.md](README.md#e1-emulated-agents).
 
-| policy | agents | makespan | mean session | mean blocked | GPU busy | lease held | held idle | steps/min | overhead/step |
-|---|---|---|---|---|---|---|---|---|---|
-| hold | 1 | 225 s | 225 s | 75 s | 32% | 100% | 68% | 3.2 | 0.5 s |
-| batch | 1 | 224 s | 224 s | 74 s | 31% | 32% | 1% | 3.2 | 0.4 s |
-| submit | 1 | 181 s | 181 s | 31 s | 39% | 39% | 0% | 4.0 | 0.4 s |
-| hold | 2 | 525 s | 378 s | 197 s | 30% | 100% | 70% | 2.7 | 1.0 s |
-| batch | 2 | 293 s | 270 s | 89 s | 49% | 50% | 1% | 4.9 | 0.5 s |
-| submit | 2 | 247 s | 224 s | 43 s | 57% | 57% | 0% | 5.8 | 0.4 s |
-| hold | 4 | 949 s | 607 s | 439 s | 28% | 100% | 72% | 3.0 | 0.6 s |
-| batch | 4 | 346 s | 303 s | 135 s | 74% | 76% | 2% | 8.3 | 0.5 s |
-| submit | 4 | 299 s | 274 s | 106 s | 86% | 86% | 0% | 9.6 | 0.5 s |
-| hold | 8 | 2003 s | 1117 s | 940 s | 28% | 100% | 72% | 2.9 | 1.0 s |
-| batch | 8 | 600 s | 553 s | 377 s | 92% | 95% | 3% | 9.6 | 0.8 s |
-| submit | 8 | 599 s | 573 s | 397 s | 98% | 98% | 0% | 9.6 | 1.2 s |
-| batch | 16 | 1263 s | 1210 s | 1030 s | 97% | 99% | 3% | 9.1 | 1.2 s |
-| submit | 16 | 1136 s | 1094 s | 914 s | 99% | 99% | 0% | 10.1 | 0.7 s |
+### Real kernels (`--gpu-mode kernel`)
+
+Each GPU step runs a spin kernel on all SMs for its duration (`gpu_work.py`). Runs with ≤ 4 agents on GPU 2,
+the rest on GPU 7; hold with 4 and 8 agents was rerun on GPU 7 because another user's processes used GPU 2
+during those runs (the coordinator waited for them, adding gaps). No foreign use in any run below.
+
+| policy | agents | makespan | mean session | mean blocked | GPU busy | lease held | held idle | steps/min | overhead/step | SM util while leased |
+|---|---|---|---|---|---|---|---|---|---|---|
+| hold | 1 | 230 s | 230 s | 80 s | 33% | 100% | 67% | 3.1 | 0.9 s | 29% |
+| batch | 1 | 229 s | 229 s | 79 s | 33% | 34% | 1% | 3.1 | 0.9 s | 84% |
+| submit | 1 | 184 s | 184 s | 34 s | 41% | 41% | 0% | 3.9 | 0.9 s | 87% |
+| hold | 2 | 522 s | 376 s | 195 s | 29% | 100% | 70% | 2.8 | 0.9 s | 25% |
+| batch | 2 | 299 s | 276 s | 95 s | 52% | 53% | 1% | 4.8 | 0.9 s | 86% |
+| submit | 2 | 253 s | 230 s | 49 s | 61% | 61% | 0% | 5.7 | 0.9 s | 92% |
+| hold | 4 | 958 s | 611 s | 443 s | 29% | 100% | 71% | 3.0 | 0.8 s | 25% |
+| batch | 4 | 361 s | 323 s | 155 s | 77% | 79% | 2% | 8.0 | 0.9 s | 91% |
+| submit | 4 | 324 s | 299 s | 131 s | 84% | 84% | 0% | 8.9 | 0.8 s | 98% |
+| hold | 8 | 1987 s | 1119 s | 943 s | 28% | 100% | 72% | 2.9 | 0.8 s | 24% |
+| batch | 8 | 611 s | 564 s | 387 s | 88% | 90% | 2% | 9.4 | 0.6 s | 98% |
+| submit | 8 | 598 s | 573 s | 397 s | 92% | 92% | 0% | 9.6 | 0.8 s | 99% |
+| batch | 16 | 1246 s | 1198 s | 1018 s | 92% | 95% | 3% | 9.2 | 0.9 s | 93% |
+| submit | 16 | 1218 s | 1171 s | 991 s | 93% | 94% | 0% | 9.5 | 0.8 s | 99% |
 
 *blocked*: time an agent was neither thinking nor editing. *GPU busy*: a job ran on the GPU. *held idle*: a lease
-held the GPU but no job ran. *overhead/step*: job run time minus the requested GPU work (container start).
+held the GPU but no job ran. *overhead/step*: job run time minus the requested GPU work (container start, CUDA
+init). *SM util while leased*: mean NVML utilization over 1 s samples while one of our leases held the GPU.
 
-![summary](results/e1-sleep/summary.png)
+![summary](results/e1-kernel/summary.png)
 
 * **hold** serializes agents: whoever holds the lease keeps the GPU through its thinking time, so GPU
-  throughput stays at one agent's (~3 steps/min) however many agents there are, and the k-th agent waits for
-  all before it (8 agents: 33 min, mean blocked 15.7 min).
-* **batch / submit** interleave agents; the GPU's job share rises from 31–39% (1 agent) to 98–99% (8–16), and
-  throughput reaches ~10 steps/min, the GPU's limit for 5 s steps plus ~0.7 s job start. With 16 agents
-  `submit` finishes within ~2% of the lower bound (985 s of GPU work + start overheads).
+  throughput stays at one agent's (~3 steps/min) however many agents there are, the k-th agent waits for all
+  before it (8 agents: 33 min, mean blocked 15.7 min), and the SM is busy only a quarter of the leased time.
+* **batch / submit** interleave agents; the GPU's job share rises from 33–41% (1 agent) to 92–93% (8–16), at
+  93–99% SM utilization while leased, and throughput reaches ~9.5 steps/min, the GPU's limit for 5 s steps
+  plus ~0.8 s job start.
 * **submit vs batch:** overlapping the independent half of the CPU work with the agent's own GPU step cuts
-  blocked time by 58% (1 agent), 52% (2), 21% (4). At ≥ 8 agents the queue dominates and they converge.
+  blocked time by 57% (1 agent), 48% (2), 15% (4). At ≥ 8 agents the queue dominates and they converge.
+* **Real kernels vs sleep:** makespans are within 8% of the sleep runs below (most within 2%; submit is
+  +8% with 4 agents and +7% with 16): real jobs add CUDA init to each step (overhead 0.8–0.9 s vs 0.4–1.2 s)
+  and a hand-off gap between jobs (see "Found along the way").
 
 Timelines (blue: CPU work, orange: the agent's job on the GPU, red: lease held, grey: blocked):
 
-![4 agents](results/e1-sleep/timeline-n4.png)
+![4 agents](results/e1-kernel/timeline-n4.png)
 
-*Sleep mode:* GPU steps held the leased GPU without running kernels, because the only GPUs available to this
-experiment were in use by other users' services; scheduling metrics are the same, but SM utilization was not
-measured. `--gpu-mode kernel` (`gpu_work.py`, a PTX spin kernel on all SMs) is ready for a rerun on an idle GPU.
+### Without kernels (`--gpu-mode sleep`)
+
+The same sweep with GPU steps that hold the leased GPU without touching it (run first, while no GPU was free
+for real kernels). Scheduling metrics only; [results/e1-sleep/](results/e1-sleep/).
+
+| policy | agents | makespan | mean blocked | GPU busy | lease held | held idle | steps/min |
+|---|---|---|---|---|---|---|---|
+| hold | 1 / 2 / 4 / 8 | 225 / 525 / 949 / 2003 s | 75 / 197 / 439 / 940 s | 32 / 30 / 28 / 28% | 100% | 68–72% | 3.2 / 2.7 / 3.0 / 2.9 |
+| batch | 1 / 2 / 4 / 8 / 16 | 224 / 293 / 346 / 600 / 1263 s | 74 / 89 / 135 / 377 / 1030 s | 31 / 49 / 74 / 92 / 97% | 32–99% | 1–3% | 3.2 / 4.9 / 8.3 / 9.6 / 9.1 |
+| submit | 1 / 2 / 4 / 8 / 16 | 181 / 247 / 299 / 599 / 1136 s | 31 / 43 / 106 / 397 / 914 s | 39 / 57 / 86 / 98 / 99% | 39–99% | 0% | 4.0 / 5.8 / 9.6 / 9.6 / 10.1 |
 
 ## E2: real coding agents (1 GPU, Harbor 0.25)
 
@@ -100,7 +119,21 @@ hold (grey in the utilization strip from ~11 min: another user's job on the GPU)
 
 ![hold](results/e2/hold-timeline.png)
 
-## Found and fixed along the way
+## Found along the way
+
+* **GPU hand-off gap with real CUDA jobs (open).** When a job exits and the next one is already queued, the
+  GPU stays unassigned for 0.38 s on average (p90 0.78 s) with real kernels, vs 0 s in sleep mode: the
+  exiting process's memory is still visible to NVML at release, so the coordinator only grants the GPU on a
+  later tick (1 s). With 192 five-second jobs (submit, 16 agents) that is ~73 s of 1218 s, i.e. GPU busy
+  93% instead of 99%. Fix: after a release, re-check the GPU every ~100 ms until it is clear instead of
+  waiting for the next tick.
+* **Real agents' GPU jobs were mostly not kernel time** (E2 share run: SM utilization 8% while leased). The
+  tasks' kernels run for milliseconds; 92 of 164 s of the agents' job time was in jobs that also compiled
+  (the tasks' `build.sh` compiles with `-arch=native`, which needs a visible GPU, so agents ran it as a
+  job; in the sandbox nvcc silently falls back to a default architecture). Since then: `gpurun gpus` /
+  `gpu_info` tell agents the GPU model and `nvcc -arch` to use, and the skill and guide have a "make each GPU
+  job count" section (compile in the sandbox, fail-fast one-job experiments, narrowed profilers, JIT caches
+  on the workspace). Not yet re-measured with real agents.
 
 * **False "GPU also used outside the lease" alarms.** While a CUDA process starts or exits (here: the lease's
   own job running `nvcc -arch=native`, `ncu`, `nsys`), NVML can show memory in use with no process for a
