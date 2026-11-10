@@ -469,3 +469,29 @@ def test_foreign_process_on_leased_gpu(env):
         assert "foreign" not in v2 and v2.get("contended_s", 0) > 0, v2
     r = jout(ex("gpurun", "release", lease))
     assert r["state"] == "released"
+
+
+def test_snapshot_job_sees_changes_outside_the_workspace(env):
+    """Without --snapshot a job runs on the sandbox's image (only the shared volumes are live); with it,
+    the job starts from a commit of the sandbox, e.g. a patched installed library."""
+    assert ex("sh", "-c", "echo patched > /opt/snapcheck.txt").returncode == 0
+    v = jout(ex("gpurun", "request", "1", "0.1", "-p", "snapshot test", "-w", "60"))
+    assert v["state"] == "granted", v
+    lease = v["lease_id"]
+    r = ex("gpurun", lease, "--", "sh", "-c", "cat /opt/snapcheck.txt 2>/dev/null || echo missing")
+    assert "missing" in r.stdout, r.stdout
+    r = ex("gpurun", "--snapshot", lease, "--", "sh", "-c", "cat /opt/snapcheck.txt; nvidia-smi -L | wc -l; "
+           "echo out > /opt/from-job.txt; echo ws > /work/from-job.txt")
+    assert r.returncode == 0 and "patched" in r.stdout and "\n1\n" in "\n" + r.stdout, r.stdout + r.stderr
+    # shared volumes stay live both ways; writes elsewhere stay in the job
+    assert open(os.path.join(env["ws"], "from-job.txt")).read() == "ws\n"
+    assert ex("test", "-e", "/opt/from-job.txt").returncode != 0
+    # sandbox default via env, and the job view records it; the snapshot image is removed afterwards
+    j = jout(subprocess.run(["docker", "exec", "-e", "GPU_COORD_SNAPSHOT=1", SB, "gpurun", "--detach", lease, "--",
+                             "cat", "/opt/snapcheck.txt"], capture_output=True, text=True, timeout=300))
+    assert j["snapshot"] is True and j["snapshot_s"] >= 0, j
+    wait_for(lambda: "patched" in ex("gpurun", "logs", j["job_id"]).stdout, 60)
+    wait_for(lambda: not sh("docker", "image", "ls", "-q", "--filter",
+                            "label=gpucoord.snapshot=gpucoord-it").stdout.strip(), 60)
+    jout(ex("gpurun", "release", lease))
+    ex("rm", "-f", "/opt/snapcheck.txt")

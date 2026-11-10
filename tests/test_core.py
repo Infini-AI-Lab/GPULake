@@ -651,3 +651,24 @@ async def test_cooperative_lease_keeps_counting_all_gpu_use_as_its_own():
     await c.tick()
     assert c.store.lease(int(v["lease_id"][1:]))["foreign_since"] is None
     assert "notices" not in c.annotate(p, {})
+
+
+# ---------------------------------------------------------------- sandbox snapshots for jobs
+async def test_snapshot_choice_precedence():
+    async def run(over=None, sb_env=(), **kw):
+        c, clock, inv, runner = make(over)
+        runner.sandboxes["sb1"] = Sandbox("id1", "sb1", "img", "/work", "", list(sb_env), ["/work"], ["172.18.0.2"])
+        p = P(container="sb1")
+        lid = c.request(p, 1, 1, "")["lease_id"]
+        j = await c.submit_job(p, lid, ["true"], detach=True, **kw)
+        return bool(runner.snapshots), j
+    assert (await run())[0] is False                                         # default: off
+    used, j = await run({"runner": {"snapshot": True}})                      # deployment default
+    assert used and j["snapshot"] is True
+    assert (await run({"runner": {"snapshot": True}}, snapshot=False))[0] is False   # per job wins
+    assert (await run(sb_env=["GPU_COORD_SNAPSHOT=1"]))[0] is True           # sandbox container env
+    assert (await run({"runner": {"snapshot": True}}, sb_env=["GPU_COORD_SNAPSHOT=0"]))[0] is False
+    assert (await run(env={"GPU_COORD_SNAPSHOT": "yes"}))[0] is True        # caller's env (gpurun forwards it)
+    assert (await run(sb_env=["GPU_COORD_SNAPSHOT=1"], snapshot=False))[0] is False
+    used, j = await run(snapshot=True, cwd="/opt/x")                         # outside the shared mounts
+    assert used and "NOT copied back" in j["warnings"][0]

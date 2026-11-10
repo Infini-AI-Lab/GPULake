@@ -181,6 +181,15 @@ lease nears expiry, `warnings` say so.
   * **Host-token (cooperative) leases are exempt:** the agent runs on the GPU directly, so its processes
     can't be told from anyone else's.
   * **NVML shows memory in use but no processes:** this counts as foreign use too.
+* **Snapshots (opt-in):** by default a job runs on the sandbox's *image*, and only the sandbox's volumes are
+  live. A snapshot job instead starts from `docker commit --pause=false` of the sandbox, so it sees
+  everything the agent changed: patched installed libraries, pip installs, files outside the volumes.
+  * Volumes stay live as before. Writes the job makes elsewhere are not copied back.
+  * The snapshot image is removed when the job ends; leftovers from a crash are pruned.
+  * Cost: one commit per job, about 1–2 s for small changes, longer after large installs; the time is
+    recorded as `snapshot_s` in the job view.
+  * Precedence: per job `gpurun --snapshot/--no-snapshot` or `gpu_run(snapshot=…)` > the caller's or the
+    sandbox's `GPU_COORD_SNAPSHOT` > `runner.snapshot` (default false).
 * **Idle reclaim:** a granted lease with no running jobs and no GPU activity of **its own** for
   `idle_reclaim` is ended. Another user's process on its GPUs doesn't keep it alive.
 * **No agent can spend another agent's GPU-hours:**

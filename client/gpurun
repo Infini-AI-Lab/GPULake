@@ -12,6 +12,8 @@
   gpurun stop JOB                                       stop a job
   gpurun batch -g GPUS -t HOURS -p "purpose" -- CMD...  request + wait + run + release in one go
   gpurun mcp                                            stdio MCP server (gpu_* tools) for agent harnesses
+  --snapshot / --no-snapshot (run, batch)               job starts from a snapshot of this sandbox's filesystem
+                                                        (default: $GPU_COORD_SNAPSHOT, else the server's)
 
 Needs GPU_COORD_URL and GPU_COORD_TOKEN in the environment, or in /etc/gpucoord/env or
 ~/.config/gpucoord/env (KEY=VALUE lines; GPU_COORD_ENV_FILE overrides the path).
@@ -234,7 +236,7 @@ def _follow(job, detach_on_exit=False):
     return api("GET", "/v1/jobs/%s" % job)
 
 
-def run(lease, argv, detach=False, cwd=None, notify_signal=None, notify_before=None):
+def run(lease, argv, detach=False, cwd=None, notify_signal=None, notify_before=None, snapshot=None):
     if not argv:
         die("no command given; usage: gpurun LEASE -- CMD...")
     body = {"argv": argv, "cwd": cwd or os.getcwd(), "env": dict(os.environ), "detach": detach,
@@ -243,7 +245,10 @@ def run(lease, argv, detach=False, cwd=None, notify_signal=None, notify_before=N
         body["notify_signal"] = notify_signal
         if notify_before:
             body["notify_before"] = notify_before
-    v = api("POST", "/v1/leases/%s/jobs" % lease, body, timeout=180)
+    if snapshot is not None:
+        body["snapshot"] = snapshot
+    # a snapshot of a large sandbox can take minutes before the job starts
+    v = api("POST", "/v1/leases/%s/jobs" % lease, body, timeout=1500)
     if not detach:  # expiry warnings come from the lease watcher instead
         v["warnings"] = [w for w in v.get("warnings") or [] if not w.startswith("lease expires")]
     warn(v)
@@ -370,6 +375,8 @@ def main(argv):
     p.add_argument("--cwd")
     p.add_argument("--notify-signal", metavar="SIG", help=sig_help)
     p.add_argument("--notify-before", metavar="DUR", help="how long before expiry, e.g. 5m (default 5m)")
+    p.add_argument("--snapshot", dest="snapshot", action="store_true", default=None, help="start the job from a snapshot of this sandbox's filesystem (sees patched libraries, pip installs)")
+    p.add_argument("--no-snapshot", dest="snapshot", action="store_false")
     p.add_argument("lease")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p = sub.add_parser("logs")
@@ -388,6 +395,8 @@ def main(argv):
     p.add_argument("--cwd")
     p.add_argument("--notify-signal", metavar="SIG", help=sig_help)
     p.add_argument("--notify-before", metavar="DUR", help="how long before expiry, e.g. 5m (default 5m)")
+    p.add_argument("--snapshot", dest="snapshot", action="store_true", default=None, help="start the job from a snapshot of this sandbox's filesystem (sees patched libraries, pip installs)")
+    p.add_argument("--no-snapshot", dest="snapshot", action="store_false")
     p.add_argument("command", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
 
@@ -424,7 +433,7 @@ def main(argv):
         return 0
     if a.cmd == "run":
         cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
-        return run(a.lease, cmd, a.detach, a.cwd, a.notify_signal, a.notify_before)
+        return run(a.lease, cmd, a.detach, a.cwd, a.notify_signal, a.notify_before, a.snapshot)
     if a.cmd == "logs":
         if a.follow:
             j = api("GET", "/v1/jobs/%s" % a.job)
@@ -459,7 +468,7 @@ def main(argv):
         lease = v["lease_id"]
         sys.stderr.write("gpurun: %s granted GPUs %s until %s\n" % (lease, v.get("gpu_indices"), v.get("expires_at")))
         try:
-            return run(lease, cmd, False, a.cwd, a.notify_signal, a.notify_before)
+            return run(lease, cmd, False, a.cwd, a.notify_signal, a.notify_before, a.snapshot)
         finally:
             r = api("POST", "/v1/leases/%s/release" % lease, {})
             sys.stderr.write("gpurun: released %s (%.3f GPU-h charged)\n" % (lease, r.get("charged_gpu_hours", 0)))

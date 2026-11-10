@@ -51,6 +51,8 @@ class Store:
         self._add_column("leases", "foreign_json", "TEXT")        # per-GPU details of the current episode
         self._add_column("leases", "foreign_notified", "REAL")    # foreign_since the agent was last told about
         self._add_column("leases", "contended_s", "REAL NOT NULL DEFAULT 0")  # total seconds shared
+        self._add_column("jobs", "snapshot", "INTEGER NOT NULL DEFAULT 0")
+        self._add_column("jobs", "snapshot_s", "REAL")
         self._add_column("leases", "sandbox", "TEXT")  # requesting sandbox container; NULL = host token (cooperative)
 
     def _add_column(self, table: str, col: str, decl: str, backfill: str | None = None):

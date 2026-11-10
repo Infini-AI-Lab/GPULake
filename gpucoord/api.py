@@ -85,7 +85,8 @@ async def post_job(request):
     v = await c.submit_job(p, request.match_info["lid"], b["argv"], cwd=b.get("cwd"), env=env,
                            user=b.get("user"), detach=bool(b.get("detach")),
                            notify_signal=b.get("notify_signal"),
-                           notify_before=parse_duration(nb) if nb is not None else None)
+                           notify_before=parse_duration(nb) if nb is not None else None,
+                           snapshot=b.get("snapshot"))
     return _json(c.annotate(p, v))
 
 

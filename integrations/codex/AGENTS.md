@@ -10,5 +10,6 @@ This sandbox has no GPUs. For anything that needs a GPU, follow the `gpucoord` s
 - Your command tool has a timeout. If it kills a foreground `gpurun`, the job is stopped too. For
   anything longer than about a minute, give the command a long enough timeout, or use
   `gpurun --detach <lease> -- <cmd>` and poll with `gpurun logs --tail 50 <job>`.
-- Keep files, venvs, caches and weights under the mounted workspace; jobs only see that.
+- Keep files, venvs, caches and weights under the mounted workspace; plain jobs only see that. After
+  editing installed libraries or `pip install` outside it, run jobs with `gpurun --snapshot …`.
 - Before finishing a task, run `gpurun status` and `gpurun release --all` if anything is still open.

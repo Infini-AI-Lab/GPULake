@@ -35,9 +35,10 @@ MCP equivalents: `gpu_request` → `gpu_wait` → `gpu_run` (`gpu_logs` / `gpu_s
 
 - **Sizing:** request the fewest GPUs and a realistic `hours` with about 30% margin. It is a hard limit;
   jobs are killed after it plus a short grace.
-- **Files:** jobs only see the **mounted workspace**. Never `pip install -e` into the sandbox's own
-  Python; use a venv under the workspace or `PYTHONPATH`. Keep `TRITON_CACHE_DIR` and model weights on
-  the workspace too.
+- **Files:** plain jobs only see the **mounted workspace**. If you changed things outside it (patched an
+  installed library, `pip install` into the system Python), run the job with `gpurun --snapshot …`
+  (`gpu_run(snapshot=true)`): it starts from a copy of your sandbox's filesystem. Otherwise use a venv
+  under the workspace or `PYTHONPATH`. Keep `TRITON_CACHE_DIR` and model weights on the workspace too.
 - **Environment:** `gpurun` forwards your shell environment. Inside the job, GPUs are `cuda:0..N-1`.
 - **Messages:** read `warnings` and `notices` (stderr lines `gpurun: warning:` / `gpurun: notice:`).
   A notice that a queued lease was granted means it is yours now; use it or release it.

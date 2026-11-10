@@ -466,6 +466,8 @@ class Coordinator:
             await self._sandbox_liveness()
             if hasattr(self.runner, "prune_logs"):
                 self.runner.prune_logs()
+            if hasattr(self.runner, "prune_snapshots"):
+                await self.runner.prune_snapshots()
         self.schedule()
 
     async def _check_contention(self, now: float):
@@ -599,9 +601,11 @@ class Coordinator:
     # ================================================================ jobs
     async def submit_job(self, p: Principal, lid, argv: list[str], cwd: str | None = None,
                          env: dict | None = None, user: str | None = None, detach: bool = False,
-                         notify_signal: str | None = None, notify_before: float | None = None) -> dict:
+                         notify_signal: str | None = None, notify_before: float | None = None,
+                         snapshot: bool | None = None) -> dict:
         """notify_signal: opt-in signal (e.g. USR1) sent to the job's main process notify_before seconds
-        before the lease expires, so it can checkpoint. Unhandled, most signals terminate a process."""
+        before the lease expires, so it can checkpoint. Unhandled, most signals terminate a process.
+        snapshot: start the job from a snapshot of the sandbox's filesystem (default: runner.snapshot)."""
         l = self.own_lease(p, lid)
         if l["state"] != "granted":
             raise ApiError(409, f"L{l['id']} is {l['state']}; request GPUs first")
@@ -621,10 +625,23 @@ class Coordinator:
         if sb is None or not sb.running:
             raise ApiError(409, f"sandbox container {p.container!r} is not running")
         cwd = cwd or sb.workdir
+        if snapshot is None:  # per job > the sandbox's GPU_COORD_SNAPSHOT > runner.snapshot
+            sv = (env or {}).get("GPU_COORD_SNAPSHOT")  # the caller's environment (gpurun forwards it) ...
+            if sv is None:                               # ... else the sandbox container's
+                sv = dict(e.split("=", 1) for e in sb.env if "=" in e).get("GPU_COORD_SNAPSHOT")
+            snapshot = (sv.strip().lower() in ("1", "true", "yes", "on")) if sv is not None \
+                else bool(self.cfg["runner"].get("snapshot", False))
+        snapshot = bool(snapshot)
         warnings = []
         if not sb.shared_path(cwd):
-            warnings.append(f"cwd {cwd} is not on a volume/bind mount of your sandbox, so files you created "
-                            f"there are NOT visible to the job. Shared mounts: {sb.mounts or 'none'}")
+            if snapshot:
+                warnings.append(f"cwd {cwd} is not on a volume/bind mount of your sandbox: the job sees its files "
+                                f"(snapshot), but files the job writes there are NOT copied back. "
+                                f"Shared mounts: {sb.mounts or 'none'}")
+            else:
+                warnings.append(f"cwd {cwd} is not on a volume/bind mount of your sandbox, so files you created "
+                                f"there are NOT visible to the job (unless you use --snapshot). "
+                                f"Shared mounts: {sb.mounts or 'none'}")
         if env is None:
             env = dict(e.split("=", 1) for e in sb.env if "=" in e)
         # A sandbox that runs as a non-root user can't ask for another user (e.g. root) in its jobs.
@@ -632,17 +649,20 @@ class Coordinator:
             user = sb.user
         now = self.clock()
         jid = self.store.x("INSERT INTO jobs(lease_id,user,agent,argv,cwd,detach,state,created,notify_signal,"
-                           "notify_before) VALUES(?,?,?,?,?,?,'starting',?,?,?)", l["id"], p.user, p.agent,
-                           json.dumps(argv), cwd, int(bool(detach)), now, notify_signal, notify_before)
+                           "notify_before,snapshot) VALUES(?,?,?,?,?,?,'starting',?,?,?,?)", l["id"], p.user,
+                           p.agent, json.dumps(argv), cwd, int(bool(detach)), now, notify_signal, notify_before,
+                           int(snapshot))
         self.store.update_lease(l["id"], last_active=now)
         try:
-            name = await self.runner.start(jid, l["id"], l["gpu_uuids"], sb, argv, cwd, env, user)
+            name = await self.runner.start(jid, l["id"], l["gpu_uuids"], sb, argv, cwd, env, user,
+                                           snapshot=snapshot)
         except RunnerError as e:
             self.store.update_job(jid, state="failed", ended=self.clock(), error=str(e)[-2000:])
             v = self.job_view(self.store.job(jid))
             v["warnings"] = warnings
             return v
-        self.store.update_job(jid, state="running", container=name)
+        self.store.update_job(jid, state="running", container=name,
+                              snapshot_s=getattr(self.runner, "snapshot_s", {}).get(jid))
         self.detached_at[jid] = self.clock()
         if self.store.lease(l["id"])["state"] != "granted":  # lease ended while starting
             self.spawn(self.runner.stop(name))
@@ -818,6 +838,10 @@ class Coordinator:
             v["ended_at"] = iso(j["ended"])
         if j["error"]:
             v["error"] = j["error"]
+        if j.get("snapshot"):
+            v["snapshot"] = True
+            if j.get("snapshot_s") is not None:
+                v["snapshot_s"] = round(j["snapshot_s"], 1)
         if j.get("notify_signal"):
             v["notify_signal"] = j["notify_signal"]
             v["notify_before_s"] = j["notify_before"]
@@ -847,7 +871,14 @@ class Coordinator:
         jobs = self.store.jobs("user=? AND agent=? AND (state IN ('starting','running') OR ended > ?)",
                                p.user, p.agent, now - 3600)
         lim = self.policy.agent_limits(p.user, p.agent)
+        snap = bool(self.cfg["runner"].get("snapshot", False))
+        sb = self._sb_cache.get(p.container, (0, None))[1] if p.container else None
+        if sb is not None:
+            sv = dict(e.split("=", 1) for e in sb.env if "=" in e).get("GPU_COORD_SNAPSHOT")
+            if sv is not None:
+                snap = sv.strip().lower() in ("1", "true", "yes", "on")
         return {"agent": f"{p.user}/{p.agent}", "sandbox": p.container,
+                "job_defaults": {"snapshot": snap},
                 "leases": [self.lease_view(l) for l in mine[-10:]],
                 "jobs": [self.job_view(j) for j in jobs[-10:]],
                 "server": self.pool_summary(), "budgets": self.budgets(p),

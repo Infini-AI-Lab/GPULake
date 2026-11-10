@@ -46,6 +46,11 @@ DEFAULTS: dict = {
         # Default lead time for the opt-in pre-expiry signal (`gpurun --notify-signal USR1`).
         "notify_before": "5m",
         "extra_args": [],  # extra `docker run` flags for job containers
+        # Default for jobs that don't choose: start each job from a snapshot (`docker commit`) of the
+        # sandbox, so it sees changes outside the shared volumes (patched libraries, pip installs).
+        # Per job: `gpurun --snapshot/--no-snapshot`, gpu_run(snapshot=...).
+        "snapshot": False,
+        "snapshot_timeout": 1200,  # seconds allowed for one snapshot commit
     },
     "policy": {
         "idle_reclaim": "15m",

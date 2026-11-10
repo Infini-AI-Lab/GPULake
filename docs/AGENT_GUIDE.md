@@ -16,8 +16,15 @@ getting GPUs, running work on them, giving them back, and what to do when things
   - **the same network namespace**, so a server started in a job is on *your* `localhost`;
   - **only the leased GPUs**, numbered `cuda:0 .. cuda:N-1`.
 
-  Anything outside the mounted workspace (e.g. `pip install` into the system Python, files in `/tmp`)
-  is **not** shared with jobs.
+  Anything outside the mounted workspace (e.g. `pip install` into the system Python, an edited file of an
+  installed library, files in `/tmp`) is **not** shared with jobs, unless the job runs as a
+  **snapshot**:
+  - `gpurun --snapshot …`, or `gpu_run(…, snapshot=true)`, starts the job from a copy of your
+    sandbox's current filesystem, so it sees those changes.
+  - It costs a few seconds per job, or more after large installs.
+  - Files the job writes outside the workspace are not copied back.
+  - `gpurun status` shows your default under `job_defaults.snapshot`; `--no-snapshot` turns it off for
+    one job.
 - **Hard time limit.** When a lease expires, its jobs get SIGTERM after a short grace period, then
   SIGKILL. You get warnings before that, and you can ask for a signal so your program can checkpoint.
 - **Budget.** Usage is charged in **GPU-hours** (GPUs × time actually held) against rolling budgets,
@@ -55,6 +62,7 @@ You have two interfaces. Use whichever your harness gives you; both talk to the 
 | `gpurun request GPUS HOURS -p "purpose" [-w SECS] [--retry-denied]` | Request a lease. Prints JSON; **exit 0** granted, **3** queued, **4** denied. `-w` waits up to SECS if queued; with `--retry-denied` it also retries, within SECS, denials marked `"retryable": true`. |
 | `gpurun wait LEASE [-t SECS]` | Wait for a queued lease (default 300 s). Same exit codes. |
 | `gpurun LEASE -- CMD...` | Run CMD on the lease's GPUs. Streams output; exits with CMD's exit code. |
+| `gpurun --snapshot LEASE -- CMD...` | Same, but the job starts from a snapshot of your sandbox's filesystem, so it sees patched libraries and pip installs outside the workspace. Also works with `--detach` and `batch`. |
 | `gpurun --detach LEASE -- CMD...` | Start CMD in the background. Prints the job JSON (`job_id`). |
 | `gpurun --notify-signal USR1 [--notify-before 5m] LEASE -- CMD...` | Also send CMD a signal before the lease expires (see §6.4). |
 | `gpurun logs [-f] [--tail N] JOB` | Show a job's output (`-f` follows it). |
@@ -148,8 +156,10 @@ gpurun stop $JOB
 gpurun release $LEASE
 ```
 - **Health-check loop:** if the server died, `gpurun logs --tail 50 $JOB` shows why; stop the loop then.
-- **Don't** `pip install -e` into the sandbox's own Python: jobs will not see it. Install into a venv
-  under the workspace and run that venv's `python`.
+- **Don't** `pip install -e` into the sandbox's own Python and expect a plain job to see it. Either:
+  - install into a venv under the workspace and run that venv's `python`; or
+  - run the job with `--snapshot`. You need this when the task is to patch an installed library, e.g.
+    SGLang, torch or triton source in site-packages.
 - **Model weights** must be on a mounted path, or every job downloads them again.
 
 ### 6.4 Long training run with checkpointing
@@ -188,7 +198,8 @@ For a run longer than `wait_s`, you get `state: "running"` and a `job_id`; poll 
 | `extend` refused: `request(s) are waiting` | Others are queued | Finish, release, request again |
 | job exit **143** or **137** right at the lease's end | Killed at expiry | Ask for more time next time; checkpoint with `--notify-signal` |
 | `cwd … is not on a volume/bind mount` | The job can't see files there | Work under the mounted workspace (e.g. `/work`) |
-| `ModuleNotFoundError` in a job but not in the sandbox | Package installed outside the workspace | Install into a venv under the workspace; or set `PYTHONPATH` |
+| `ModuleNotFoundError` in a job but not in the sandbox | Package installed outside the workspace | Run the job with `--snapshot`, install into a venv under the workspace, or set `PYTHONPATH` |
+| A job runs the **old** code of a library you edited (e.g. in site-packages) | Plain jobs use the sandbox's image, not your edits outside the workspace | Run it with `--snapshot` |
 | `no lease L… for this agent` / `no job J…` | Wrong id (or someone else's) | `gpurun status` lists yours |
 | `gpurun: cannot reach coordinator` | Coordinator restarting or unreachable | Wait 10–30 s and retry; your leases survive restarts |
 | `token is bound to container …` / `belongs to a sandbox` | Token used from the wrong place | Only use the token your sandbox was given |

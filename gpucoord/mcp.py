@@ -83,7 +83,12 @@ TOOLS = [
                            "description": "Optional: send this signal to the command notify_before_s seconds "
                                           "before the lease expires (e.g. to checkpoint). The command must "
                                           "handle it: unhandled, it terminates the process."},
-         "notify_before_s": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 300}},
+         "notify_before_s": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 300},
+         "snapshot": {"type": "boolean",
+                      "description": "Start the job from a snapshot of your sandbox's current filesystem, so it "
+                                     "sees changes outside the shared workspace (patched installed libraries, "
+                                     "pip installs). Costs a few seconds or more per job; files the job writes "
+                                     "outside the workspace are not copied back. Default: the sandbox's setting."}},
          "required": ["lease_id", "command"]}},
     {"name": "gpu_logs",
      "description": "Output of a job (last `tail` lines). With wait_s > 0, first waits for the job to finish.",
@@ -115,7 +120,8 @@ async def call_tool(c: Coordinator, p: Principal, name: str, a: dict) -> dict:
         return c.status(p)
     if name == "gpu_run":
         v = await c.submit_job(p, a["lease_id"], ["sh", "-c", a["command"]], cwd=a.get("cwd"), detach=True,
-                               notify_signal=a.get("notify_signal"), notify_before=a.get("notify_before_s"))
+                               notify_signal=a.get("notify_signal"), notify_before=a.get("notify_before_s"),
+                               snapshot=a.get("snapshot"))
         if v["state"] == "running":
             v = dict(await c.wait_job(p, v["job_id"], min(int(a.get("wait_s", 60)), 300)),
                      warnings=v.get("warnings", []))

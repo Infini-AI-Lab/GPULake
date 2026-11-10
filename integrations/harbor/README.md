@@ -81,6 +81,8 @@ either.
 | `gpucoord_shared_paths` | `[workdir, /tests]` | Paths put on volumes so GPU jobs see them. Add data or package dirs, e.g. `/usr/local/lib/python3.12/site-packages`, if agents `pip install` outside the workdir. |
 | `gpucoord_instruction_files` | see above | `{path in container: file under integrations/}`. Set `{}` to install no always-on instructions. |
 | `gpucoord_token_ttl` | `2d` | Token lifetime (tokens are also revoked at stop). |
+| `gpucoord_snapshot` | `false` | GPU jobs start from a snapshot of the sandbox (`GPU_COORD_SNAPSHOT=1` in the trial; the verifier passes `--snapshot`). **Turn it on for tasks where the agent patches installed libraries or installs packages outside the workdir** (e.g. MLE-Bench system-integration and env-setup tasks). Without it, the tests run against the image's original code. Costs one commit per GPU job. |
+| `gpucoord_agent_clis` | `false` | `true` (or `[claude]`, `[codex]`) mounts this host's `claude` binary and native Codex build into every trial, so Harbor's `claude-code` / `codex` agents skip their per-trial apt + npm install. **Needed for task images without apt sources or internet** (e.g. MLE-Bench kernel-generation and system-integration images strip `/etc/apt/sources.list*`), and it saves minutes of setup per trial. |
 | `gpucoord_repo` | this checkout | gpucoord checkout providing `client/gpurun`, the skill and the guide (or `$GPUCOORD_REPO`). |
 
 ## Writing GPU tasks

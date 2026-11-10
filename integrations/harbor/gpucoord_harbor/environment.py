@@ -30,6 +30,7 @@ import http.client
 import json
 import os
 import shlex
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -58,6 +59,22 @@ SKILL_DIRS = ("~/.claude/skills", "~/.agents/skills", "~/.codex/skills")
 
 # trial_name -> live environment, so GpucoordPlugin's trial hooks can find a trial's environment.
 ENVIRONMENTS: dict[str, "GpucoordDockerEnvironment"] = {}
+
+
+def host_cli(name: str) -> str:
+    """Path of this host's `claude` binary, or the native Codex build's vendor dir (bin/codex plus the
+    helpers it runs from next to itself)."""
+    p = shutil.which(name)
+    if not p:
+        raise RuntimeError(f"gpucoord_agent_clis: `{name}` not found on this host")
+    p = os.path.realpath(p)
+    if name == "codex" and open(p, "rb").read(2) == b"#!":  # npm wrapper -> static musl build
+        pkg = os.path.dirname(os.path.dirname(p))
+        for dp, _, files in os.walk(pkg):
+            if "codex" in files and "musl" in dp and dp.endswith("bin"):
+                return os.path.dirname(dp)
+        raise RuntimeError("gpucoord_agent_clis: no native codex build next to the npm wrapper")
+    return p
 
 
 class _Admin:
@@ -103,7 +120,8 @@ class GpucoordDockerEnvironment(DockerEnvironment):
                  gpucoord_shared_paths: list[str] | None = None, gpucoord_verifier_gpus: int | None = None,
                  gpucoord_verifier_hours: float = 0.5, gpucoord_verifier_wait_s: int = 3600,
                  gpucoord_token_ttl: str = "2d", gpucoord_instruction_files: dict | None = None,
-                 gpucoord_repo: str | None = None, **kwargs):
+                 gpucoord_repo: str | None = None, gpucoord_snapshot: bool = False,
+                 gpucoord_agent_clis: bool | list[str] = False, **kwargs):
         super().__init__(*args, **kwargs)
         self._gc_repo = Path(os.path.expanduser(gpucoord_repo or os.environ.get("GPUCOORD_REPO") or _DEFAULT_REPO))
         if not (self._gc_repo / "client/gpurun").is_file():
@@ -119,6 +137,14 @@ class GpucoordDockerEnvironment(DockerEnvironment):
         self._gc_verifier_hours = float(gpucoord_verifier_hours)
         self._gc_verifier_wait_s = int(gpucoord_verifier_wait_s)
         self._gc_ttl = gpucoord_token_ttl
+        # GPU jobs (the agent's and the verifier's) start from a snapshot of the sandbox, so they see
+        # patched installed libraries and pip installs, not only the shared workdir and /tests
+        self._gc_snapshot = bool(gpucoord_snapshot)
+        # Mount this host's agent CLIs, so Harbor's claude-code / codex agents skip their per-trial install
+        # (apt + npm), which fails on task images without apt sources or internet, and is slow anyway.
+        clis = (["claude", "codex"] if gpucoord_agent_clis is True
+                else list(gpucoord_agent_clis or []) if gpucoord_agent_clis else [])
+        self._gc_clis = {c: host_cli(c) for c in clis}
         self._gc_instructions = DEFAULT_INSTRUCTION_FILES if gpucoord_instruction_files is None \
             else dict(gpucoord_instruction_files)
         self._gc_container: str | None = None
@@ -183,13 +209,15 @@ class GpucoordDockerEnvironment(DockerEnvironment):
             log = "2>>/logs/verifier/gpucoord.log"
             if self._gc_verify_lease:  # GPUs already granted (GpucoordPlugin): just run on them
                 L = self._gc_verify_lease
-                command = (f"gpurun {L} -- bash -c {shlex.quote(command)} {log}; rc=$?; "
+                snap = "--snapshot" if self._gc_snapshot else "--no-snapshot"
+                command = (f"gpurun {snap} {L} -- bash -c {shlex.quote(command)} {log}; rc=$?; "
                            f"gpurun release {L} >/dev/null {log}; exit $rc")
                 env = dict(env or {}, GPU_COORD_TOKEN=self._gc_verify_token)
             elif self._gc_verifier_gpus > 0:
                 # Without the plugin the queue wait counts against Harbor's verifier timeout.
                 purpose = f"harbor verifier {self.session_id}"
-                command = (f"gpurun batch -g {self._gc_verifier_gpus} -t {self._gc_verifier_hours:g} "
+                snap = "--snapshot" if self._gc_snapshot else "--no-snapshot"
+                command = (f"gpurun batch -g {self._gc_verifier_gpus} -t {self._gc_verifier_hours:g} {snap} "
                            f"-w {self._gc_verifier_wait_s} --retry-denied -p {shlex.quote(purpose)} "
                            f"-- bash -c {shlex.quote(command)} {log}")
                 env = dict(env or {}, GPU_COORD_TOKEN=self._gc_verify_token)
@@ -266,8 +294,11 @@ class GpucoordDockerEnvironment(DockerEnvironment):
                 shared.append(p)
         main = {
             # Anonymous volumes: seeded from the image on creation; job containers use --volumes-from.
-            "volumes": shared + [f"{self._gc_repo / 'client' / 'gpurun'}:/usr/local/bin/gpurun:ro"],
+            "volumes": shared + [f"{self._gc_repo / 'client' / 'gpurun'}:/usr/local/bin/gpurun:ro"]
+                       + [f"{src}:/opt/codex-vendor:ro" if name == "codex" else f"{src}:/usr/local/bin/{name}:ro"
+                          for name, src in self._gc_clis.items()],
             "environment": {"GPU_COORD_URL": self._gc["public_url"],
+                            "GPU_COORD_SNAPSHOT": "1" if self._gc_snapshot else "0",
                             "BASH_DEFAULT_TIMEOUT_MS": "600000", "BASH_MAX_TIMEOUT_MS": "3600000"},
             "labels": {"gpucoord.harbor.session": self.session_id},
         }
@@ -305,6 +336,9 @@ class GpucoordDockerEnvironment(DockerEnvironment):
         if self.default_user not in (None, "root", 0):
             homes.append(f'$(getent passwd {shlex.quote(str(self.default_user))} | cut -d: -f6)')
         script = ["set -e", "mkdir -p /etc/gpucoord",
+                  *(["ln -sf /opt/codex-vendor/bin/codex /usr/local/bin/codex",
+                     "{ command -v rg >/dev/null || ln -sf /opt/codex-vendor/codex-path/rg /usr/local/bin/rg; }"]
+                    if "codex" in self._gc_clis else []),
                   "mv /opt/gpucoord-harbor/env /etc/gpucoord/env", "chmod 644 /etc/gpucoord/env",
                   "chmod -R a+rX /opt/gpucoord-harbor"]
         for h in homes:

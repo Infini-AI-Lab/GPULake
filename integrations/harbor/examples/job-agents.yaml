@@ -16,6 +16,8 @@ environment:
     # gpucoord_verifier_gpus: 1        # default: the task's [environment] gpus; 0 = verifier runs without a GPU
     # gpucoord_verifier_hours: 0.5
     # gpucoord_shared_paths: [/app, /tests, /data]   # default: [workdir, /tests]
+    gpucoord_agent_clis: true         # mount this host's claude/codex CLIs (no per-trial apt/npm install)
+    # gpucoord_snapshot: true         # GPU jobs see patched libraries / pip installs outside the workdir
 agents:
   - name: claude-code
     model_name: anthropic/claude-sonnet-5-5

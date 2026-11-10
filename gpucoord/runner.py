@@ -116,6 +116,7 @@ class DockerRunner:
         self._tasks: dict[int, asyncio.Task] = {}
         self._followers: dict[int, asyncio.subprocess.Process] = {}
         self._cid_lease: dict[str, int | None] = {}  # container id -> our lease id (None: not one of our jobs)
+        self.snapshot_s: dict[int, float] = {}         # job id -> seconds its sandbox snapshot took
 
     # ------------------------------------------------------------- GPU process attribution
     async def attribute(self, pids: list[int]) -> dict[int, int | None]:
@@ -177,9 +178,32 @@ class DockerRunner:
     def following(self, job_id: int) -> bool:
         return job_id in self._tasks
 
+    def snapshot_image(self, job_id: int) -> str:
+        return f"{self.instance}-snapshot:j{job_id}"
+
+    async def _snapshot(self, job_id: int, sb: Sandbox) -> str:
+        """Commit the sandbox's current filesystem (not its volumes) as the job's image, so the job sees
+        everything the agent changed outside the shared volumes: patched libraries, pip installs, ..."""
+        img = self.snapshot_image(job_id)
+        t0 = time.monotonic()
+        rc, out, err = await sh("docker", "commit", "--pause=false",
+                                "--change", f"LABEL gpucoord.snapshot={self.instance}",
+                                "--change", f"LABEL gpucoord.snapshot.job={job_id}",
+                                sb.id, img, timeout=float(self.cfg.get("snapshot_timeout", 1200)))
+        if rc != 0:
+            raise RunnerError("snapshot of the sandbox failed: " + (err.strip() or out.strip() or f"rc {rc}"))
+        self.snapshot_s[job_id] = time.monotonic() - t0
+        log.info("J%d: snapshot of %s took %.1fs", job_id, sb.name, self.snapshot_s[job_id])
+        return img
+
+    async def _drop_snapshot(self, job_id: int):
+        await sh("docker", "image", "rm", "-f", self.snapshot_image(job_id))
+        self.snapshot_s.pop(job_id, None)
+
     async def start(self, job_id: int, lease_id: int, gpu_uuids: list[str], sb: Sandbox,
-                    argv: list[str], cwd: str, env: dict[str, str], user: str) -> str:
+                    argv: list[str], cwd: str, env: dict[str, str], user: str, snapshot: bool = False) -> str:
         name = f"{self.instance}-j{job_id}"
+        image = await self._snapshot(job_id, sb) if snapshot else sb.image
         env_path = os.path.join(self.log_dir, f"j{job_id}.env")
         fd = os.open(env_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
@@ -200,7 +224,7 @@ class DockerRunner:
             args += ["--user", user]
         args += sb.sec_args
         args += list(self.cfg.get("extra_args") or [])
-        args += ["--entrypoint", argv[0], sb.image, *argv[1:]]
+        args += ["--entrypoint", argv[0], image, *argv[1:]]
         rc, out, err = await sh(*args, timeout=120)
         try:
             os.unlink(env_path)
@@ -208,6 +232,8 @@ class DockerRunner:
             pass
         if rc != 0:
             await sh("docker", "rm", "-f", name)
+            if snapshot:
+                await self._drop_snapshot(job_id)
             raise RunnerError(err.strip() or out.strip() or f"docker run failed ({rc})")
         self._watch(job_id, name, fresh=True)
         return name
@@ -233,6 +259,8 @@ class DockerRunner:
                 except asyncio.TimeoutError:
                     fol.kill()
             await sh("docker", "rm", "-f", name)
+            if job_id in self.snapshot_s or not fresh:  # (after a restart we don't know: try anyway)
+                await self._drop_snapshot(job_id)
         except Exception as e:  # pragma: no cover - defensive
             log.exception("job %s watcher failed", job_id)
             error = str(e)
@@ -240,6 +268,15 @@ class DockerRunner:
             self._followers.pop(job_id, None)
             self._tasks.pop(job_id, None)
             self.on_exit(job_id, code, error)
+
+    async def prune_snapshots(self):
+        """Remove snapshot images of jobs that no longer run (e.g. left over from a crash)."""
+        rc, out, _ = await sh("docker", "image", "ls", "--filter", f"label=gpucoord.snapshot={self.instance}",
+                              "--format", "{{.Repository}}:{{.Tag}}")
+        for img in out.split():
+            tag = img.rsplit(":j", 1)[-1]
+            if tag.isdigit() and int(tag) not in self._tasks and int(tag) not in self.snapshot_s:
+                await sh("docker", "image", "rm", "-f", img)
 
     def prune_logs(self, max_age_s: float = 7 * 86400):
         now = time.time()
@@ -288,6 +325,7 @@ class FakeRunner:
         self.attach_grace = 15
         self.sandboxes: dict[str, Sandbox] = {}
         self.pid_lease: dict[int, int] = {}  # tests: GPU pid -> lease whose job runs it
+        self.snapshots: list[int] = []        # jobs started from a sandbox snapshot
 
     async def inspect(self, ref):
         return self.sandboxes.get(ref)
@@ -304,8 +342,10 @@ class FakeRunner:
     def following(self, job_id):
         return job_id in self.running
 
-    async def start(self, job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user):
+    async def start(self, job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=False):
         name = f"{JOB_PREFIX}{job_id}"
+        if snapshot:
+            self.snapshots.append(job_id)
         self.running[job_id] = name
         return name
 

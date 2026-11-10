@@ -45,6 +45,18 @@ def main():
     assert main_svc["volumes"][2].endswith("client/gpurun:/usr/local/bin/gpurun:ro")
     assert main_svc["environment"]["GPU_COORD_URL"] == "http://10.9.8.7:7070"
     assert "deploy" not in main_svc and "devices" not in main_svc
+    assert main_svc["environment"]["GPU_COORD_SNAPSHOT"] == "0"
+    import shutil as _sh
+    if _sh.which("claude"):                                       # host CLI mounts (optional kwarg)
+        cl = make(gpucoord_agent_clis=["claude"])
+        cl._gc_image_workdir = lambda: "/work"
+        cl._gc_write_override()
+        vols = json.loads(cl._gc_override.read_text())["services"]["main"]["volumes"]
+        assert any(v.endswith(":/usr/local/bin/claude:ro") for v in vols), vols
+        sn = make(gpucoord_snapshot=True)
+    sn._gc_image_workdir = lambda: "/work"
+    sn._gc_write_override()
+    assert json.loads(sn._gc_override.read_text())["services"]["main"]["environment"]["GPU_COORD_SNAPSHOT"] == "1"
     # network policies always let the coordinator through
     host = "10.9.8.7"
     assert e._gc_policy(NetworkPolicy()).network_mode == NetworkMode.PUBLIC
