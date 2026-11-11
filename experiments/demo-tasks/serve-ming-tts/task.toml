@@ -25,7 +25,7 @@ timeout_sec = 3600.0
 network_mode = "no-network"
 
 [agent]
-timeout_sec = 14400.0
+timeout_sec = 21600.0
 # The agent reaches its LLM API and nothing else (gpucoord's environment adds the coordinator).
 network_mode = "allowlist"
 allowed_hosts = ["api.anthropic.com", "api.openai.com", "chatgpt.com", "auth.openai.com"]
@@ -34,6 +34,6 @@ allowed_hosts = ["api.anthropic.com", "api.openai.com", "chatgpt.com", "auth.ope
 build_timeout_sec = 3600.0
 cpus = 16
 memory_mb = 98304
-# The verifier leases one GPU; the agent leases GPUs from gpucoord (its budget: 45 GPU-minutes).
+# The verifier leases one GPU; the agent leases GPUs from gpucoord (its budget: 100 GPU-minutes).
 gpus = 1
 network_mode = "no-network"

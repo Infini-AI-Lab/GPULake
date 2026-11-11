@@ -100,6 +100,10 @@ def main(argv=None):
     rp.add_argument("--from", dest="t_from", help="window start (ISO time or unix seconds)")
     rp.add_argument("--to", dest="t_to", help="window end (default now)")
     rp.add_argument("--user")
+    tl = sub.add_parser("timeline", help="HTML timeline: which agent held which GPU when, jobs, waits, utilization")
+    tl.add_argument("-o", "--out", default="timeline.html")
+    tl.add_argument("--harbor-jobs", help="Harbor jobs dir: label trials with their job name")
+    tl.add_argument("--user")
     dp = sub.add_parser("docker-args", help="print `docker run` flags for an agent sandbox")
     dp.add_argument("--user", required=True)
     dp.add_argument("--agent", required=True)
@@ -110,6 +114,11 @@ def main(argv=None):
     sock = cfg["server"]["admin_socket"]
     env_dir = os.path.join(os.path.dirname(cfg["server"]["db"]), "env")
 
+    if a.cmd == "timeline":   # reads the database directly (read-only), so it also works with the daemon stopped
+        from .timeline import main as timeline_main
+        timeline_main([cfg["server"]["db"], "-o", a.out] + (["--harbor-jobs", a.harbor_jobs] if a.harbor_jobs else [])
+                      + (["--user", a.user] if a.user else []))
+        return
     if a.cmd == "report":
         from urllib.parse import urlencode
         from .report import format_report

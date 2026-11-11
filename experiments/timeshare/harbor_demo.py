@@ -111,7 +111,7 @@ def main():
     ap.add_argument("--codex-tasks", default="")
     ap.add_argument("--oracle-tasks", default="", help="run the tasks' solution/solve.sh (no LLM)")
     ap.add_argument("--agent-gpu-hours", type=float, default=100,
-                    help="GPU-hour budget per trial (8 h window), e.g. 0.75 for the demo-tasks")
+                    help="GPU-hour budget per trial (8 h window), e.g. 1.667 (100 GPU-minutes) for the demo-tasks")
     ap.add_argument("--agent-timeout", type=float, default=2700, help="seconds; 0: the task's own")
     ap.add_argument("--harbor", default=os.path.join(ROOT, ".venv-harbor", "bin", "harbor"))
     ap.add_argument("--no-firewall", action="store_true", default=True,
@@ -152,6 +152,12 @@ def main():
     daemon.terminate()
     daemon.wait(15)
     print(f"done in {t1 - t0:.0f}s, harbor exit codes {rcs}")
+    # which agent held the GPU when: OUT/timeline.html (also: python -m gpucoord.timeline OUT/coord.db ...)
+    tl = subprocess.run([sys.executable, "-m", "gpucoord.timeline", os.path.join(out, "coord.db"),
+                         "-o", os.path.join(out, "timeline.html"), "--harbor-jobs", os.path.join(out, "jobs"),
+                         "--title", f"GPU sharing: {', '.join(jobs)} on GPU {a.gpu}"],
+                        cwd=ROOT, capture_output=True, text=True)
+    print(tl.stdout.strip() or tl.stderr.strip()[-500:])
 
 
 if __name__ == "__main__":
