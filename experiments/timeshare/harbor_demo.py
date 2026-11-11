@@ -22,14 +22,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BIN = os.path.join(ROOT, ".venv", "bin")
 INSTANCE, PORT = "gpucoord-demo", 17076
-TASK_DIRS = [os.path.expanduser("~/MLE-Bench/mle_tasks/kernel-generation"), os.path.expanduser("~/MLE-Bench/gpu_tasks")]
+MLE_DIRS = [os.path.expanduser("~/MLE-Bench/mle_tasks/kernel-generation"), os.path.expanduser("~/MLE-Bench/gpu_tasks")]
+TASK_DIRS = MLE_DIRS + [os.path.join(ROOT, "experiments", "demo-tasks")]
 INSTRUCTION_TARGETS = {"/logs/agent/sessions/CLAUDE.md": "CLAUDE.md", "~/.claude/CLAUDE.md": "CLAUDE.md",
                        "/installed-agent/codex-home/AGENTS.md": "AGENTS.md", "/tmp/codex-home/AGENTS.md": "AGENTS.md",
                        "~/.codex/AGENTS.md": "AGENTS.md"}
-MODELS = {"claude-code": "anthropic/claude-sonnet-5-5", "codex": "openai/gpt-6.1-sol"}
+MODELS = {"claude-code": "anthropic/claude-sonnet-5-5", "codex": "openai/gpt-6.1-sol", "oracle": None}
 
 
-def coord_config(out, gpu):
+def coord_config(out, gpu, agent_gpu_hours=100):
     sock = os.path.expanduser("~/.gpucoord/demo.sock")
     cfg = {
         "server": {"listen": [f"127.0.0.1:{PORT}", f"10.100.0.1:{PORT}"], "public_url": f"http://10.100.0.1:{PORT}",
@@ -39,7 +40,10 @@ def coord_config(out, gpu):
         "runner": {"attach_grace": "15s", "stop_timeout": 15, "shm_size": "8g"},
         "policy": {"min_hours": 0.01, "idle_reclaim": "10m", "claim_deadline": "5m", "expiry_grace": "1m",
                    "defaults": {"max_gpus_per_lease": 1, "max_hours_per_lease": 2, "max_concurrent_gpus": 1,
-                                "max_pending_requests": 1, "budgets": [{"gpu_hours": 100, "window": "8h"}]},
+                                "max_pending_requests": 1,
+                                "budgets": [{"gpu_hours": agent_gpu_hours, "window": "8h"}]},
+                   # the budget is the coding agent's; verifiers (<trial>.verify) are not charged against it
+                   "agents": {"*/*.verify": {"budgets": [{"gpu_hours": 100, "window": "8h"}]}},
                    "users": {"default": {"max_concurrent_gpus": 64, "budgets": [{"gpu_hours": 100, "window": "8h"}]}}},
     }
     path = os.path.join(out, "coord.yaml")
@@ -63,11 +67,16 @@ def job_config(out, cfg, agent, tasks, a):
         "n_concurrent_trials": len(tasks),
         "environment": {
             "import_path": "gpucoord_harbor:GpucoordDockerEnvironment", "delete": True,
-            "extra_docker_compose": [os.path.join(HERE, "no-firewall.yaml")] if a.no_firewall else [],
+            # no-firewall.yaml drops the iptables firewall of MLE-Bench task images; demo-tasks use Harbor's own
+            # egress policy (task.toml network_mode), which stays on
+            "extra_docker_compose": [os.path.join(HERE, "no-firewall.yaml")]
+            if a.no_firewall and any(d in MLE_DIRS for d in by_dir) else [],
             "kwargs": dict({"gpucoord_config": cfg, "gpucoord_user": "demo", "gpucoord_agent_clis": True,
-                            "gpucoord_snapshot": True, "gpucoord_verifier_wait_s": 14400}, **playbook_kwargs(a))},
-        "agents": [{"name": agent, "model_name": MODELS[agent], "override_timeout_sec": a.agent_timeout,
-                    "mcp_servers": [{"name": "gpu", "transport": "stdio", "command": "gpurun", "args": ["mcp"]}]}],
+                            "gpucoord_snapshot": True, "gpucoord_verifier_wait_s": 14400,
+                            "gpucoord_verifier_hours": 1.5}, **playbook_kwargs(a))},
+        "agents": [{"name": agent, "model_name": MODELS[agent], "override_timeout_sec": a.agent_timeout or None,
+                    "mcp_servers": [] if agent == "oracle" else
+                    [{"name": "gpu", "transport": "stdio", "command": "gpurun", "args": ["mcp"]}]}],
         "datasets": [{"path": d, "task_names": ts} for d, ts in by_dir.items()],
     }
     path = os.path.join(out, f"job-{agent}.yaml")
@@ -85,8 +94,10 @@ def playbook_kwargs(a):
             "gpucoord_instruction_files": {t: os.path.join(d, f) for t, f in INSTRUCTION_TARGETS.items()}}
 
 
-def login_env():
+def login_env(llm=True):
     env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "integrations", "harbor"))
+    if not llm:   # oracle only: no logins needed
+        return env
     cred = json.load(open(os.path.expanduser("~/.claude/.credentials.json")))["claudeAiOauth"]
     env.update(CLAUDE_CODE_OAUTH_TOKEN=cred["accessToken"], CLAUDE_FORCE_OAUTH="1", CODEX_FORCE_AUTH_JSON="1")
     return env
@@ -98,7 +109,10 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--claude-tasks", default="")
     ap.add_argument("--codex-tasks", default="")
-    ap.add_argument("--agent-timeout", type=float, default=2700)
+    ap.add_argument("--oracle-tasks", default="", help="run the tasks' solution/solve.sh (no LLM)")
+    ap.add_argument("--agent-gpu-hours", type=float, default=100,
+                    help="GPU-hour budget per trial (8 h window), e.g. 0.75 for the demo-tasks")
+    ap.add_argument("--agent-timeout", type=float, default=2700, help="seconds; 0: the task's own")
     ap.add_argument("--harbor", default=os.path.join(ROOT, ".venv-harbor", "bin", "harbor"))
     ap.add_argument("--no-firewall", action="store_true", default=True,
                     help="drop the tasks' iptables egress firewall (default; testing only)")
@@ -108,9 +122,9 @@ def main():
     a = ap.parse_args()
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
-    cfg, sock = coord_config(out, a.gpu)
+    cfg, sock = coord_config(out, a.gpu, a.agent_gpu_hours)
     jobs = {ag: job_config(out, cfg, ag, [t for t in ts.split(",") if t], a)
-            for ag, ts in (("claude-code", a.claude_tasks), ("codex", a.codex_tasks)) if ts}
+            for ag, ts in (("claude-code", a.claude_tasks), ("codex", a.codex_tasks), ("oracle", a.oracle_tasks)) if ts}
     if a.dry_run:
         print(json.dumps({"coordinator": cfg, "jobs": jobs}, indent=1))
         return
@@ -123,7 +137,7 @@ def main():
             break
         time.sleep(0.2)
     t0 = time.time()
-    env = login_env()
+    env = login_env(llm=any(ag != "oracle" for ag in jobs))
     procs = {ag: subprocess.Popen([a.harbor, "run", "-c", path, "-y", "--plugin", "gpucoord_harbor:GpucoordPlugin"],
                                   env=env, cwd=out, stdout=open(os.path.join(out, f"harbor-{ag}.log"), "w"),
                                   stderr=subprocess.STDOUT)

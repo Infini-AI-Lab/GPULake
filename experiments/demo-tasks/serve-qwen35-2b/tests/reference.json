@@ -1,0 +1,6 @@
+{
+ "baseline_correct": 34,
+ "baseline_tok_per_s": 1915.5,
+ "made": "2026-11-11T00:47:05",
+ "gpu": "NVIDIA H200 NVL"
+}

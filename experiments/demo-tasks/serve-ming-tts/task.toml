@@ -1,0 +1,39 @@
+schema_version = "1.1"
+
+# The agent's /app (its engine) is kept for the manual audit, without weights, binaries or caches.
+artifacts = [
+    { source = "/app", destination = "app_snapshot", exclude = [
+        "*.safetensors", "*.bin", "*.pt", "*.pth", "*.onnx", "*.so", "*.o", "*.a", "*.cubin", "*.ncu-rep",
+        "*.nsys-rep", "*.wav", "__pycache__", "*/__pycache__", ".cache", "*/.cache", ".git", "*/.git",
+        "bench/results",
+    ] },
+]
+
+[task]
+name = "gpucoord-demo/serve-ming-tts"
+description = "Build the fastest OpenAI-style /v1/audio/speech server for inclusionAI/Ming-3.0-tts-0.5B on one H200 (no serving frameworks, no internet). Reward = sentences/s speedup over Ming's reference pipeline, gated by Whisper WER, speaker similarity and duration on 50 held-out sentences; outputs and code are audited by hand."
+keywords = ["gpucoord", "tts-serving", "throughput", "ming", "gpu"]
+
+[metadata]
+difficulty = "hard"
+category = "tts-serving"
+tags = ["gpucoord-demo", "tts-serving", "throughput"]
+
+[verifier]
+# start (<= 10 min) + held-out + throughput (<= 30 min each, far less in practice) + Whisper/CAM++ scoring
+timeout_sec = 3600.0
+network_mode = "no-network"
+
+[agent]
+timeout_sec = 14400.0
+# The agent reaches its LLM API and nothing else (gpucoord's environment adds the coordinator).
+network_mode = "allowlist"
+allowed_hosts = ["api.anthropic.com", "api.openai.com", "chatgpt.com", "auth.openai.com"]
+
+[environment]
+build_timeout_sec = 3600.0
+cpus = 16
+memory_mb = 98304
+# The verifier leases one GPU; the agent leases GPUs from gpucoord (its budget: 45 GPU-minutes).
+gpus = 1
+network_mode = "no-network"

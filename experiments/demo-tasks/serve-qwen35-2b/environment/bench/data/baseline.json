@@ -1,0 +1,7 @@
+{
+ "dev_correct": 33,
+ "bench_tok_per_s": 1967.0,
+ "startup_s": 46.0,
+ "gpu": "NVIDIA H200 NVL",
+ "made": "20261111-005111"
+}
