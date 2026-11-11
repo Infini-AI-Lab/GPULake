@@ -38,8 +38,8 @@ WORKDIR /app
 COPY serve.sh /app/serve.sh
 COPY baseline/ /app/baseline/
 COPY bench/ /app/bench/
-# `timeleft`: time left of the task (the agent phase is 6 h; the clock starts with the sandbox)
+# `timeleft`: time left of the task (the agent phase is 5 h; the clock starts with the sandbox)
 COPY timeleft /usr/local/bin/timeleft
-ENV TASK_TIME_LIMIT_S=21600
+ENV TASK_TIME_LIMIT_S=18000
 RUN chmod +x /app/serve.sh /app/baseline/serve.sh /usr/local/bin/timeleft && \
     rm -rf /etc/apt/sources.list /etc/apt/sources.list.d/* /var/lib/apt/lists/*

@@ -12,13 +12,13 @@ provided your server passes the correctness checks below.
   `transformers/models/qwen3_5/`).
 - Starting point: `/app/baseline/server.py`, a correct but slow server (HuggingFace `generate()` over
   static batches). It is the baseline for your speedup. `/app/serve.sh` currently starts it.
-- Time: 6 hours in total. **This sandbox has no GPU**: get GPU time from the GPU coordinator (`gpurun`;
-  see its skill). You have **100 GPU-minutes** in total, so plan your GPU jobs; a full self-benchmark
+- Time: 5 hours in total. **This sandbox has no GPU**: get GPU time from the GPU coordinator (`gpurun`;
+  see its skill). You have **80 GPU-minutes** in total, so plan your GPU jobs; a full self-benchmark
   takes about 5-10 minutes with the baseline engine.
   **Run `timeleft`** to see how much time you have left. When time runs out you are stopped and `/app` is
   graded as it is, so keep `/app/serve.sh` starting a working engine at all times (switch it to a new engine
   only after the engine passes the self-benchmark) and start no new GPU work in the last ~20 minutes.
-  `gpurun status` shows your GPU budget (`used_gpu_hours`, `available_gpu_hours`; 100 minutes = 1.67).
+  `gpurun status` shows your GPU budget (`used_gpu_hours`, `available_gpu_hours`; 80 minutes = 1.33).
 - No internet. Installed: CUDA 12.8 toolkit (nvcc), torch 2.8.0, transformers 5.22.2,
   flash-linear-attention 0.5.2, causal-conv1d 1.7.0, flash-attn 2.8.3, flashinfer 0.7.3, triton,
   fastapi, uvicorn, aiohttp. You cannot install more packages.

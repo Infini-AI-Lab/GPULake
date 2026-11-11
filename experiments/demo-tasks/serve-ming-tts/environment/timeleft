@@ -10,7 +10,7 @@ in /app/.cache/task_start (written by every run in the sandbox).
 """
 import os, sys, time
 
-LIMIT_S = int(os.environ.get("TASK_TIME_LIMIT_S", "21600"))
+LIMIT_S = int(os.environ.get("TASK_TIME_LIMIT_S", "18000"))
 SAVED = "/app/.cache/task_start"
 
 

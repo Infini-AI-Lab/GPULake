@@ -111,7 +111,7 @@ def main():
     ap.add_argument("--codex-tasks", default="")
     ap.add_argument("--oracle-tasks", default="", help="run the tasks' solution/solve.sh (no LLM)")
     ap.add_argument("--agent-gpu-hours", type=float, default=100,
-                    help="GPU-hour budget per trial (8 h window), e.g. 1.667 (100 GPU-minutes) for the demo-tasks")
+                    help="GPU-hour budget per trial (8 h window), e.g. 1.333 (80 GPU-minutes) for the demo-tasks")
     ap.add_argument("--agent-timeout", type=float, default=2700, help="seconds; 0: the task's own")
     ap.add_argument("--harbor", default=os.path.join(ROOT, ".venv-harbor", "bin", "harbor"))
     ap.add_argument("--no-firewall", action="store_true", default=True,

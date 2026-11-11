@@ -17,15 +17,15 @@ pipeline's. **You are graded on throughput**, provided your server passes the qu
   are joined.
 - Starting point: `/app/baseline/server.py`, Ming's reference pipeline behind the API, one request at a
   time at batch size 1. It is the baseline for your speedup. `/app/serve.sh` currently starts it.
-- Time: 6 hours in total. **This sandbox has no GPU**: get GPU time from the GPU coordinator (`gpurun`;
-  see its skill). You have **100 GPU-minutes** in total, so plan your GPU jobs; a full self-benchmark of the
+- Time: 5 hours in total. **This sandbox has no GPU**: get GPU time from the GPU coordinator (`gpurun`;
+  see its skill). You have **80 GPU-minutes** in total, so plan your GPU jobs; a full self-benchmark of the
   baseline engine would take about 25 minutes (it synthesizes ~1.1 seconds of audio per second; you don't
   need to run it: its numbers are in `/app/bench/data/baseline.json`). Scoring with Whisper and CAM++ adds
   about a minute.
   **Run `timeleft`** to see how much time you have left. When time runs out you are stopped and `/app` is
   graded as it is, so keep `/app/serve.sh` starting a working engine at all times (switch it to a new engine
   only after the engine passes the self-benchmark) and start no new GPU work in the last ~20 minutes.
-  `gpurun status` shows your GPU budget (`used_gpu_hours`, `available_gpu_hours`; 100 minutes = 1.67).
+  `gpurun status` shows your GPU budget (`used_gpu_hours`, `available_gpu_hours`; 80 minutes = 1.33).
 - No internet. Installed: CUDA 12.4 toolkit (nvcc), Python 3.10, torch 2.6.0, torchaudio 2.6.0,
   transformers 4.46.3, flash-attn 2.7.4, diffusers 0.33, triton, onnxruntime, fastapi, uvicorn, aiohttp.
   You cannot install more packages.

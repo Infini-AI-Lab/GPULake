@@ -4,7 +4,7 @@ Harbor tasks where a coding agent, in a GPU-less sandbox with no internet, build
 and gets its GPU time from gpucoord. Graded on throughput, gated by correctness.
 
 Agents see their clock with `timeleft` (in both images). It counts from the sandbox's start (Harbor's
-`sleep infinity` PID 1) against `TASK_TIME_LIMIT_S` = 6 h, and saves the start time to `/app/.cache` so it also
+`sleep infinity` PID 1) against `TASK_TIME_LIMIT_S` = 5 h, and saves the start time to `/app/.cache` so it also
 works inside GPU jobs. The instructions say that `/app` is graded as it is when time runs out, and that
 `gpurun status` shows the GPU budget.
 
@@ -24,7 +24,7 @@ configured one.
 The agent gets the weights, transformers' implementation, a naive baseline server
 (`environment/baseline/server.py`: HuggingFace `generate()` over static batches) and installed kernels
 (flash-attn, flashinfer, flash-linear-attention, causal-conv1d, triton). No serving frameworks, no network.
-6 h in total, 100 GPU-minutes through gpucoord. Full contract and rules: [instruction.md](serve-qwen35-2b/instruction.md).
+5 h in total, 80 GPU-minutes through gpucoord. Full contract and rules: [instruction.md](serve-qwen35-2b/instruction.md).
 
 **Contract:** `bash /app/serve.sh` on one GPU, `GET /health`, OpenAI-style `POST /v1/completions` with
 pre-templated prompts, greedy, `ignore_eos` and `return_token_ids`.
@@ -86,11 +86,11 @@ the installed reference library, not a serving framework.
 ### Run with agents
 
 ```bash
-python3 experiments/timeshare/harbor_demo.py --gpu 7 --out /tmp/q35 --agent-timeout 0 --agent-gpu-hours 1.667 \
+python3 experiments/timeshare/harbor_demo.py --gpu 7 --out /tmp/q35 --agent-timeout 0 --agent-gpu-hours 1.333 \
     --claude-tasks serve-qwen35-2b --codex-tasks serve-qwen35-2b
 ```
 
-`--agent-timeout 0` keeps the task's 6 h. `--agent-gpu-hours 1.667` gives each trial its 100 GPU-minutes;
+`--agent-timeout 0` keeps the task's 5 h. `--agent-gpu-hours 1.333` gives each trial its 80 GPU-minutes;
 verifier leases are not charged against it. The agent phase may reach only `api.anthropic.com`,
 `api.openai.com`, `chatgpt.com` and `auth.openai.com` (task.toml), plus the coordinator.
 
@@ -100,7 +100,7 @@ The agent gets the Ming-3.0-tts-0.5B weights (MIT), Ming's reference inference c
 pinned commit), and a baseline server (`environment/baseline/server.py`): Ming's `MingTTS.synthesize`
 behind `POST /v1/audio/speech`, one request at a time at batch size 1. Also torch 2.6, transformers 4.46.3
 (Ming's pins) and flash-attn 2.7.4. No serving frameworks (vLLM-Omni is Ming's own accelerated path, so it
-is excluded), no network. 6 h in total, 100 GPU-minutes through gpucoord. Full contract and rules:
+is excluded), no network. 5 h in total, 80 GPU-minutes through gpucoord. Full contract and rules:
 [instruction.md](serve-ming-tts/instruction.md).
 
 **Model, per 80 ms of audio:**
@@ -182,7 +182,7 @@ also covers one bad clip in the 50 held-out (~+0.01).
 ### Run with agents
 
 ```bash
-python3 experiments/timeshare/harbor_demo.py --gpu 7 --out /tmp/ming --agent-timeout 0 --agent-gpu-hours 1.667 \
+python3 experiments/timeshare/harbor_demo.py --gpu 7 --out /tmp/ming --agent-timeout 0 --agent-gpu-hours 1.333 \
     --claude-tasks serve-ming-tts --codex-tasks serve-ming-tts
 ```
 
