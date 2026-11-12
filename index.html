@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>GPUCoord: Many Coding Agents, One GPU — InfiniAI Lab</title>
+<meta name="description" content="GPUCoord lets many coding agents in GPU-less sandboxes share a few GPUs through tools built for agents, for any GPU work their task needs: kernel benchmarks, inference servers, training." />
+<link rel="icon" type="image/png" href="infini-ai.png" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Fraunces:wght@500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --bg: #ffffff;
+    --bg-soft: #fdf7fb;
+    --ink: #1a1320;
+    --ink-soft: #4a3f55;
+    --muted: #7a6f88;
+    --line: #ebe2ee;
+    --accent: #d96fae;
+    --accent-2: #b76cd9;
+    --accent-soft: #fde7f1;
+    --gradient: linear-gradient(135deg, #f7b7d6 0%, #d96fae 45%, #b76cd9 100%);
+    --shadow: 0 10px 40px -20px rgba(183, 108, 217, 0.35);
+    --radius: 14px;
+    --code-bg: #faf6fc;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    color: var(--ink); background: var(--bg);
+    line-height: 1.7; -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent-2); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .container { max-width: 1080px; margin: 0 auto; padding: 0 28px; }
+
+  /* nav (as on the lab's other pages) */
+  header.nav {
+    position: sticky; top: 0; z-index: 50;
+    background: rgba(255, 255, 255, 0.78);
+    backdrop-filter: saturate(180%) blur(16px);
+    -webkit-backdrop-filter: saturate(180%) blur(16px);
+    border-bottom: 1px solid rgba(235, 226, 238, 0.7);
+  }
+  .nav-inner { display: flex; align-items: center; justify-content: space-between; height: 72px; }
+  .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; color: var(--ink); letter-spacing: -0.01em; }
+  .brand:hover { opacity: 0.78; text-decoration: none; }
+  .brand img { height: 32px; width: auto; display: block; }
+  .brand span { font-size: 16.5px; }
+  .nav-links { display: flex; align-items: center; gap: 4px; }
+  .nav-links a {
+    position: relative; color: var(--ink-soft); font-weight: 500; font-size: 14.5px;
+    padding: 9px 14px; border-radius: 999px; transition: color 0.18s ease;
+  }
+  .nav-links a::after {
+    content: ""; position: absolute; left: 14px; right: 14px; bottom: 3px;
+    height: 2px; border-radius: 2px; background: var(--gradient);
+    opacity: 0; transform: scaleX(0.3); transition: opacity 0.2s ease, transform 0.25s ease;
+  }
+  .nav-links a:hover { color: var(--ink); text-decoration: none; }
+  .nav-links a:hover::after, .nav-links a.active::after { opacity: 1; transform: scaleX(1); }
+  .nav-links a.active { color: var(--accent-2); }
+  .nav-toggle {
+    display: none; align-items: center; justify-content: center;
+    background: transparent; border: none; width: 40px; height: 40px;
+    border-radius: 50%; cursor: pointer; color: var(--ink-soft);
+  }
+  @media (max-width: 720px) {
+    .nav-toggle { display: inline-flex; }
+    .nav-links {
+      position: absolute; top: 72px; left: 0; right: 0;
+      flex-direction: column; align-items: stretch; gap: 0; padding: 0 24px;
+      background: rgba(255, 255, 255, 0.97); border-bottom: 1px solid var(--line);
+      max-height: 0; overflow: hidden; opacity: 0;
+      transition: max-height 0.3s ease, opacity 0.2s ease, padding 0.3s ease;
+    }
+    .nav-links.open { max-height: 640px; opacity: 1; padding: 12px 24px 18px; }
+    .nav-links a { display: block; padding: 12px 14px; border-radius: 10px; }
+    .nav-links a::after { display: none; }
+  }
+
+  /* post header */
+  .post-head { padding: 72px 0 36px; position: relative; overflow: hidden; }
+  .post-head::before {
+    content: ""; position: absolute; inset: 0;
+    background:
+      radial-gradient(800px 400px at 90% -10%, rgba(217, 111, 174, 0.15), transparent 60%),
+      radial-gradient(600px 300px at 0% 30%, rgba(183, 108, 217, 0.10), transparent 60%);
+    pointer-events: none;
+  }
+  .post-head .container { position: relative; }
+  .eyebrow {
+    display: inline-block; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase;
+    color: var(--accent-2); font-weight: 600; margin-bottom: 14px;
+  }
+  h1 {
+    font-family: 'Fraunces', Georgia, serif; font-size: clamp(32px, 4.4vw, 50px);
+    line-height: 1.12; letter-spacing: -0.025em; margin: 0 0 18px; font-weight: 600; max-width: 22ch;
+  }
+  .lede { color: var(--ink-soft); font-size: 18px; max-width: 64ch; margin: 0 0 22px; }
+  .byline { color: var(--muted); font-size: 14px; }
+  .head-links { margin-top: 18px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px; padding: 8px 16px; border-radius: 999px;
+    font-size: 14px; font-weight: 500; border: 1px solid var(--line); background: var(--bg-soft); color: var(--ink);
+  }
+  .btn.primary { background: var(--gradient); color: white; border-color: transparent; }
+  .btn:hover { text-decoration: none; opacity: 0.92; }
+
+  /* article */
+  article { max-width: 760px; margin: 0 auto; padding: 8px 28px 90px; }
+  article h2 {
+    font-family: 'Fraunces', Georgia, serif; font-size: clamp(24px, 2.6vw, 30px);
+    letter-spacing: -0.015em; line-height: 1.25; margin: 56px 0 14px; font-weight: 600;
+  }
+  article h3 { font-size: 18px; margin: 32px 0 8px; letter-spacing: -0.01em; }
+  article p, article li { font-size: 16.5px; color: var(--ink); }
+  article p { margin: 0 0 18px; }
+  article ul, article ol { padding-left: 22px; margin: 0 0 18px; }
+  article li { margin: 6px 0; }
+  code {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.86em; background: var(--code-bg); border: 1px solid var(--line);
+    padding: 1px 5px; border-radius: 5px;
+  }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 12px;
+    padding: 16px 18px; overflow-x: auto; margin: 0 0 22px; line-height: 1.55;
+  }
+  pre code { background: none; border: none; padding: 0; font-size: 13.5px; }
+  .c { color: #8a7f98; }   /* comment */
+  .k { color: #a2408c; }   /* keyword */
+  .callout {
+    background: var(--bg-soft); border: 1px solid var(--line); border-left: 4px solid var(--accent);
+    border-radius: 10px; padding: 16px 20px; margin: 0 0 22px;
+  }
+  .callout p:last-child { margin-bottom: 0; }
+  figure { margin: 28px 0 30px; }
+  figcaption { color: var(--muted); font-size: 14px; margin-top: 10px; line-height: 1.55; }
+  .table-wrap { overflow-x: auto; margin: 0 0 22px; }
+  table { border-collapse: collapse; width: 100%; font-size: 14.5px; }
+  th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+  th { font-weight: 600; color: var(--ink-soft); background: var(--bg-soft); }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; margin: 6px 0 26px; }
+  .stat { border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; background: white; }
+  .stat .n { font-family: 'Fraunces', serif; font-size: 30px; font-weight: 600; line-height: 1.1; }
+  .stat .l { color: var(--muted); font-size: 13.5px; margin-top: 4px; }
+
+  .refs { font-size: 14px; color: var(--ink-soft); }
+  .refs li { font-size: 14px; }
+
+  footer { border-top: 1px solid var(--line); padding: 40px 0; color: var(--muted); font-size: 14px; }
+  .footer-inner { display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap; }
+  .footer-inner .brand img { height: 28px; }
+  td.hl { background: #fbf2f8; }
+  /* architecture diagram */
+  .arch { display: grid; grid-template-columns: 1fr auto 1.1fr auto 1fr; gap: 10px; align-items: center; font-size: 13.5px; }
+  .arch-col { display: flex; flex-direction: column; gap: 8px; }
+  .arch-arrow { color: var(--muted); text-align: center; font-size: 12px; line-height: 1.3; }
+  .box { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: white; line-height: 1.45; }
+  .box span { color: var(--ink-soft); font-size: 12.5px; }
+  .box.sb { background: var(--bg-soft); }
+  .box.coord { background: var(--accent-soft); border-color: #f2c4dc; }
+  .box.job { border-style: dashed; }
+  .box.gpu { background: var(--gradient); color: white; text-align: center; border: none; }
+  @media (max-width: 680px) { .arch { grid-template-columns: 1fr; } .arch-arrow { transform: rotate(90deg); } }
+</style>
+</head>
+<body>
+
+<header class="nav">
+  <div class="container nav-inner">
+    <a class="brand" href="https://www.infini-ai-lab.cmu.edu/">
+      <img src="infini-ai.png" alt="InfiniAI Lab logo" />
+      <span>InfiniAI Lab</span>
+    </a>
+    <button class="nav-toggle" aria-label="Open menu" aria-expanded="false" aria-controls="primary-nav">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+        <line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/>
+      </svg>
+    </button>
+    <nav class="nav-links" id="primary-nav">
+      <a href="https://www.infini-ai-lab.cmu.edu/index.html#about">About</a>
+      <a href="https://www.infini-ai-lab.cmu.edu/index.html#research">Research</a>
+      <a href="https://www.infini-ai-lab.cmu.edu/team.html">Team</a>
+      <a href="https://www.infini-ai-lab.cmu.edu/publications.html">Publications</a>
+      <a href="https://www.infini-ai-lab.cmu.edu/blog.html" class="active">Blog</a>
+      <a href="https://www.infini-ai-lab.cmu.edu/index.html#openings">Openings</a>
+      <a href="https://www.infini-ai-lab.cmu.edu/index.html#contact">Contact</a>
+    </nav>
+  </div>
+</header>
+
+<section class="post-head">
+  <div class="container">
+    <div class="eyebrow">Systems for AI agents</div>
+    <h1>GPUCoord: Many Coding Agents, One GPU</h1>
+    <p class="lede">
+      A coding agent that writes GPU code needs the GPU for a few minutes at a time, between long
+      stretches of reading, thinking and editing. GPUCoord lets many agents, each in a sandbox with
+      no GPU, share a few GPUs: they ask for GPU time through tools built for agents, run whatever
+      their task needs, from a kernel benchmark to a full inference server, and hand the GPU back.
+      Eight Claude Code and Codex agents built LLM and TTS inference servers on a single H200, which
+      was busy 91% of the time.
+    </p>
+    <div class="byline">InfiniAI Lab, Carnegie Mellon University · November 2026</div>
+    <div class="head-links">
+      <a class="btn primary" href="https://github.com/Infini-AI-Lab/GPUCoord" target="_blank" rel="noopener">Code on GitHub ↗</a>
+    </div>
+  </div>
+</section>
+
+<article>
+
+<div class="stats">
+  <div class="stat"><div class="n">8 → 1</div><div class="l">coding agents building inference servers on one H200, all passing grading</div></div>
+  <div class="stat"><div class="n">91%</div><div class="l">of the time the shared GPU was running an agent's job</div></div>
+  <div class="stat"><div class="n">665×</div><div class="l">best agent-built TTS server vs. the reference pipeline, audited by hand</div></div>
+  <div class="stat"><div class="n">70%</div><div class="l">of a GPU wasted when each agent holds one for its whole session</div></div>
+</div>
+
+<h2>An agent needs a GPU a fraction of the time</h2>
+
+<p>
+Coding agents now write CUDA and Triton kernels, tune inference engines and train models. The
+usual way to give an agent a GPU is to give it one: attach a device to its container for the whole
+session. But watch what the agent does with it. It reads code, plans, edits, compiles, and only
+then runs something on the GPU for a few seconds or minutes, looks at the result, and goes back to
+thinking. Most of the session, the GPU sits idle while nobody else can use it.
+</p>
+<p>
+We measured this with real agents. Eight agents (four Claude Code, four Codex) each solved a CUDA
+kernel problem on one shared H200. When each agent held the GPU for its whole session, the GPU
+ran a job only 30% of the time it was held, and the agents finished one after another in
+16.1 minutes. When agents instead submitted each GPU step as a short job, the same problems were
+solved in 5.6 minutes and the GPU was never held idle.
+</p>
+
+<figure>
+<img src="timeline-e2-hold.png" alt="Timeline: agents holding the GPU for their whole sessions" style="width:100%;border:1px solid var(--line);border-radius:10px" />
+<img src="timeline-e2-share.png" alt="Timeline: agents submitting short GPU jobs" style="width:100%;border:1px solid var(--line);border-radius:10px;margin-top:10px" />
+<figcaption>Eight coding agents, eight CUDA kernel tasks, one H200. Top: each agent holds the GPU for its
+session (16.1 min; the GPU is held but idle 70% of the time). Bottom: agents submit short GPU jobs
+through GPUCoord (5.6 min; idle 0%).</figcaption>
+</figure>
+
+<p>
+With emulated agents running real kernels, the effect grows with the number of agents: eight agents
+that each need the GPU about a quarter of the time finished in 10 minutes instead of 33, with the
+GPU running jobs 92% of the time at 99% SM utilization.
+</p>
+
+<h2>What GPUCoord is</h2>
+
+<p>
+GPUCoord is a coordinator for a GPU host. Agents run in Docker sandboxes <strong>without GPUs</strong>.
+When an agent needs GPU time, it asks GPUCoord for <code>N</code> GPUs for <code>T</code> hours,
+or simply submits a command. When GPUs are free, the command runs in a <em>job container</em> next
+to the agent's sandbox that has exactly the leased GPUs and nothing else:
+</p>
+
+<figure>
+<div class="arch">
+  <div class="arch-col">
+    <div class="box sb"><b>Agent sandbox</b> (no GPU)<br/><span>Claude Code, Codex, …<br/><code>gpurun</code> CLI · MCP tools</span></div>
+    <div class="box sb"><b>Agent sandbox</b> (no GPU)</div>
+    <div class="box sb"><b>Agent sandbox</b> (no GPU)</div>
+  </div>
+  <div class="arch-arrow">HTTP<br/>→</div>
+  <div class="box coord"><b>GPUCoord</b><br/><span>queue · leases · budgets<br/>backfill · claim deadlines<br/>respects other users' processes<br/>SQLite ledger · monitor</span></div>
+  <div class="arch-arrow">docker run<br/>→</div>
+  <div class="arch-col">
+    <div class="box job"><b>Job container</b><br/><span>the agent's image and files,<br/>its localhost, only the leased GPUs</span></div>
+    <div class="box gpu"><b>GPU</b></div>
+  </div>
+</div>
+<figcaption>Agents never touch a GPU directly. A job runs in the agent's own environment: the same image,
+the same files (or a snapshot of them taken when the job was submitted), the same network namespace, so a
+server started in a job answers on the sandbox's <code>localhost</code>.</figcaption>
+</figure>
+
+<ul>
+  <li><strong>Hard enforcement.</strong> A job sees only its leased GPUs. When a lease is released,
+      expires or is reclaimed, its jobs are stopped.</li>
+  <li><strong>Scheduling.</strong> FIFO per priority with EASY backfill, so short jobs with honest
+      time limits start early. A lease granted while the agent was busy must be claimed within a deadline
+      or it goes to the next agent. Leases that sit idle are reclaimed.</li>
+  <li><strong>Budgets.</strong> Each agent (and each user) can have GPU-hour budgets over a time window,
+      enforced at request time; no agent can spend another's.</li>
+  <li><strong>Polite on shared machines.</strong> GPUCoord manages only the GPUs you give it and does not
+      hand out a GPU while another user's process is using it. On our lab machine, which other people use
+      directly, this happened several times during our runs; the coordinator waited.</li>
+  <li><strong>Observable.</strong> Every lease and job is recorded, with GPU utilization and memory sampled
+      every few seconds. A timeline
+      shows who held which GPU when, and a live monitor shows the GPU, the queue and every agent's
+      state as it happens.</li>
+</ul>
+
+<h2>Agent-native by design</h2>
+
+<p>
+Most GPU-sharing systems were built for people and their job schedulers. GPUCoord was built for the
+way agents work:
+</p>
+<ul>
+  <li><strong>Tools agents already use.</strong> A shell client (<code>gpurun</code>, standard-library
+      Python) and the same operations as MCP tools (<code>gpu_submit</code>, <code>gpu_run</code>,
+      <code>gpu_logs</code>, <code>gpu_request</code>, …). For Claude Code and Codex, GPUCoord installs a
+      skill and instructions into the sandbox that teach the workflow.</li>
+  <li><strong>Submit and keep working.</strong> <code>gpurun submit -t 5m -- python bench.py</code> returns
+      a job id at once. The agent prepares its next candidate while the job waits and runs, then
+      collects the result. The job holds the GPU only while it runs.</li>
+  <li><strong>Answers written for agents.</strong> Every response says what to do next: a queued request
+      carries its queue position and an ETA, a denial carries the reason and when retrying will help,
+      and each reply carries notices about the agent's other jobs (<em>J9 exited with code 0, ran 12 s</em>).
+      Agents see their own budget and how much of it is left.</li>
+  <li><strong>The agent's whole environment.</strong> There is nothing to upload or package: a job runs
+      against the agent's own files, installed packages and compiled extensions. With snapshots, a job
+      runs the code as it was when submitted, even if the agent keeps editing.</li>
+  <li><strong>Works inside evaluation harnesses.</strong> A Harbor plugin gives every trial a GPU-less
+      sandbox, a per-agent budget and the client tools, and leases the grader's GPU before Harbor's
+      verifier clock starts, so queueing does not count against a task's timeout. It works in sandboxes
+      without internet access: the coordinator is added to the sandbox's network allowlist.</li>
+</ul>
+
+<h2>Not just kernels: agents build inference servers on one GPU</h2>
+
+<p>
+GPU work in an agent's loop is not only "compile a kernel and time it". To test the idea on harder
+work, we wrote two open-ended tasks. Each asks an agent to build an inference server as fast as
+possible, with no internet, graded on throughput behind quality gates and a manual code audit:
+</p>
+<ul>
+  <li><strong>Qwen3.5-2B</strong>: an OpenAI-style HTTP server; accuracy on held-out MATH500 problems must
+      stay within a margin of the reference engine.</li>
+  <li><strong>Ming-3.0-tts-0.5B</strong>: a text-to-speech server whose audio must stay as intelligible
+      (Whisper word error rate) and as close to the speaker (CAM++ similarity) as the reference pipeline.</li>
+</ul>
+<p>
+A GPU job here is not a kernel launch. It loads a model, captures CUDA graphs, starts an HTTP server,
+fires hundreds of concurrent requests, then scores the outputs with Whisper or by checking answers:
+seconds to tens of minutes of real work, often a long-running process the agent talks to over
+<code>localhost</code>. Eight agents ran at once on one H200: two Claude Code and two Codex agents
+per task, each with 4 CPUs, 5 hours, 30 GPU-minutes, and leases of at most 30 minutes.
+</p>
+
+<figure>
+<video src="monitor.webm" poster="monitor.png" autoplay muted loop playsinline controls style="width:100%;border:1px solid var(--line);border-radius:10px"></video>
+<figcaption>A minute of the live monitor, nine minutes into the run: one agent benchmarks its Qwen
+server on the GPU while five wait; when its job ends, the GPU passes to the next agent in the queue.</figcaption>
+</figure>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Task</th><th>Agent</th><th>Speedup over the reference</th><th>Quality</th></tr></thead>
+  <tbody>
+    <tr><td>Ming TTS</td><td>Claude Code</td><td class="hl">665×, 652×</td><td>WER 0.011–0.016, voice similarity 0.93</td></tr>
+    <tr><td>Ming TTS</td><td>Codex</td><td>501×, 415×</td><td>WER 0.014–0.015, voice similarity 0.93</td></tr>
+    <tr><td>Qwen3.5-2B</td><td>Codex</td><td class="hl">23.7×, 20.5×</td><td>MATH500 29 and 32 / 50</td></tr>
+    <tr><td>Qwen3.5-2B</td><td>Claude Code</td><td>15.7×, 7.1×</td><td>MATH500 31 and 33 / 50</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>
+All eight servers passed every quality gate, and a code audit of each found no rule broken: the full
+model runs for every request, nothing is cached or detects the benchmark, nothing is quantized below
+bf16, and no serving framework is used. The speedups come from what a good engineer would do with the
+GPU: continuous batching under CUDA graphs, fused Triton kernels and, in two Qwen engines, the
+model's own MTP head as a one-token draft. The reference pipelines handle one request at a time,
+which is why the TTS speedups are so large.
+</p>
+
+<figure>
+<img src="timeline-e3.png" alt="Timeline of eight agents sharing one H200" style="width:100%;border:1px solid var(--line);border-radius:10px" />
+<figcaption>Who held the GPU when, over the 1 h 54 min run: 136 leases, the GPU leased 91% of the time,
+a median wait of 2 minutes (5.8 minutes at the 95th percentile). Hatched bars are the graders, which
+lease the same GPU. No agent used more than 24 of its 30 GPU-minutes.</figcaption>
+</figure>
+
+<h2>How GPUCoord compares</h2>
+
+<p>
+There are two families of GPU sharing. The first splits a GPU into pieces that several processes use
+at once: NVIDIA's Multi-Instance GPU (MIG) partitions memory and compute into fixed slices, MPS lets
+processes run kernels concurrently, and Kubernetes time-slicing or fractional-GPU schedulers give
+containers a share of a device. The second gives out whole GPUs for a while: batch schedulers like
+Slurm, and, built for agents, <a href="https://kcoral.mlc.ai/" target="_blank" rel="noopener">KCoral</a>.
+</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th></th><th>GPUCoord</th><th>KCoral</th><th>MIG / MPS / time-slicing</th><th>Slurm-style batch</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>What an agent gets</td><td class="hl">whole GPUs, for a lease or one job</td><td>exclusive GPUs for one request</td><td>a fixed slice of a GPU, for the session</td><td>whole GPUs for a job</td></tr>
+    <tr><td>What the GPU work can be</td><td class="hl">any command in the agent's environment: benchmarks, servers on localhost, training, profilers; seconds to hours</td><td>an atomic program (upload, run, return), aimed at kernel check, benchmark and profile</td><td>any process, but on a slice: a throughput benchmark measures the slice</td><td>any batch job</td></tr>
+    <tr><td>Environment</td><td class="hl">the agent's own sandbox image and files, optionally snapshotted</td><td>uploaded files, content-addressed, in a bubblewrap sandbox</td><td>the container's own</td><td>the cluster's</td></tr>
+    <tr><td>Agent interface</td><td class="hl">CLI and MCP tools, skill and instructions for Claude Code and Codex, queue position, ETA, notices, budgets</td><td>Python client and CLI over HTTP, agent skills</td><td>none (device-level)</td><td>sbatch / squeue</td></tr>
+    <tr><td>Sharing policy</td><td class="hl">queue with backfill, per-agent budgets, claim deadlines, idle reclaim, waits for other users</td><td>least-busy GPU, exclusive while running</td><td>static partition</td><td>queues, fair share</td></tr>
+    <tr><td>Agents idle on CPU</td><td class="hl">hold no GPU</td><td>hold no GPU</td><td>keep their slice</td><td>hold the GPU if the job is the session</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>
+KCoral, from the MLC team, is the closest system and a very good one for its purpose. It is a
+lightweight benchmark server for agentic kernel development: clients send a self-contained program
+over HTTP, the server runs it with exclusive access to the least-busy GPU and returns the results, a
+<code>cpu_only</code> stage releases the GPU while code compiles, uploads are cached by content, and a
+router spreads requests across nodes. On one B200, at a concurrency of 32, it ran kernel compile-and-benchmark
+workloads at 2.58× the throughput of running them one after another
+(<a href="https://blog.mlc.ai/2026/10/05/kcoral-lightweight-benchmark-server-for-agentic-gpu-programming" target="_blank" rel="noopener">MLC blog</a>).
+</p>
+<p>
+GPUCoord makes a different trade. A KCoral request is an atomic program that runs to completion,
+which fits the check-benchmark-profile loop of kernel work. Agents also need GPU work that is not a
+kernel: start an inference server and talk to it from the sandbox, run a 25-minute benchmark with a
+speech recognizer at the end, train for an hour, attach a profiler. GPUCoord runs any of these in the
+agent's own environment, as a job or under a lease the agent holds across many commands, and pays
+for that generality with a container start (about 0.8 s per job) instead of a sandbox that starts in
+milliseconds. It also treats the agent as the user: the queue, budgets and every response are things
+the agent itself reads and acts on.
+</p>
+<p>
+Device partitioning answers a different question. A MIG slice or an MPS share lets several processes
+use one GPU at the same moment, but each agent keeps its slice while it thinks, and a performance
+benchmark on a slice measures the slice, not the GPU the code will run on. GPUCoord time-shares whole
+GPUs at the granularity of jobs, so every benchmark sees the full device.
+</p>
+
+<h2>Limits</h2>
+<ul>
+  <li>GPUCoord coordinates the GPUs of one host. It does not partition a GPU, so two small jobs do not
+      run on one device at once.</li>
+  <li>Each job starts a container, about 0.8 s, and the GPU is handed to the next job up to a
+      second after the last one exits. For millisecond kernels, KCoral's lighter path is faster.</li>
+  <li>Sharing works only if agents give the GPU back. Our tools and instructions push agents toward
+      short jobs, and budgets and idle reclaim cover the rest, but an agent can still waste its share.</li>
+  <li>Agents still stop early: in the serving run none used more than 2 of its 5 hours. Better
+      scheduling cannot fix an agent that declares victory.</li>
+</ul>
+
+<h2>What's next</h2>
+<p>
+We are using GPUCoord to run agent benchmarks on our own machines, where GPUs are shared with people,
+and to study how agents should spend scarce GPU time. Next are multi-node pools, priorities between
+evaluation runs and interactive agents, and more open-ended tasks where GPU jobs are training runs
+and long-lived services.
+</p>
+
+<div class="callout">
+<p>
+<strong>In one sentence:</strong> GPUCoord lets many coding agents in GPU-less sandboxes share a few
+GPUs, through tools made for agents, for any GPU work their task needs, not just kernels.
+</p>
+</div>
+
+</article>
+
+<footer>
+  <div class="container footer-inner">
+    <a class="brand" href="https://www.infini-ai-lab.cmu.edu/">
+      <img src="infini-ai.png" alt="InfiniAI Lab" />
+      <span>InfiniAI Lab</span>
+    </a>
+    <div>© <span id="year"></span> InfiniAI Lab · Carnegie Mellon University</div>
+  </div>
+</footer>
+
+<script>
+document.getElementById('year').textContent = new Date().getFullYear();
+(function () {
+  const toggle = document.querySelector('.nav-toggle');
+  const menu = document.querySelector('.nav-links');
+  if (!toggle || !menu) return;
+  toggle.addEventListener('click', () => {
+    const open = menu.classList.toggle('open');
+    toggle.setAttribute('aria-expanded', String(open));
+  });
+})();
+</script>
+
+</body>
+</html>
