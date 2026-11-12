@@ -103,7 +103,12 @@ def api(method, path, body=None, timeout=330, stream=False, quiet=False):
     """quiet=True raises instead of exiting (for the background lease watcher)."""
     url, _ = cfg()
     try:
-        return _call(method, path, body, timeout, stream)
+        v = _call(method, path, body, timeout, stream)
+        if isinstance(v, dict) and v.get("late_status"):   # an error after a kept-alive wait
+            if quiet:
+                raise RuntimeError(v.get("error"))
+            die(v.get("error"))
+        return v
     except urllib.error.HTTPError as e:
         if quiet:
             raise

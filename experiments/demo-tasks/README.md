@@ -24,7 +24,7 @@ configured one.
 The agent gets the weights, transformers' implementation, a naive baseline server
 (`environment/baseline/server.py`: HuggingFace `generate()` over static batches) and installed kernels
 (flash-attn, flashinfer, flash-linear-attention, causal-conv1d, triton). No serving frameworks, no network.
-5 h in total, 80 GPU-minutes through gpucoord. Full contract and rules: [instruction.md](serve-qwen35-2b/instruction.md).
+5 h in total, 30 GPU-minutes through gpucoord. Full contract and rules: [instruction.md](serve-qwen35-2b/instruction.md).
 
 **Contract:** `bash /app/serve.sh` on one GPU, `GET /health`, OpenAI-style `POST /v1/completions` with
 pre-templated prompts, greedy, `ignore_eos` and `return_token_ids`.
@@ -86,11 +86,11 @@ the installed reference library, not a serving framework.
 ### Run with agents
 
 ```bash
-python3 experiments/timeshare/harbor_demo.py --gpu 7 --out /tmp/q35 --agent-timeout 0 --agent-gpu-hours 1.333 \
+python3 experiments/timeshare/harbor_demo.py --gpu 7 --out /tmp/q35 --agent-timeout 0 --agent-gpu-hours 0.5 \
     --claude-tasks serve-qwen35-2b --codex-tasks serve-qwen35-2b
 ```
 
-`--agent-timeout 0` keeps the task's 5 h. `--agent-gpu-hours 1.333` gives each trial its 80 GPU-minutes;
+`--agent-timeout 0` keeps the task's 5 h. `--agent-gpu-hours 0.5` gives each trial its 30 GPU-minutes;
 verifier leases are not charged against it. The agent phase may reach only `api.anthropic.com`,
 `api.openai.com`, `chatgpt.com` and `auth.openai.com` (task.toml), plus the coordinator.
 
@@ -100,7 +100,7 @@ The agent gets the Ming-3.0-tts-0.5B weights (MIT), Ming's reference inference c
 pinned commit), and a baseline server (`environment/baseline/server.py`): Ming's `MingTTS.synthesize`
 behind `POST /v1/audio/speech`, one request at a time at batch size 1. Also torch 2.6, transformers 4.46.3
 (Ming's pins) and flash-attn 2.7.4. No serving frameworks (vLLM-Omni is Ming's own accelerated path, so it
-is excluded), no network. 5 h in total, 80 GPU-minutes through gpucoord. Full contract and rules:
+is excluded), no network. 5 h in total, 30 GPU-minutes through gpucoord. Full contract and rules:
 [instruction.md](serve-ming-tts/instruction.md).
 
 **Model, per 80 ms of audio:**
@@ -182,7 +182,7 @@ also covers one bad clip in the 50 held-out (~+0.01).
 ### Run with agents
 
 ```bash
-python3 experiments/timeshare/harbor_demo.py --gpu 7 --out /tmp/ming --agent-timeout 0 --agent-gpu-hours 1.333 \
+python3 experiments/timeshare/harbor_demo.py --gpu 7 --out /tmp/ming --agent-timeout 0 --agent-gpu-hours 0.5 \
     --claude-tasks serve-ming-tts --codex-tasks serve-ming-tts
 ```
 

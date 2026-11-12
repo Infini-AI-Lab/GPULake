@@ -22,7 +22,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BIN = os.path.join(ROOT, ".venv", "bin")
 INSTANCE, PORT = "gpucoord-demo", 17076
-MLE_DIRS = [os.path.expanduser("~/MLE-Bench/mle_tasks/kernel-generation"), os.path.expanduser("~/MLE-Bench/gpu_tasks")]
+MLE_DIRS = [os.path.expanduser(f"~/MLE-Bench/mle_tasks/{g}") for g in
+            ("kernel-generation", "training-speedrun", "system-integration", "compilation", "mle-training")] \
+    + [os.path.expanduser("~/MLE-Bench/gpu_tasks")]
 TASK_DIRS = MLE_DIRS + [os.path.join(ROOT, "experiments", "demo-tasks")]
 INSTRUCTION_TARGETS = {"/logs/agent/sessions/CLAUDE.md": "CLAUDE.md", "~/.claude/CLAUDE.md": "CLAUDE.md",
                        "/installed-agent/codex-home/AGENTS.md": "AGENTS.md", "/tmp/codex-home/AGENTS.md": "AGENTS.md",
@@ -30,7 +32,7 @@ INSTRUCTION_TARGETS = {"/logs/agent/sessions/CLAUDE.md": "CLAUDE.md", "~/.claude
 MODELS = {"claude-code": "anthropic/claude-sonnet-5-5", "codex": "openai/gpt-6.1-sol", "oracle": None}
 
 
-def coord_config(out, gpu, agent_gpu_hours=100):
+def coord_config(out, gpu, agent_gpu_hours=100, max_lease_hours=2):
     sock = os.path.expanduser("~/.gpucoord/demo.sock")
     cfg = {
         "server": {"listen": [f"127.0.0.1:{PORT}", f"10.100.0.1:{PORT}"], "public_url": f"http://10.100.0.1:{PORT}",
@@ -39,11 +41,11 @@ def coord_config(out, gpu, agent_gpu_hours=100):
         "pool": {"initial": [gpu], "settle": "60s", "respect_foreign": True},
         "runner": {"attach_grace": "15s", "stop_timeout": 15, "shm_size": "8g"},
         "policy": {"min_hours": 0.01, "idle_reclaim": "10m", "claim_deadline": "5m", "expiry_grace": "1m",
-                   "defaults": {"max_gpus_per_lease": 1, "max_hours_per_lease": 2, "max_concurrent_gpus": 1,
+                   "defaults": {"max_gpus_per_lease": 1, "max_hours_per_lease": max_lease_hours, "max_concurrent_gpus": 1,
                                 "max_pending_requests": 1,
                                 "budgets": [{"gpu_hours": agent_gpu_hours, "window": "8h"}]},
                    # the budget is the coding agent's; verifiers (<trial>.verify) are not charged against it
-                   "agents": {"*/*.verify": {"budgets": [{"gpu_hours": 100, "window": "8h"}]}},
+                   "agents": {"*/*.verify": {"max_hours_per_lease": 2, "budgets": [{"gpu_hours": 100, "window": "8h"}]}},
                    "users": {"default": {"max_concurrent_gpus": 64, "budgets": [{"gpu_hours": 100, "window": "8h"}]}}},
     }
     path = os.path.join(out, "coord.yaml")
@@ -58,19 +60,21 @@ def task_dir(name):
     raise SystemExit(f"task {name} not found in {TASK_DIRS}")
 
 
-def job_config(out, cfg, agent, tasks, a):
+def job_config(out, cfg, agent, tasks, a, key=None):
+    key = key or agent
     by_dir = {}
     for t in tasks:
         by_dir.setdefault(task_dir(t), []).append(t)
     job = {
-        "job_name": f"demo-{agent}", "jobs_dir": os.path.join(out, "jobs"), "n_attempts": 1,
-        "n_concurrent_trials": len(tasks),
+        "job_name": f"demo-{key}", "jobs_dir": os.path.join(out, "jobs"), "n_attempts": a.attempts,
+        "n_concurrent_trials": len(tasks) * a.attempts,
         "environment": {
             "import_path": "gpucoord_harbor:GpucoordDockerEnvironment", "delete": True,
             # no-firewall.yaml drops the iptables firewall of MLE-Bench task images; demo-tasks use Harbor's own
             # egress policy (task.toml network_mode), which stays on
             "extra_docker_compose": [os.path.join(HERE, "no-firewall.yaml")]
             if a.no_firewall and any(d in MLE_DIRS for d in by_dir) else [],
+            **({"override_cpus": a.cpus} if a.cpus else {}),
             "kwargs": dict({"gpucoord_config": cfg, "gpucoord_user": "demo", "gpucoord_agent_clis": True,
                             "gpucoord_snapshot": True, "gpucoord_verifier_wait_s": 14400,
                             "gpucoord_verifier_hours": 1.5}, **playbook_kwargs(a))},
@@ -79,7 +83,7 @@ def job_config(out, cfg, agent, tasks, a):
                     [{"name": "gpu", "transport": "stdio", "command": "gpurun", "args": ["mcp"]}]}],
         "datasets": [{"path": d, "task_names": ts} for d, ts in by_dir.items()],
     }
-    path = os.path.join(out, f"job-{agent}.yaml")
+    path = os.path.join(out, f"job-{key}.yaml")
     json.dump(job, open(path, "w"), indent=1)
     return path
 
@@ -111,7 +115,12 @@ def main():
     ap.add_argument("--codex-tasks", default="")
     ap.add_argument("--oracle-tasks", default="", help="run the tasks' solution/solve.sh (no LLM)")
     ap.add_argument("--agent-gpu-hours", type=float, default=100,
-                    help="GPU-hour budget per trial (8 h window), e.g. 1.333 (80 GPU-minutes) for the demo-tasks")
+                    help="GPU-hour budget per trial (8 h window), e.g. 0.5 (30 GPU-minutes) for the demo-tasks")
+    ap.add_argument("--attempts", type=int, default=1, help="trials per task and harness (all run at once)")
+    ap.add_argument("--max-lease-hours", type=float, default=2,
+                    help="longest lease (and so longest GPU job) an agent may hold, e.g. 0.5")
+    ap.add_argument("--cpus", type=float, default=None,
+                    help="CPUs per sandbox (Harbor override_cpus; default: each task's own)")
     ap.add_argument("--agent-timeout", type=float, default=2700, help="seconds; 0: the task's own")
     ap.add_argument("--harbor", default=os.path.join(ROOT, ".venv-harbor", "bin", "harbor"))
     ap.add_argument("--no-firewall", action="store_true", default=True,
@@ -122,9 +131,18 @@ def main():
     a = ap.parse_args()
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
-    cfg, sock = coord_config(out, a.gpu, a.agent_gpu_hours)
-    jobs = {ag: job_config(out, cfg, ag, [t for t in ts.split(",") if t], a)
-            for ag, ts in (("claude-code", a.claude_tasks), ("codex", a.codex_tasks), ("oracle", a.oracle_tasks)) if ts}
+    cfg, sock = coord_config(out, a.gpu, a.agent_gpu_hours, a.max_lease_hours)
+    # MLE-Bench tasks and our demo tasks go in separate Harbor jobs: the extra compose file MLE-Bench images need
+    # (no-firewall.yaml, with Compose's `!override` tag) is per job, and Harbor's own YAML parsing of the demo
+    # tasks' egress setup rejects that tag. Both jobs of a harness run at once; names differ by a "--tasks" suffix.
+    jobs = {}
+    for ag, ts in (("claude-code", a.claude_tasks), ("codex", a.codex_tasks), ("oracle", a.oracle_tasks)):
+        tasks = [t for t in ts.split(",") if t]
+        mle = [t for t in tasks if task_dir(t) in MLE_DIRS]
+        own = [t for t in tasks if task_dir(t) not in MLE_DIRS]
+        for group, key in ((mle, ag), (own, ag + "--tasks" if mle else ag)):
+            if group:
+                jobs[key] = job_config(out, cfg, ag, group, a, key)
     if a.dry_run:
         print(json.dumps({"coordinator": cfg, "jobs": jobs}, indent=1))
         return
@@ -137,7 +155,7 @@ def main():
             break
         time.sleep(0.2)
     t0 = time.time()
-    env = login_env(llm=any(ag != "oracle" for ag in jobs))
+    env = login_env(llm=any(not ag.startswith("oracle") for ag in jobs))
     procs = {ag: subprocess.Popen([a.harbor, "run", "-c", path, "-y", "--plugin", "gpucoord_harbor:GpucoordPlugin"],
                                   env=env, cwd=out, stdout=open(os.path.join(out, f"harbor-{ag}.log"), "w"),
                                   stderr=subprocess.STDOUT)
@@ -155,7 +173,7 @@ def main():
     # which agent held the GPU when: OUT/timeline.html (also: python -m gpucoord.timeline OUT/coord.db ...)
     tl = subprocess.run([sys.executable, "-m", "gpucoord.timeline", os.path.join(out, "coord.db"),
                          "-o", os.path.join(out, "timeline.html"), "--harbor-jobs", os.path.join(out, "jobs"),
-                         "--title", f"GPU sharing: {', '.join(jobs)} on GPU {a.gpu}"],
+                         "--title", f"GPU sharing: {', '.join(dict.fromkeys(k.split('--')[0] for k in jobs))} on GPU {a.gpu}"],
                         cwd=ROOT, capture_output=True, text=True)
     print(tl.stdout.strip() or tl.stderr.strip()[-500:])
 

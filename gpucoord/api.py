@@ -19,6 +19,45 @@ def _json(obj, status=200):
     return web.json_response(obj, status=status, dumps=lambda o: json.dumps(o, indent=1))
 
 
+# Calls that can wait (long-polls, job starts behind a snapshot, MCP tools with wait_s) answer within
+# EARLY_S, or else send the headers then and a space every KEEPALIVE_S until the JSON body. Proxies on
+# the way can drop a request that gets no response bytes for a while: Harbor's egress sidecar (gost)
+# closes it after 15 s, though later gaps in a started response are fine. Leading whitespace is valid
+# JSON. An error after the headers went out comes as {"error": ..., "late_status": code}.
+EARLY_S = 5.0
+KEEPALIVE_S = 5.0
+
+
+async def _slow(request, work, render=None):
+    """Run the coroutine `work` (giving a JSON-able object, or None for an empty reply); respond as above."""
+    render = render or _json
+    task = asyncio.ensure_future(work)
+    done, _ = await asyncio.wait({task}, timeout=EARLY_S)
+    if done:
+        return render(task.result())   # errors go through the middleware as usual
+    resp = web.StreamResponse(status=200, headers={"Content-Type": "application/json; charset=utf-8"})
+    try:
+        await resp.prepare(request)
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=KEEPALIVE_S)
+            if done:
+                break
+            await resp.write(b" ")
+        try:
+            v = task.result()
+            body = "" if v is None else json.dumps(v, indent=1)
+        except ApiError as e:
+            body = json.dumps({"error": e.msg, "late_status": e.status})
+        except (KeyError, TypeError, ValueError) as e:
+            body = json.dumps({"error": f"bad request: {e!r}", "late_status": 400})
+        await resp.write(body.encode())
+        await resp.write_eof()
+    except (ConnectionResetError, asyncio.CancelledError):
+        task.cancel()   # the client went away
+        raise
+    return resp
+
+
 @web.middleware
 async def errors(request, handler):
     try:
@@ -50,15 +89,24 @@ async def post_lease(request):
     v = c.request(p, int(b["gpus"]), float(b["hours"]), str(b.get("purpose", "")))
     if v["state"] == "queued" and b.get("wait_s"):
         notes = v.get("notes")
-        v = await c.wait(p, v["lease_id"], float(b["wait_s"]))
-        if notes:
-            v["notes"] = notes
+
+        async def waited():
+            w = await c.wait(p, v["lease_id"], float(b["wait_s"]))
+            if notes:
+                w["notes"] = notes
+            return c.annotate(p, w)
+        return await _slow(request, waited())
     return _json(c.annotate(p, v))
 
 
 async def get_lease(request):
     c, p = request.app[COORD], await principal(request)
-    return _json(c.annotate(p, await c.wait(p, request.match_info["lid"], float(request.query.get("wait_s", 0)))))
+    lid, wait_s = request.match_info["lid"], float(request.query.get("wait_s", 0))
+    c.own_lease(p, lid)   # a bad id fails at once, with its status
+
+    async def work():
+        return c.annotate(p, await c.wait(p, lid, wait_s))
+    return await _slow(request, work())
 
 
 async def extend_lease(request):
@@ -87,12 +135,14 @@ async def post_job(request):
     if env is not None and not isinstance(env, dict):
         raise ApiError(400, "env must be an object")
     nb = b.get("notify_before")
-    v = await c.submit_job(p, request.match_info["lid"], b["argv"], cwd=b.get("cwd"), env=env,
-                           user=b.get("user"), detach=bool(b.get("detach")),
-                           notify_signal=b.get("notify_signal"),
-                           notify_before=parse_duration(nb) if nb is not None else None,
-                           snapshot=b.get("snapshot"))
-    return _json(c.annotate(p, v))
+    argv, notify_before = b["argv"], parse_duration(nb) if nb is not None else None
+
+    async def work():   # a snapshot of a large sandbox can take minutes before the job starts
+        return c.annotate(p, await c.submit_job(p, request.match_info["lid"], argv, cwd=b.get("cwd"), env=env,
+                                                user=b.get("user"), detach=bool(b.get("detach")),
+                                                notify_signal=b.get("notify_signal"),
+                                                notify_before=notify_before, snapshot=b.get("snapshot")))
+    return await _slow(request, work())
 
 
 async def submit_job(request):
@@ -103,9 +153,13 @@ async def submit_job(request):
     for k in ("gpus", "hours", "argv"):
         if k not in b:
             raise ApiError(400, f"missing {k!r}")
-    v = await c.submit(p, int(b["gpus"]), float(b["hours"]), b["argv"], purpose=str(b.get("purpose", "")),
-                       cwd=b.get("cwd"), env=env, user=b.get("user"), snapshot=b.get("snapshot"))
-    return _json(c.annotate(p, v))
+    gpus, hours = int(b["gpus"]), float(b["hours"])
+
+    async def work():
+        return c.annotate(p, await c.submit(p, gpus, hours, b["argv"], purpose=str(b.get("purpose", "")),
+                                            cwd=b.get("cwd"), env=env, user=b.get("user"),
+                                            snapshot=b.get("snapshot")))
+    return await _slow(request, work())
 
 
 async def list_jobs(request):
@@ -116,7 +170,12 @@ async def list_jobs(request):
 
 async def get_job(request):
     c, p = request.app[COORD], await principal(request)
-    return _json(c.annotate(p, await c.wait_job(p, request.match_info["jid"], float(request.query.get("wait_s", 0)))))
+    jid, wait_s = request.match_info["jid"], float(request.query.get("wait_s", 0))
+    c.own_job(p, jid)   # a bad id fails at once, with its status
+
+    async def work():
+        return c.annotate(p, await c.wait_job(p, jid, wait_s))
+    return await _slow(request, work())
 
 
 async def stop_job(request):
@@ -186,11 +245,12 @@ async def mcp_post(request):
     except json.JSONDecodeError:
         return web.json_response({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}},
                                  status=400)
-    if isinstance(body, list):
-        outs = [o for o in [await mcp.handle_rpc(c, p, m) for m in body] if o is not None]
-        return web.json_response(outs) if outs else web.Response(status=202)
-    out = await mcp.handle_rpc(c, p, body)
-    return web.json_response(out) if out is not None else web.Response(status=202)
+    async def work():   # tools can wait (wait_s)
+        if isinstance(body, list):
+            return [o for o in [await mcp.handle_rpc(c, p, m) for m in body] if o is not None] or None
+        return await mcp.handle_rpc(c, p, body)
+    return await _slow(request, work(),
+                       lambda out: web.json_response(out) if out is not None else web.Response(status=202))
 
 
 async def mcp_other(request):

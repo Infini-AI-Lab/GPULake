@@ -104,6 +104,10 @@ def main(argv=None):
     tl.add_argument("-o", "--out", default="timeline.html")
     tl.add_argument("--harbor-jobs", help="Harbor jobs dir: label trials with their job name")
     tl.add_argument("--user")
+    mo = sub.add_parser("monitor", help="live web page: who holds each GPU, the queue, agents, timeline")
+    mo.add_argument("--harbor-jobs", help="Harbor jobs dir: label trials and show their rewards")
+    mo.add_argument("--host", default="127.0.0.1")
+    mo.add_argument("-p", "--port", type=int, default=8790)
     dp = sub.add_parser("docker-args", help="print `docker run` flags for an agent sandbox")
     dp.add_argument("--user", required=True)
     dp.add_argument("--agent", required=True)
@@ -118,6 +122,11 @@ def main(argv=None):
         from .timeline import main as timeline_main
         timeline_main([cfg["server"]["db"], "-o", a.out] + (["--harbor-jobs", a.harbor_jobs] if a.harbor_jobs else [])
                       + (["--user", a.user] if a.user else []))
+        return
+    if a.cmd == "monitor":   # also read-only on the database
+        from .monitor import main as monitor_main
+        monitor_main([cfg["server"]["db"], "--host", a.host, "--port", str(a.port)]
+                     + (["--harbor-jobs", a.harbor_jobs] if a.harbor_jobs else []) + (["--config", a.config] if a.config else []))
         return
     if a.cmd == "report":
         from urllib.parse import urlencode

@@ -84,7 +84,7 @@ def load(db_path: str, harbor_jobs: str | None = None, user: str | None = None,
             if os.path.isdir(jd):
                 for trial in os.listdir(jd):
                     if os.path.isdir(os.path.join(jd, trial)):
-                        trial_job[trial] = job
+                        trial_job[trial] = job.split("--")[0]   # demo-codex--tasks: same harness as demo-codex
 
     def entity(agent: str) -> tuple[str, bool]:
         """lease agent -> (trial/agent key, is verifier)"""

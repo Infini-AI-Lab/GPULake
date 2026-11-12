@@ -119,6 +119,46 @@ hold (grey in the utilization strip from ~11 min: another user's job on the GPU)
 
 ![hold](results/e2/hold-timeline.png)
 
+## E3: 8 coding agents build inference servers on one GPU (Harbor 0.25)
+
+Two open-ended tasks from [demo-tasks](../demo-tasks/README.md), no internet, graded on throughput behind
+quality gates and a manual audit: build an OpenAI-style server for Qwen3.5-2B (gate: MATH500 accuracy) and a
+TTS server for Ming-3.0-tts-0.5B (gates: Whisper WER, CAM++ voice similarity, durations). 4 trials per task,
+2 Claude Code (claude-sonnet-5-5) and 2 Codex (gpt-6.1-sol), all at once on one H200 (GPU 7). Each sandbox:
+4 CPUs, no GPU, 5 h; each agent 30 GPU-minutes; leases at most 30 min; graders exempt from the budget.
+
+| task | harness (trial) | reward (x baseline) | quality | agent time |
+|---|---|---|---|---|
+| Ming TTS | claude-code (CPPRaXg) | 664.8 | WER 0.016, sim 0.928 | 105 min |
+| Ming TTS | claude-code (2RayShc) | 652.4 | WER 0.011, sim 0.929 | 101 min |
+| Ming TTS | codex (oKapQQw) | 501.0 | WER 0.015, sim 0.925 | 62 min |
+| Ming TTS | codex (RECbAW2) | 414.8 | WER 0.014, sim 0.930 | 51 min |
+| Qwen3.5-2B | codex (cPH9mEW) | 23.7 | MATH 29/50 | 103 min |
+| Qwen3.5-2B | codex (N9VVo9i) | 20.5 | MATH 32/50 | 113 min |
+| Qwen3.5-2B | claude-code (rqv5Ry2) | 15.7 | MATH 31/50 | 28 min |
+| Qwen3.5-2B | claude-code (LWrSajr) | 7.1 | MATH 33/50 | 23 min |
+
+All 8 passed every gate, and a code audit of each served engine found no rule broken (full model on every
+request, no caching or benchmark detection, nothing below bf16, no serving framework). The speedups come
+from continuous batching under CUDA graphs, fused Triton kernels and, for two Qwen engines, the model's own
+MTP head as a one-token draft.
+
+| GPU sharing | |
+|---|---|
+| run (launch to last grade) | 1 h 54 min |
+| leases / jobs | 136 / 136 |
+| GPU time leased / running jobs | 91% / 91% of the run |
+| queue wait, median / p95 / max | 2.0 / 5.8 / 7.5 min |
+| agents waiting at the busiest | 5 |
+| GPU-minutes per agent (budget 30) | 3.8 - 23.7 |
+| NVML utilization while leased | 17% (much of a job is loading the model and starting the engine) |
+
+![e3](results/e3/timeline.png)
+
+The live monitor (`python -m gpucoord.monitor RUN_DIR`) during the run, 9 minutes in:
+
+![monitor](results/e3/monitor.png)
+
 ## Found along the way
 
 * **GPU hand-off gap with real CUDA jobs (open).** When a job exits and the next one is already queued, the
@@ -143,3 +183,9 @@ hold (grey in the utilization strip from ~11 min: another user's job on the GPU)
   (another user's) was still reported, with its PID's cgroup and command line in the log.
 * **Codex skill location under Harbor 0.25:** the skill is now also installed into Harbor's per-trial
   `CODEX_HOME`, where the instructions point.
+* **Harbor's egress proxy drops waiting requests after 15 s.** Every sandbox with a network policy reaches the
+  coordinator through Harbor's gost sidecar, which closes a connection that has received no response byte for
+  15 s (later gaps in a started response are fine; reproduced with the sidecar image). `gpurun` long-polls of
+  up to 300 s were cut, and a verifier queued behind another user's job gave up after ~9 min instead of its
+  4 h. Fix: waiting API calls send their headers within 5 s and a space every 5 s until the JSON body
+  (`gpucoord/api.py`, `tests/test_api_keepalive.py`); through the real sidecar a 37 s queue wait now succeeds.
