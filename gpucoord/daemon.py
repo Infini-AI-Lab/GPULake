@@ -23,10 +23,15 @@ async def serve(cfg: dict, inventory=None, runner=None):
     ensure_dirs(cfg)
     store = Store(cfg["server"]["db"])
     holder = {}
-    runner = runner or DockerRunner(cfg["runner"], cfg["server"]["log_dir"],
-                                    on_exit=lambda *a: holder["c"].on_job_exit(*a),
-                                    instance=cfg["server"]["instance"])
-    coord = Coordinator(cfg, store, inventory or NvmlInventory(), runner)
+    on_exit = lambda *a: holder["c"].on_job_exit(*a)  # noqa: E731
+    inventory = inventory or NvmlInventory()
+    if runner is None:
+        from .backends import build
+        local = DockerRunner(cfg["runner"], cfg["server"]["log_dir"], on_exit=on_exit,
+                             instance=cfg["server"]["instance"])
+        runner = build(cfg, inventory, local, on_exit)   # local GPUs + any `backends:` (RunPod, Vast.ai, ...)
+        inventory = runner
+    coord = Coordinator(cfg, store, inventory, runner)
     holder["c"] = coord
 
     runners = []

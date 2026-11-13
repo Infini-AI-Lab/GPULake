@@ -233,6 +233,8 @@ class Coordinator:
         lingering = self._lingering() if lingering is None else lingering
         if uuid in lingering:
             return False
+        if hasattr(self.runner, "allocatable") and not self.runner.allocatable(uuid):
+            return False   # e.g. a cloud backend at its spend limit, or that just failed to start a machine
         if not self.respect_foreign:
             return uuid in self.gpus
         return not self._busy(uuid) and now - self.foreign_at.get(uuid, -1e18) >= self.settle
@@ -394,6 +396,8 @@ class Coordinator:
             self._specs.pop(j["id"], None)
             if j["snapshot"] and hasattr(self.runner, "drop_snapshot"):
                 self.spawn(self.runner.drop_snapshot(j["id"]))
+        if l["gpu_uuids"] and hasattr(self.runner, "lease_ended"):
+            self.runner.lease_ended(l)   # e.g. a rented machine starts its keep-warm period
         log.info("L%d %s: %s", l["id"], state, reason)
         self.notify()
 
@@ -405,31 +409,48 @@ class Coordinator:
         held = self._held()
         lingering = self._lingering()
         free = [u for u in pool if u not in held and self._allocatable(u, now, lingering)]
-        cap = len(pool)
+        sizes: dict[str, int] = {}
+        for u in pool:
+            sizes[self._group(u)] = sizes.get(self._group(u), 0) + 1
+        cap = max(sizes.values(), default=0)   # the most GPUs one lease can get (one backend / machine)
         queued = self._queue()
         self.eta = {}
         shadow, extra = None, 0
         for l in queued:
             n = l["gpus"]
             if n > cap:
-                self.end_lease(l, "cancelled", f"the pool now has only {cap} GPU(s)")
+                self.end_lease(l, "cancelled", f"the pool now has only {cap} GPU(s) on one machine")
                 continue
+            pick = self._fit(free, n)
             if shadow is None:
-                if n <= len(free):
-                    self._grant(l, free[:n], now)
-                    free = free[n:]
+                if pick:
+                    self._grant(l, pick, now)
+                    free = [u for u in free if u not in pick]
                     continue
                 shadow, extra = self._shadow(n, len(free), now, set(pool), lingering)
                 self.eta[l["id"]] = shadow
                 continue
-            if n <= len(free):
+            if pick:
                 if now + l["hours"] * 3600 <= shadow:
-                    self._grant(l, free[:n], now)
-                    free = free[n:]
+                    self._grant(l, pick, now)
+                    free = [u for u in free if u not in pick]
                 elif n <= extra:
                     extra -= n
-                    self._grant(l, free[:n], now)
-                    free = free[n:]
+                    self._grant(l, pick, now)
+                    free = [u for u in free if u not in pick]
+
+    def _group(self, uuid: str) -> str:
+        return self.runner.group(uuid) if hasattr(self.runner, "group") else "local"
+
+    def _fit(self, free: list[str], n: int) -> list[str] | None:
+        """The first n free GPUs (pool order) that one lease may combine, i.e. on one backend; None if none fit."""
+        by: dict[str, list[str]] = {}
+        for u in free:
+            g = by.setdefault(self._group(u), [])
+            g.append(u)
+            if len(g) == n:
+                return g
+        return None
 
     def _queue(self) -> list[dict]:
         """Queued leases in service order: priority, then time (re)queued."""
@@ -455,6 +476,7 @@ class Coordinator:
                                     claimed=now, expires=now + l["hours"] * 3600, last_active=now,
                                     notified_key=f"granted:{l['missed_claims']}")
             log.info("L%d granted %s to %s/%s for J%d", l["id"], uuids, l["user"], l["agent"], l["autorun_job"])
+            self._granted_hook(l["id"])
             self.spawn(self._autostart(l["id"]))
             self.notify()
             return
@@ -465,11 +487,21 @@ class Coordinator:
             self.store.update_lease(l["id"], state="granted", gpu_uuids=uuids, assigned=now, granted=now,
                                     claimed=now, expires=now + l["hours"] * 3600, last_active=now)
         log.info("L%d granted %s to %s/%s", l["id"], uuids, l["user"], l["agent"])
+        self._granted_hook(l["id"])
         self.notify()
+
+    def _granted_hook(self, lid: int):
+        if hasattr(self.runner, "lease_granted"):
+            self.runner.lease_granted(self.store.lease(lid))
 
     # ================================================================ enforcement loop
     async def tick(self):
         now = self.clock()
+        if hasattr(self.runner, "tick"):
+            try:
+                await self.runner.tick()
+            except Exception:
+                log.exception("backend tick failed")
         self.refresh_inventory()
         await self._check_contention(now)
         running_by_lease: dict[int, int] = {}
@@ -653,6 +685,8 @@ class Coordinator:
 
     async def reconcile(self):
         """After a restart: re-attach to running job containers, clean up the rest."""
+        for l in self.store.leases("state='granted'"):
+            self._granted_hook(l["id"])   # cloud backends: find (or rent again) the lease's machine
         conts = await self.runner.list_job_containers()
         for j in self.store.jobs("state IN ('starting','running')"):
             c = conts.pop(j["id"], None)
@@ -712,6 +746,8 @@ class Coordinator:
         cwd = cwd or sb.workdir
         snapshot = self._snapshot_choice(snapshot, env, sb)
         warnings = self._cwd_warnings(cwd, sb, snapshot)
+        if l["gpu_uuids"] and self._group(l["gpu_uuids"][0]) != "local":
+            warnings = []   # a remote job copies its working directory: the local-sharing warnings don't apply
         if env is None:
             env = dict(e.split("=", 1) for e in sb.env if "=" in e)
         # A sandbox that runs as a non-root user can't ask for another user (e.g. root) in its jobs.
@@ -729,6 +765,9 @@ class Coordinator:
             return v
         v = self.job_view(self.store.job(jid))
         v["warnings"] = warnings + self.lease_view(self.store.lease(l["id"]))["warnings"]
+        note = self.runner.job_note(jid) if hasattr(self.runner, "job_note") else None
+        if note:
+            v["notes"] = [note]
         return v
 
     async def _start_job(self, l: dict, jid: int, sb: Sandbox, argv, cwd, env, user, snapshot: bool,
@@ -1175,4 +1214,5 @@ class Coordinator:
         return {"gpus": gpus, "summary": self.pool_summary(),
                 "leases": [dict(self.lease_view(l, owner=False), agent=f"{l['user']}/{l['agent']}")
                            for l in self.store.leases(f"state IN {OPEN}")],
-                "jobs": [self.job_view(j) for j in self.store.jobs("state IN ('starting','running')")]}
+                "jobs": [self.job_view(j) for j in self.store.jobs("state IN ('starting','running')")],
+                "backends": self.runner.describe() if hasattr(self.runner, "describe") else []}

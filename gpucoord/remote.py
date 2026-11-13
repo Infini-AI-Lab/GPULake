@@ -1,0 +1,727 @@
+"""Remote GPU machines (RunPod, Vast.ai, or a local Docker container standing in for one) behind the runner
+interface the coordinator uses for local GPUs.
+
+A remote backend owns `slots` pool GPUs, named "<backend>:0", "<backend>:1", ... A lease granted on k of them
+gets one machine with k GPUs: created when the lease is granted, kept warm for `keep_warm` after it ends (only
+the same agent's next lease may reuse it, so no files or processes pass between agents), then terminated.
+
+A job on a machine runs in the backend's image, not the sandbox's. Its working directory is copied from the
+sandbox (or from the sandbox snapshot, with --snapshot) to the same path on the machine before it starts, and
+the files it creates or changes there are copied back when it exits. Other paths and the sandbox's localhost
+are not shared. Output streams back into the same per-job log file as a local job.
+
+Providers differ only in how a machine is created, looked up, terminated and listed:
+  create(name, gpus, image, pubkey) -> (machine id, $/hour)
+  status(id) -> {"state": "booting" | "running" | "gone", "transport": Transport | None, "detail": str}
+  terminate(id); list(prefix) -> [machine id]
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import shlex
+import time
+from dataclasses import asdict, dataclass, field
+
+from .config import parse_duration
+from .inventory import GpuInfo
+from .runner import DROP_ENV, RunnerError, Sandbox, sh
+
+log = logging.getLogger("gpucoord.remote")
+
+WORK = "/gpucoord"   # job scripts, logs and exit codes on a machine
+# Environment the sandbox has that would break the machine's own toolchain.
+REMOTE_DROP_ENV = DROP_ENV | {"PATH", "LD_LIBRARY_PATH", "HOME", "CUDA_HOME", "CUDA_PATH", "VIRTUAL_ENV",
+                              "CONDA_PREFIX", "PYTHONHOME", "NVIDIA_DRIVER_CAPABILITIES", "LIBRARY_PATH"}
+
+
+# ============================================================================ transports
+class Transport:
+    """Runs shell commands on a machine."""
+
+    def argv(self, cmd: str) -> list[str]:
+        raise NotImplementedError
+
+    async def run(self, cmd: str, stdin: bytes | str | None = None, stdin_file: str | None = None,
+                  stdout_file: str | None = None, timeout: float = 120) -> tuple[int, str, str]:
+        """stdout goes to stdout_file (appended) instead of the result when given."""
+        inp = open(stdin_file, "rb") if stdin_file else (asyncio.subprocess.PIPE if stdin is not None else
+                                                         asyncio.subprocess.DEVNULL)
+        out = open(stdout_file, "ab") if stdout_file else asyncio.subprocess.PIPE
+        try:
+            p = await asyncio.create_subprocess_exec(*self.argv(cmd), stdin=inp, stdout=out,
+                                                     stderr=asyncio.subprocess.PIPE)
+            data = stdin.encode() if isinstance(stdin, str) else stdin
+            try:
+                o, e = await asyncio.wait_for(p.communicate(data), timeout)
+            except asyncio.TimeoutError:
+                p.kill()
+                await p.wait()
+                return -1, "", f"timeout after {timeout:.0f}s"
+            return p.returncode, (o or b"").decode(errors="replace"), (e or b"").decode(errors="replace")
+        finally:
+            if stdin_file:
+                inp.close()
+            if stdout_file:
+                out.close()
+
+
+class Ssh(Transport):
+    def __init__(self, host: str, port: int, user: str, key: str):
+        self.host, self.port, self.user, self.key = host, int(port), user, key
+
+    def argv(self, cmd):
+        return ["ssh", "-i", self.key, "-p", str(self.port), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
+                "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+                f"{self.user}@{self.host}", cmd]
+
+    def __repr__(self):
+        return f"ssh {self.user}@{self.host}:{self.port}"
+
+
+class DockerExec(Transport):
+    def __init__(self, container: str):
+        self.container = container
+
+    def argv(self, cmd):
+        return ["docker", "exec", "-i", self.container, "sh", "-c", cmd]
+
+    def __repr__(self):
+        return f"docker exec {self.container}"
+
+
+# ============================================================================ providers
+class _Http:
+    def __init__(self, cfg: dict, key_env: str):
+        self.cfg = cfg
+        kf = os.path.expanduser(cfg.get("api_key_file") or "")
+        self.key = (open(kf).read().strip() if kf and os.path.exists(kf) else os.environ.get(key_env, ""))
+        if not self.key:
+            raise SystemExit(f"backend {cfg['_name']!r}: no API key (set api_key_file, or {key_env})")
+
+    async def req(self, method: str, url: str, body=None, ok=(200, 201, 202, 204)):
+        import aiohttp
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as s:
+            async with s.request(method, url, json=body, headers={"Authorization": f"Bearer {self.key}"}) as r:
+                text = await r.text()
+                if r.status == 404:
+                    return 404, None
+                if r.status not in ok:
+                    raise RunnerError(f"{method} {url.split('?')[0]}: HTTP {r.status}: {text[:500]}")
+                try:
+                    return r.status, json.loads(text) if text else None
+                except ValueError:
+                    return r.status, text
+
+
+class RunPod(_Http):
+    """RunPod pods (REST API v1). The pod image must run sshd with PUBLIC_KEY, as RunPod's own images do."""
+    API = "https://rest.runpod.io/v1"
+
+    def __init__(self, cfg):
+        super().__init__(cfg, "RUNPOD_API_KEY")
+
+    async def create(self, name, gpus, image, pubkey):
+        c = self.cfg
+        body = {"name": name, "imageName": image, "gpuTypeIds": list(_as_list(c["gpu_type"])), "gpuCount": gpus,
+                "cloudType": c.get("cloud_type", "SECURE"), "containerDiskInGb": int(c.get("disk_gb", 50)),
+                "volumeInGb": 0, "ports": ["22/tcp"], "env": {"PUBLIC_KEY": pubkey}}
+        if c.get("data_centers"):
+            body["dataCenterIds"] = list(_as_list(c["data_centers"]))
+        _, d = await self.req("POST", f"{self.API}/pods", body)
+        return d["id"], float(d.get("costPerHr") or 0)
+
+    async def status(self, mid):
+        code, d = await self.req("GET", f"{self.API}/pods/{mid}")
+        if code == 404 or not d or d.get("desiredStatus") == "TERMINATED":
+            return {"state": "gone", "transport": None, "detail": "pod not found"}
+        ip, port = d.get("publicIp"), (d.get("portMappings") or {}).get("22")
+        if d.get("desiredStatus") == "RUNNING" and ip and port:
+            return {"state": "running", "transport": Ssh(ip, port, "root", self.cfg["_key"]), "detail": ""}
+        return {"state": "booting", "transport": None, "detail": d.get("desiredStatus") or ""}
+
+    async def terminate(self, mid):
+        await self.req("DELETE", f"{self.API}/pods/{mid}")
+
+    async def list(self, prefix):
+        _, d = await self.req("GET", f"{self.API}/pods")
+        return [p["id"] for p in (d or []) if str(p.get("name", "")).startswith(prefix)]
+
+
+class Vast(_Http):
+    """Vast.ai instances: rents the cheapest matching verified on-demand offer."""
+    API = "https://console.vast.ai/api/v0"
+
+    def __init__(self, cfg):
+        super().__init__(cfg, "VAST_API_KEY")
+
+    async def create(self, name, gpus, image, pubkey):
+        c = self.cfg
+        q = {"verified": {"eq": True}, "external": {"eq": False}, "rentable": {"eq": True}, "rented": {"eq": False},
+             "gpu_name": {"eq": c["gpu_type"]}, "num_gpus": {"eq": gpus},
+             "disk_space": {"gte": int(c.get("disk_gb", 50))}, "order": [["dph_total", "asc"]],
+             "type": "on-demand", "limit": 5}
+        if c.get("max_price_per_hour"):
+            q["dph_total"] = {"lte": float(c["max_price_per_hour"])}
+        _, d = await self.req("POST", f"{self.API}/bundles/", q)
+        offers = (d or {}).get("offers") or []
+        if not offers:
+            raise RunnerError(f"Vast.ai has no rentable offer of {gpus}x {c['gpu_type']} right now")
+        o = offers[0]
+        _, r = await self.req("PUT", f"{self.API}/asks/{o['id']}/",
+                              {"client_id": "me", "image": image, "disk": int(c.get("disk_gb", 50)),
+                               "label": name, "runtype": "ssh", "onstart": "", "env": {}})
+        if not (r or {}).get("success"):
+            raise RunnerError(f"Vast.ai did not rent offer {o['id']}: {r}")
+        mid = str(r["new_contract"])
+        await self.req("POST", f"{self.API}/instances/{mid}/ssh/", {"ssh_key": pubkey})
+        return mid, float(o.get("dph_total") or 0)
+
+    async def status(self, mid):
+        code, d = await self.req("GET", f"{self.API}/instances/{mid}/?owner=me")
+        i = (d or {}).get("instances") if code != 404 else None
+        if not i:
+            return {"state": "gone", "transport": None, "detail": "instance not found"}
+        st = i.get("actual_status") or ""
+        if st in ("exited", "offline") and i.get("intended_status") == "stopped":
+            return {"state": "gone", "transport": None, "detail": st}
+        if st == "running" and i.get("ssh_host") and i.get("ssh_port"):
+            return {"state": "running", "transport": Ssh(i["ssh_host"], i["ssh_port"], "root", self.cfg["_key"]),
+                    "detail": ""}
+        return {"state": "booting", "transport": None, "detail": st or i.get("status_msg") or ""}
+
+    async def terminate(self, mid):
+        await self.req("DELETE", f"{self.API}/instances/{mid}/", {})
+
+    async def list(self, prefix):
+        _, d = await self.req("GET", f"{self.API}/instances/?owner=me")
+        return [str(i["id"]) for i in (d or {}).get("instances") or [] if str(i.get("label") or "").startswith(prefix)]
+
+
+class DockerMachines:
+    """Containers on this host standing in for rented machines: the remote path end to end, for free.
+    `gpus`: local GPU indices the machines may use (empty: machines without GPUs, for tests)."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.free_gpus = [str(g) for g in cfg.get("gpus") or []]
+
+    async def _used(self, prefix):
+        rc, out, _ = await sh("docker", "ps", "-a", "--filter", f"name={prefix}", "--format",
+                              '{{.Label "gpucoord.machine.gpus"}}')
+        return {g for line in out.split() for g in line.split(",") if g}
+
+    async def create(self, name, gpus, image, pubkey):
+        args = ["docker", "run", "-d", "--init", "--name", name, "--label", "gpucoord.machine=1",
+                "--shm-size", str(self.cfg.get("shm_size", "8g"))]
+        if self.free_gpus:
+            used = await self._used(name.rsplit("-", 1)[0])
+            pick = [g for g in self.free_gpus if g not in used][:gpus]
+            if len(pick) < gpus:
+                raise RunnerError(f"no free local GPU for a {gpus}-GPU machine")
+            args += ["--gpus", f'"device={",".join(pick)}"', "--label", f"gpucoord.machine.gpus={','.join(pick)}"]
+        rc, out, err = await sh(*args, "--entrypoint", "sleep", image, "infinity", timeout=300)
+        if rc != 0:
+            raise RunnerError(f"docker run failed: {err.strip() or out.strip()}")
+        return name, 0.0
+
+    async def status(self, mid):
+        rc, out, _ = await sh("docker", "inspect", "-f", "{{.State.Running}}", mid)
+        if rc != 0:
+            return {"state": "gone", "transport": None, "detail": "container not found"}
+        if out.strip() == "true":
+            return {"state": "running", "transport": DockerExec(mid), "detail": ""}
+        return {"state": "booting", "transport": None, "detail": "not running"}
+
+    async def terminate(self, mid):
+        await sh("docker", "rm", "-f", mid)
+
+    async def list(self, prefix):
+        rc, out, _ = await sh("docker", "ps", "-a", "--filter", f"name={prefix}", "--format", "{{.Names}}")
+        return [n for n in out.split() if n.startswith(prefix)]
+
+
+PROVIDERS = {"runpod": RunPod, "vast": Vast, "docker": DockerMachines}
+
+
+def _as_list(v):
+    return v if isinstance(v, (list, tuple)) else [v]
+
+
+# ============================================================================ backend
+@dataclass
+class Machine:
+    id: str
+    slots: list[str]
+    owner: str                    # "user/agent" it was created for (and may be reused by)
+    image: str
+    lease: int | None
+    state: str = "booting"        # booting | ready | warm | failed
+    created: float = 0.0
+    ready_at: float | None = None
+    idle_since: float | None = None
+    cost_per_hr: float = 0.0
+    error: str = ""
+    synced: dict = field(default_factory=dict)   # cwd -> sha256 of the tree last copied there
+
+
+@dataclass
+class RJob:
+    id: int
+    machine: str
+    lease: int
+    cwd: str
+    sandbox: str
+    user: str
+    pid: int = 0
+
+
+class PodBackend:
+    """One configured remote backend (`backends.<name>` in the config)."""
+
+    def __init__(self, name: str, cfg: dict, index_base: int, log_dir: str, state_dir: str, instance: str,
+                 on_exit, stop_timeout: int = 30, provider=None, local=None):
+        self.name, self.cfg = name, cfg
+        self.log_dir, self.instance, self.on_exit = log_dir, instance, on_exit
+        self.local = local   # the local DockerRunner: sandbox snapshots
+        self.stop_timeout = stop_timeout
+        self.slots = [f"{name}:{i}" for i in range(int(cfg.get("slots", 1)))]
+        self.index_base = index_base
+        self.image = cfg.get("image") or "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04"
+        self.keep_warm = parse_duration(cfg.get("keep_warm", "10m"))
+        self.boot_timeout = parse_duration(cfg.get("boot_timeout", "15m"))
+        self.spend_limit = float(cfg.get("spend_limit_usd", 0) or 0)   # 0: no limit
+        self.sync_max = int(float(cfg.get("sync_max_mb", 2048)) * 2**20)
+        self.excludes = list(cfg.get("sync_exclude", [".git", "__pycache__", "*.pyc", ".venv", "node_modules"]))
+        self.prefix = f"{instance}-{name}-"
+        cfg = dict(cfg, _name=name, _key=self._ensure_key(state_dir))
+        self.provider = provider or PROVIDERS[cfg.get("provider", name)](cfg)
+        self.state_path = os.path.join(state_dir, f"{instance}-{name}.json")
+        self.machines: dict[str, Machine] = {}
+        self.jobs: dict[int, RJob] = {}
+        self.spent = 0.0                 # $ for machines already terminated
+        self.gpu_static: dict[str, dict] = {}   # slot -> name / memory / compute capability, once seen
+        self.util: dict[str, tuple[int, int]] = {}
+        self._ready: dict[str, asyncio.Task] = {}  # machine id -> boot task
+        self._terminating: set[asyncio.Task] = set()
+        self._tasks: dict[int, asyncio.Task] = {}
+        self._last_tick = 0.0
+        self._reconciled = False
+        self.fail_cooldown = parse_duration(cfg.get("fail_cooldown", "5m"))
+        self._failed_at = 0.0   # last time a machine failed to start
+        self.snapshot_s: dict[int, float] = {}
+        self.notes: dict[int, str] = {}
+        self._load()
+
+    # ------------------------------------------------------------------ state
+    def _ensure_key(self, state_dir) -> str:
+        key = os.path.expanduser(self.cfg.get("ssh_key") or os.path.join(state_dir, "keys", f"{self.name}_ed25519"))
+        if not os.path.exists(key):
+            os.makedirs(os.path.dirname(key), mode=0o700, exist_ok=True)
+            os.system(f"ssh-keygen -q -t ed25519 -N '' -C gpucoord-{self.name} -f {shlex.quote(key)}")
+        self.pubkey = open(key + ".pub").read().strip()
+        return key
+
+    def _load(self):
+        try:
+            d = json.load(open(self.state_path))
+        except (OSError, ValueError):
+            return
+        self.spent = d.get("spent", 0.0)
+        self.machines = {m["id"]: Machine(**m) for m in d.get("machines", [])}
+        self.jobs = {int(j["id"]): RJob(**j) for j in d.get("jobs", [])}
+
+    def _save(self):
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"spent": self.spent, "machines": [asdict(m) for m in self.machines.values()],
+                       "jobs": [asdict(j) for j in self.jobs.values()]}, f, indent=1)
+        os.replace(tmp, self.state_path)
+
+    def spend(self, now=None) -> float:
+        now = now or time.time()
+        return self.spent + sum(m.cost_per_hr * (now - m.created) / 3600 for m in self.machines.values())
+
+    # ------------------------------------------------------------------ inventory
+    def gpus(self) -> list[GpuInfo]:
+        leased = {s for m in self.machines.values() if m.lease for s in m.slots}
+        out = []
+        for i, s in enumerate(self.slots):
+            st = self.gpu_static.get(s, {})
+            util, mem = self.util.get(s, (0, 0))
+            out.append(GpuInfo(s, self.index_base + i, st.get("name") or f"{self.cfg.get('gpu_type', '?')} "
+                                                                        f"({self.name})",
+                               mem if s in leased else 0, st.get("mem_total", 0), util if s in leased else 0,
+                               compute_cap=st.get("cc", ""), max_sm_clock_mhz=0))
+        return out
+
+    def owns(self, uuid: str) -> bool:
+        return uuid in self.slots
+
+    def allocatable(self) -> bool:
+        """False while no new machine can be had: spend limit reached, or one just failed to start."""
+        if self.spend_limit and self.spend() >= self.spend_limit:
+            return False
+        return time.time() - self._failed_at >= self.fail_cooldown
+
+    # ------------------------------------------------------------------ machines
+    def lease_granted(self, l: dict):
+        """Start getting a machine for this lease now, so it is (nearly) ready when the first job comes."""
+        if l["gpu_uuids"] and all(self.owns(u) for u in l["gpu_uuids"]):
+            self._machine_for(l)
+
+    def _machine_for(self, l: dict) -> Machine:
+        owner = f"{l['user']}/{l['agent']}"
+        for m in self.machines.values():
+            if m.lease == l["id"]:
+                return m
+        want = sorted(l["gpu_uuids"])
+        for m in self.machines.values():
+            if m.state == "warm" and sorted(m.slots) == want and m.owner == owner:
+                m.lease, m.state, m.idle_since = l["id"], "ready", None
+                log.info("%s: L%d reuses warm machine %s", self.name, l["id"], m.id)
+                self._save()
+                return m
+        for m in list(self.machines.values()):   # another agent's warm machine on these slots: gone
+            if m.lease is None and set(m.slots) & set(want):
+                self._terminate(m, "its GPUs went to another agent")
+        m = Machine(id=f"pending-L{l['id']}", slots=want, owner=owner, image=self.image, lease=l["id"],
+                    created=time.time())
+        self.machines[m.id] = m
+        t = self._ready[m.id] = asyncio.get_running_loop().create_task(self._boot(m, l))
+        t.add_done_callback(lambda t: t.cancelled() or t.exception())   # failures surface at the job's start
+        return m
+
+    async def _boot(self, m: Machine, l: dict):
+        try:
+            if self.spend_limit and self.spend() >= self.spend_limit:
+                raise RunnerError(f"{self.name}: spend limit ${self.spend_limit:.2f} reached "
+                                  f"(spent ~${self.spend():.2f}); no new machines")
+            name = f"{self.prefix}L{l['id']}"
+            if self._terminating:   # machines being given up first (their GPUs may be the ones we get)
+                await asyncio.gather(*self._terminating, return_exceptions=True)
+            mid, cost = await self.provider.create(name, len(m.slots), m.image, self.pubkey)
+            if self.machines.get(m.id) is not m:   # dropped while it was being created
+                log.info("%s: machine %s no longer needed; terminating", self.name, mid)
+                await self._terminate_retry(mid)
+                raise RunnerError("the lease ended before its machine started")
+            self.machines.pop(m.id, None)
+            self._ready[mid] = self._ready.pop(m.id, None)
+            m.id, m.cost_per_hr, m.created = mid, cost, time.time()
+            self.machines[mid] = m
+            self._save()
+            log.info("%s: L%d: created machine %s ($%.2f/h)", self.name, l["id"], mid, cost)
+            t = await self._wait_running(m)
+            await self._setup(m, t)
+            m.state, m.ready_at = "ready" if m.lease else "warm", time.time()
+            self._save()
+            log.info("%s: machine %s ready after %.0fs", self.name, m.id, m.ready_at - m.created)
+            return t
+        except Exception as e:
+            m.state, m.error = "failed", str(e) or type(e).__name__
+            self._failed_at = time.time()
+            log.warning("%s: machine for L%d failed: %s", self.name, l["id"], m.error)
+            if not m.id.startswith("pending-") and m.id in self.machines:
+                self._terminate(m, "failed to start")
+            self._save()
+            raise RunnerError(m.error) from None
+
+    async def _wait_running(self, m: Machine) -> Transport:
+        deadline = time.monotonic() + self.boot_timeout
+        detail = ""
+        while time.monotonic() < deadline:
+            s = await self.provider.status(m.id)
+            if s["state"] == "gone":
+                raise RunnerError(f"{self.name} machine {m.id} disappeared while starting ({s['detail']})")
+            if s["state"] == "running":
+                rc, _, err = await s["transport"].run("true", timeout=30)
+                if rc == 0:
+                    return s["transport"]
+                detail = err.strip()[-200:]
+            else:
+                detail = s["detail"]
+            await asyncio.sleep(5)
+        raise RunnerError(f"{self.name} machine {m.id} not reachable after {self.boot_timeout / 60:.0f} min "
+                          f"({detail})")
+
+    async def _setup(self, m: Machine, t: Transport):
+        rc, out, err = await t.run(f"mkdir -p {WORK} && chmod 700 {WORK} && (nvidia-smi --query-gpu=name,"
+                                   f"memory.total,compute_cap --format=csv,noheader,nounits 2>/dev/null || true)")
+        if rc != 0:
+            raise RunnerError(f"setting up {m.id} failed: {err.strip()}")
+        for s, line in zip(m.slots, [x for x in out.splitlines() if x.strip()]):
+            p = [x.strip() for x in line.split(",")]
+            if len(p) >= 3:
+                self.gpu_static[s] = {"name": p[0], "mem_total": int(float(p[1])), "cc": p[2]}
+
+    async def transport(self, m: Machine) -> Transport:
+        task = self._ready.get(m.id)
+        if task is not None and not task.done():
+            return await asyncio.shield(task)
+        if m.state == "failed":
+            raise RunnerError(m.error)
+        s = await self.provider.status(m.id)
+        if s["state"] != "running":
+            raise RunnerError(f"{self.name} machine {m.id} is {s['state']} ({s['detail']})")
+        return s["transport"]
+
+    def lease_ended(self, l: dict):
+        for m in list(self.machines.values()):
+            if m.lease == l["id"]:
+                m.lease, m.idle_since = None, time.time()
+                if m.state == "failed" or self.keep_warm <= 0:
+                    self._terminate(m, "lease ended")
+                elif m.state == "ready":
+                    m.state = "warm"
+                self._save()
+
+    def _terminate(self, m: Machine, why: str):
+        self.machines.pop(m.id, None)
+        self.spent += m.cost_per_hr * (time.time() - m.created) / 3600
+        task = self._ready.pop(m.id, None)
+        if task and not task.done() and not m.id.startswith("pending-"):   # (pending: _boot cleans up)
+            task.cancel()
+        self._save()
+        if not m.id.startswith("pending-"):
+            log.info("%s: terminating machine %s (%s)", self.name, m.id, why)
+            t = asyncio.get_running_loop().create_task(self._terminate_retry(m.id))
+            self._terminating.add(t)
+            t.add_done_callback(self._terminating.discard)
+
+    async def _terminate_retry(self, mid: str):
+        for k in range(5):
+            try:
+                await self.provider.terminate(mid)
+                return
+            except Exception as e:
+                log.warning("%s: terminate %s failed (%s); retrying", self.name, mid, e)
+                await asyncio.sleep(10 * (k + 1))
+        log.error("%s: could not terminate machine %s; it may still be billing", self.name, mid)
+
+    async def tick(self):
+        now = time.time()
+        if now - self._last_tick < 10:
+            return
+        self._last_tick = now
+        if not self._reconciled:
+            self._reconciled = True
+            try:
+                known = set(self.machines)
+                for mid in await self.provider.list(self.prefix):
+                    if mid not in known:
+                        log.info("%s: terminating orphaned machine %s", self.name, mid)
+                        await self._terminate_retry(mid)
+            except Exception as e:
+                log.warning("%s: listing machines failed: %s", self.name, e)
+        for m in list(self.machines.values()):
+            if m.lease is None and m.state in ("warm", "failed", "ready") and \
+                    now - (m.idle_since or now) >= self.keep_warm:
+                self._terminate(m, f"idle for {self.keep_warm / 60:.0f} min")
+        for m in list(self.machines.values()):
+            if m.lease and m.state == "ready":
+                try:
+                    await self._poll_util(m)
+                except Exception:
+                    pass
+
+    async def _poll_util(self, m: Machine):
+        t = await self.transport(m)
+        rc, out, _ = await t.run("nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits",
+                                 timeout=20)
+        if rc == 0:
+            for s, line in zip(m.slots, out.splitlines()):
+                u, mem = (int(float(x)) for x in line.split(","))
+                self.util[s] = (u, mem)
+
+    # ------------------------------------------------------------------ jobs
+    def job_name(self, job_id: int) -> str:
+        return f"{self.name}/j{job_id}"
+
+    def log_path(self, job_id: int) -> str:
+        return os.path.join(self.log_dir, f"j{job_id}.log")
+
+    def following(self, job_id: int) -> bool:
+        return job_id in self._tasks
+
+    async def _pack(self, job_id: int, sb: Sandbox, cwd: str, snapshot: bool, pretaken: bool) -> tuple[str, str]:
+        """The job's working directory as a tar file (from the live sandbox, or from its snapshot)."""
+        path = os.path.join(self.log_dir, f"j{job_id}.up.tar")
+        ex = []
+        for e in self.excludes:
+            ex += ["--exclude", e]
+        if snapshot:
+            img = self.local.snapshot_image(job_id)
+            if not (pretaken and await self.local._image_exists(img)):
+                await self.local._snapshot(job_id, sb)
+            cmd = ["docker", "run", "--rm", "-u", "0", "--network", "none", "--entrypoint", "tar", img,
+                   "-C", cwd, *ex, "-cf", "-", "."]
+        else:
+            cmd = ["docker", "exec", "-u", "0", sb.id, "tar", "-C", cwd, *ex, "-cf", "-", "."]
+        with open(path, "wb") as f:
+            p = await asyncio.create_subprocess_exec(*cmd, stdout=f, stderr=asyncio.subprocess.PIPE)
+            _, err = await p.communicate()
+        if snapshot:
+            await self.local._drop_snapshot(job_id)
+        if p.returncode not in (0, 1):   # 1: a file changed while it was read
+            raise RunnerError(f"could not read {cwd} from the sandbox: {err.decode(errors='replace').strip()[-300:]}")
+        size = os.path.getsize(path)
+        if size > self.sync_max:
+            os.unlink(path)
+            raise RunnerError(f"{cwd} is {size / 2**20:.0f} MiB; jobs on {self.name} GPUs copy their working "
+                              f"directory to the machine, up to {self.sync_max / 2**20:.0f} MiB. Run the job from "
+                              f"a smaller directory (cwd), or keep large files (models, datasets) out of it")
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return path, h.hexdigest()
+
+    async def start(self, job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=False,
+                    pretaken=False) -> str:
+        m = next((x for x in self.machines.values() if x.lease == lease_id), None)
+        if m is None:
+            raise RunnerError(f"no {self.name} machine for L{lease_id}")
+        t0 = time.monotonic()
+        tar, digest = await self._pack(job_id, sb, cwd, snapshot, pretaken)
+        try:
+            t = await self.transport(m)
+            if m.synced.get(cwd) != digest:
+                rc, _, err = await t.run(f"mkdir -p {shlex.quote(cwd)} && tar -C {shlex.quote(cwd)} -xf -",
+                                         stdin_file=tar, timeout=1800)
+                if rc != 0:
+                    raise RunnerError(f"copying {cwd} to the machine failed: {err.strip()[-300:]}")
+                m.synced[cwd] = digest
+        finally:
+            os.unlink(tar)
+        self.snapshot_s[job_id] = time.monotonic() - t0
+        envs = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items()
+                       if k not in REMOTE_DROP_ENV and k.isidentifier() and "\n" not in v)
+        j = f"{WORK}/j{job_id}"
+        script = (f"cd {shlex.quote(cwd)} || exit 97\n. {j}.env\nrm -f {j}.env\nexport CUDA_DEVICE_ORDER=PCI_BUS_ID\n"
+                  f"exec {' '.join(shlex.quote(a) for a in argv)}\n")
+        launch = (f"umask 077; mkdir -p {WORK}; cat > {j}.env; printf %s {shlex.quote(script)} > {j}.sh; touch {j}.start; "
+                  f"rm -f {j}.rc; nohup sh -c 'setsid sh {j}.sh > {j}.log 2>&1 < /dev/null & echo $! > {j}.pid; "
+                  f"wait $!; echo $? > {j}.rc' > /dev/null 2>&1 < /dev/null & "
+                  f"for i in 1 2 3 4 5 6 7 8 9 10; do [ -s {j}.pid ] && break; sleep 0.2; done; cat {j}.pid")
+        rc, out, err = await t.run(launch, stdin=envs)
+        if rc != 0 or not out.strip().isdigit():
+            raise RunnerError(f"starting the job on {m.id} failed: {(err or out).strip()[-300:]}")
+        self.jobs[job_id] = RJob(job_id, m.id, lease_id, cwd, sb.id, user or "", int(out.strip()))
+        self._save()
+        open(self.log_path(job_id), "wb").close()
+        self.notes[job_id] = (f"runs on a rented {self.name} machine: {cwd} was copied there, and the files the "
+                              f"job creates or changes in it are copied back when it exits; other paths and your "
+                              f"localhost are not shared")
+        self._tasks[job_id] = asyncio.get_running_loop().create_task(self._wait(job_id))
+        return self.job_name(job_id)
+
+    async def _wait(self, job_id: int):
+        code, error = None, None
+        rj = self.jobs.get(job_id)
+        try:
+            m = self.machines.get(rj.machine)
+            j = f"{WORK}/j{job_id}"
+            lp = self.log_path(job_id)
+            while True:
+                if m is None or rj.machine not in self.machines:
+                    error = f"the {self.name} machine running the job is gone"
+                    break
+                try:
+                    t = await self.transport(m)
+                except RunnerError as e:
+                    error = str(e)
+                    break
+                off = os.path.getsize(lp) if os.path.exists(lp) else 0
+                await t.run(f"tail -c +{off + 1} -F {j}.log 2>/dev/null & T=$!; "
+                            f"while [ ! -f {j}.rc ]; do sleep 1; done; sleep 1; kill $T",
+                            stdout_file=lp, timeout=7 * 86400)
+                rc, out, _ = await t.run(f"cat {j}.rc 2>/dev/null", timeout=30)
+                if rc == 0 and out.strip().lstrip("-").isdigit():
+                    code = int(out.strip())
+                    break
+                await asyncio.sleep(3)   # connection dropped: follow again from where we were
+            if code is not None:
+                await self._copy_back(job_id, m, t)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # pragma: no cover - defensive
+            log.exception("%s job %s watcher failed", self.name, job_id)
+            error = str(e)
+        finally:
+            self._tasks.pop(job_id, None)
+            self.jobs.pop(job_id, None)
+            self._save()
+            self.on_exit(job_id, code, error)
+
+    async def _copy_back(self, job_id: int, m: Machine, t: Transport):
+        rj = self.jobs[job_id]
+        j = f"{WORK}/j{job_id}"
+        path = os.path.join(self.log_dir, f"j{job_id}.down.tar")
+        ex = " ".join(f"! -path {shlex.quote('*/' + e + '/*')} ! -name {shlex.quote(e)}" for e in self.excludes)
+        rc, _, err = await t.run(f"cd {shlex.quote(rj.cwd)} && find . -type f -newer {j}.start {ex} -print0 | "
+                                 f"tar --null -T - -cf -", stdout_file=path, timeout=1800)
+        try:
+            size = os.path.getsize(path)
+            if rc != 0 or size > self.sync_max:
+                with open(self.log_path(job_id), "a") as f:
+                    f.write(f"\n[gpucoord] files the job wrote were NOT copied back to the sandbox: "
+                            f"{'%d MiB, over the limit' % (size >> 20) if rc == 0 else err.strip()[-200:]}\n")
+                return
+            cmd = ["docker", "exec", "-i"] + (["-u", rj.user] if rj.user else []) + \
+                  [rj.sandbox, "tar", "-C", rj.cwd, "-xf", "-"]
+            with open(path, "rb") as f:
+                p = await asyncio.create_subprocess_exec(*cmd, stdin=f, stdout=asyncio.subprocess.PIPE,
+                                                         stderr=asyncio.subprocess.PIPE)
+                _, e = await p.communicate()
+            if p.returncode != 0:
+                log.warning("J%d: copying files back failed: %s", job_id, e.decode(errors="replace")[-300:])
+            m.synced.pop(rj.cwd, None)   # the machine's copy now differs from what we sent
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    async def _kill(self, name: str, sig: str) -> bool:
+        jid = int(name.rsplit("/j", 1)[1])
+        rj = self.jobs.get(jid)
+        m = self.machines.get(rj.machine) if rj else None
+        if not rj or not m or not rj.pid:
+            return False
+        try:
+            t = await self.transport(m)
+        except RunnerError:
+            return False
+        await t.run(f"kill -{sig} -{rj.pid} 2>/dev/null || kill -{sig} {rj.pid} 2>/dev/null", timeout=30)
+        return True
+
+    async def signal(self, name: str, sig: str):
+        await self._kill(name, sig.removeprefix("SIG"))
+
+    async def stop(self, name: str):
+        jid = int(name.rsplit("/j", 1)[1])
+        if not await self._kill(name, "TERM"):
+            return
+        for _ in range(self.stop_timeout):
+            if jid not in self.jobs:
+                return
+            await asyncio.sleep(1)
+        await self._kill(name, "KILL")
+
+    async def list_job_containers(self) -> dict[int, tuple[str, bool]]:
+        return {jid: (self.job_name(jid), rj.machine in self.machines) for jid, rj in self.jobs.items()}
+
+    async def reattach(self, job_id: int, name: str):
+        if job_id in self.jobs:
+            self._tasks[job_id] = asyncio.get_running_loop().create_task(self._wait(job_id))
+
+    async def remove(self, name: str):
+        jid = int(name.rsplit("/j", 1)[1])
+        if jid in self.jobs and jid not in self._tasks:
+            await self._kill(name, "KILL")
+            self.jobs.pop(jid, None)
+            self._save()

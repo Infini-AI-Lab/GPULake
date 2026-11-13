@@ -98,6 +98,9 @@ def resolve(gpus: list[GpuInfo], spec) -> GpuInfo:
         for g in gpus:
             if g.index == int(s):
                 return g
+    exact = [g for g in gpus if g.uuid == s]
+    if exact:
+        return exact[0]
     hits = [g for g in gpus if g.uuid.startswith(s) or g.uuid.startswith("GPU-" + s)]
     if len(hits) == 1:
         return hits[0]

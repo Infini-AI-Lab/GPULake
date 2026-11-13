@@ -310,7 +310,7 @@ way agents work:
       Python) and the same operations as MCP tools (<code>gpu_submit</code>, <code>gpu_run</code>,
       <code>gpu_logs</code>, <code>gpu_request</code>, …). For Claude Code and Codex, GPUCoord installs a
       skill and instructions into the sandbox that teach the workflow.</li>
-  <li><strong>Submit and keep working.</strong> <code>gpurun submit -t 5m -- python bench.py</code> returns
+  <li><strong>Submit and keep working.</strong> <code>gpurun submit -g 1 -t 0.1 -- python bench.py</code> returns
       a job id at once. The agent prepares its next candidate while the job waits and runs, then
       collects the result. The job holds the GPU only while it runs.</li>
   <li><strong>Answers written for agents.</strong> Every response says what to do next: a queued request

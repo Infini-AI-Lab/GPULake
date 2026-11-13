@@ -1,0 +1,171 @@
+"""GPU backends behind one interface.
+
+The coordinator talks to one inventory (gpus()) and one runner (start / stop / signal / logs ...). Backends
+implements both and routes each call to the backend that owns the GPU or the job:
+
+  local            this host's GPUs (NVML) and Docker job containers next to the sandbox (gpucoord.runner)
+  <name>           a remote backend from `backends:` in the config (gpucoord.remote): machines rented from
+                   RunPod or Vast.ai, or local containers standing in for them (provider: docker)
+
+A pool GPU belongs to exactly one backend: local GPUs by their NVML UUID, remote ones by slot name
+("runpod:0"). Job names say where a job runs: "<instance>-j12" locally, "runpod/j12" remotely. Sandboxes are
+always local containers, so sandbox lookups and snapshots go to the local runner. One lease never combines
+GPUs of two backends (group()).
+"""
+from __future__ import annotations
+
+from .remote import PodBackend
+
+
+class Backends:
+    def __init__(self, local_inventory, local_runner, remotes: list[PodBackend] = ()):
+        self.inv = local_inventory
+        self.local = local_runner
+        self.remotes = list(remotes)
+
+    # ------------------------------------------------------------- routing
+    def _by_gpu(self, uuid: str):
+        for r in self.remotes:
+            if r.owns(uuid):
+                return r
+        return None
+
+    def _by_name(self, name: str):
+        for r in self.remotes:
+            if name.startswith(r.name + "/j"):
+                return r
+        return self.local
+
+    def _by_job(self, job_id: int):
+        for r in self.remotes:
+            if job_id in r.jobs:
+                return r
+        return self.local
+
+    def group(self, uuid: str) -> str:
+        """GPUs that one lease may combine: those of one backend (one machine)."""
+        r = self._by_gpu(uuid)
+        return r.name if r else "local"
+
+    def allocatable(self, uuid: str) -> bool:
+        r = self._by_gpu(uuid)
+        return r.allocatable() if r else True
+
+    # ------------------------------------------------------------- inventory
+    @property
+    def cuda_driver(self):
+        return getattr(self.inv, "cuda_driver", "")
+
+    def gpus(self):
+        out = list(self.inv.gpus())
+        for r in self.remotes:
+            out += r.gpus()
+        return out
+
+    # ------------------------------------------------------------- sandboxes (always local)
+    @property
+    def attach_grace(self):
+        return self.local.attach_grace
+
+    async def inspect(self, ref):
+        return await self.local.inspect(ref)
+
+    async def container_by_ip(self, ip):
+        return await self.local.container_by_ip(ip)
+
+    async def attribute(self, pids):
+        return await self.local.attribute(pids)
+
+    async def presnapshot(self, job_id, sb):
+        await self.local.presnapshot(job_id, sb)   # remote jobs copy their files from this snapshot
+
+    async def drop_snapshot(self, job_id):
+        await self.local.drop_snapshot(job_id)
+
+    async def prune_snapshots(self, keep=()):
+        await self.local.prune_snapshots(keep)
+
+    def prune_logs(self, *a, **kw):
+        self.local.prune_logs(*a, **kw)
+
+    # ------------------------------------------------------------- jobs
+    @property
+    def snapshot_s(self):
+        d = dict(getattr(self.local, "snapshot_s", {}))
+        for r in self.remotes:
+            d.update(r.snapshot_s)
+        return d
+
+    def log_path(self, job_id):
+        return self.local.log_path(job_id)
+
+    def following(self, job_id):
+        return self.local.following(job_id) or any(r.following(job_id) for r in self.remotes)
+
+    def job_note(self, job_id) -> str | None:
+        for r in self.remotes:
+            if job_id in r.notes:
+                return r.notes.pop(job_id)
+        return None
+
+    async def start(self, job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=False, pretaken=False):
+        r = self._by_gpu(gpu_uuids[0]) if gpu_uuids else None
+        return await (r or self.local).start(job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user,
+                                             snapshot=snapshot, pretaken=pretaken)
+
+    async def signal(self, name, sig):
+        await self._by_name(name).signal(name, sig)
+
+    async def stop(self, name):
+        await self._by_name(name).stop(name)
+
+    async def remove(self, name):
+        await self._by_name(name).remove(name)
+
+    async def reattach(self, job_id, name):
+        await self._by_name(name).reattach(job_id, name)
+
+    async def list_job_containers(self):
+        d = await self.local.list_job_containers()
+        for r in self.remotes:
+            d.update(await r.list_job_containers())
+        return d
+
+    # ------------------------------------------------------------- leases
+    def lease_granted(self, l: dict):
+        r = self._by_gpu(l["gpu_uuids"][0]) if l.get("gpu_uuids") else None
+        if r:
+            r.lease_granted(l)
+
+    def lease_ended(self, l: dict):
+        for r in self.remotes:
+            r.lease_ended(l)
+
+    async def tick(self):
+        for r in self.remotes:
+            await r.tick()
+
+    def describe(self) -> list[dict]:
+        """Remote backends for `gpuctl status`: machines, their state and the spend so far."""
+        out = []
+        for r in self.remotes:
+            out.append({"backend": r.name, "provider": r.cfg.get("provider", r.name), "slots": r.slots,
+                        "spent_usd": round(r.spend(), 2), "spend_limit_usd": r.spend_limit or None,
+                        "machines": [{"id": m.id, "gpus": m.slots, "state": m.state, "lease": m.lease,
+                                      "owner": m.owner, "usd_per_hour": m.cost_per_hr, "error": m.error or None}
+                                     for m in r.machines.values()]})
+        return out
+
+
+def build(cfg: dict, local_inventory, local_runner, on_exit) -> Backends:
+    """Backends from the config's `backends:` map (name -> settings; see gpucoord.remote)."""
+    import os
+    remotes = []
+    state_dir = os.path.dirname(cfg["server"]["db"])
+    for k, (name, bc) in enumerate((cfg.get("backends") or {}).items()):
+        if name == "local" or ":" in name or "/" in name:
+            raise SystemExit(f"backend name {name!r}: must not be 'local' or contain ':' or '/'")
+        remotes.append(PodBackend(name, bc, 1000 * (k + 1), cfg["server"]["log_dir"], state_dir,
+                                  cfg["server"]["instance"], on_exit,
+                                  stop_timeout=int(cfg["runner"].get("stop_timeout", 30)), local=local_runner))
+    return Backends(local_inventory, local_runner, remotes)

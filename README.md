@@ -241,6 +241,59 @@ lease nears expiry, `warnings` say so.
 * **Restart-safe:** leases and jobs live in SQLite. Running job containers are
   re-attached when the daemon starts again.
 
+## GPU backends: local GPUs, RunPod, Vast.ai
+
+Every pool GPU belongs to a backend, and the coordinator talks to all of them through one interface
+(`gpucoord/backends.py`): an inventory of GPUs, and a runner that starts, follows, signals and stops jobs.
+
+* **local** (always): this host's GPUs. A job runs in a container next to the agent's sandbox, sharing its
+  volumes and localhost (above).
+* **remote** (`backends:` in the config, `gpucoord/remote.py`): machines rented on demand. A backend has
+  `slots` pool GPUs, named `<backend>:0`, `<backend>:1`, ...; add them to the pool like local GPUs.
+  Providers: `runpod`, `vast`, and `docker` (a container on this host stands in for the rented machine:
+  the whole remote path, for free, for tests and demos).
+
+```yaml
+pool:
+  initial: [6, 7, "runpod:0", "runpod:1"]   # local GPUs first: the cloud takes the overflow
+backends:
+  runpod:
+    provider: runpod
+    api_key_file: ~/.gpucoord/runpod_key      # or RUNPOD_API_KEY
+    gpu_type: "NVIDIA H100 80GB HBM3"         # RunPod gpuTypeIds (a list tries several); Vast: gpu_name
+    slots: 2                                  # at most this many GPUs rented at once
+    image: runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04
+    keep_warm: 10m                            # a released machine waits this long for its agent's next lease
+    spend_limit_usd: 20                       # no new machines once the estimated spend reaches this
+    sync_max_mb: 2048                         # largest working directory a job may copy
+  # vast:   {provider: vast, api_key_file: ~/.gpucoord/vast_key, gpu_type: "H100 SXM", slots: 1,
+  #          max_price_per_hour: 3}
+  # sim:    {provider: docker, gpus: [3], image: my-cuda-image, slots: 1}
+```
+
+How a lease on remote GPUs works:
+
+* One lease never mixes backends: k GPUs on a remote backend are one machine with k GPUs. Pool order decides
+  preference, so with local GPUs listed first, the cloud is used only when they are all taken.
+* The machine is rented when the lease is granted, so it boots while the agent works (RunPod and Vast.ai take
+  about 1–5 minutes; a job submitted meanwhile starts when it is up). When the lease ends the machine stays
+  warm for `keep_warm`, for the same agent's next lease only: a machine is never handed to another agent,
+  so no files or processes pass between agents. Then it is terminated.
+* A job runs in the backend's `image`, not the sandbox's. Its working directory (`--cwd`, default the
+  sandbox's) is copied to the same path on the machine first (from the snapshot with `--snapshot`), skipped
+  when unchanged since the last job; `sync_exclude` defaults to `.git`, `__pycache__`, `*.pyc`, `.venv`,
+  `node_modules`. The files the job creates or changes there are copied back when it exits. The sandbox's
+  environment variables are passed, except path-like ones that belong to the machine's own toolchain
+  (`PATH`, `LD_LIBRARY_PATH`, `HOME`, `CUDA_HOME`, ...). Other paths and the sandbox's localhost are not
+  shared, and the machine has its own internet access. The job's response tells the agent all this.
+* Logs stream into the same job log as a local job; `gpurun logs`, signals, stop, expiry and restarts work the
+  same (a restarted coordinator re-attaches to remote jobs and terminates machines it does not know).
+* Spend is estimated from each machine's hourly price. At `spend_limit_usd`, or for `fail_cooldown` (5 min)
+  after a machine fails to start, the backend's GPUs are not handed out. `gpuctl status` lists each backend's
+  machines, their state and the spend so far.
+* Each backend gets its own SSH key (`<db dir>/keys/<backend>_ed25519`, created on first start); RunPod
+  receives it as `PUBLIC_KEY` (RunPod's images start sshd with it), Vast.ai attaches it to the instance.
+
 ## Admin
 
 ```bash
@@ -306,4 +359,4 @@ are busy with other people's work.
 * Fair-share priority (decaying recent usage) and topology-aware placement.
   GPUs are currently picked in pool order.
 * Preemption and fractional GPUs (MPS / MIG).
-* Multiple GPU hosts.
+* Multiple GPU hosts of our own (rented machines: see GPU backends).
