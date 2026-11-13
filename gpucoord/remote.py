@@ -110,6 +110,10 @@ class _Http:
                 text = await r.text()
                 if r.status == 404:
                     return 404, None
+                if r.status in (401, 403):
+                    raise RunnerError(f"{self.cfg['_name']}: the provider refused the API key (HTTP {r.status} on "
+                                      f"{method} {url.split('?')[0]}): it is invalid, or lacks permission to "
+                                      f"{'read' if method == 'GET' else 'create or change'} machines")
                 if r.status not in ok:
                     raise RunnerError(f"{method} {url.split('?')[0]}: HTTP {r.status}: {text[:500]}")
                 try:
@@ -590,7 +594,7 @@ class PodBackend:
         try:
             t = await self.transport(m)
             if m.synced.get(cwd) != digest:
-                rc, _, err = await t.run(f"mkdir -p {shlex.quote(cwd)} && tar -C {shlex.quote(cwd)} -xf -",
+                rc, _, err = await t.run(f"mkdir -p {shlex.quote(cwd)} && tar --no-same-owner -C {shlex.quote(cwd)} -xf -",
                                          stdin_file=tar, timeout=1800)
                 if rc != 0:
                     raise RunnerError(f"copying {cwd} to the machine failed: {err.strip()[-300:]}")
@@ -672,7 +676,7 @@ class PodBackend:
                             f"{'%d MiB, over the limit' % (size >> 20) if rc == 0 else err.strip()[-200:]}\n")
                 return
             cmd = ["docker", "exec", "-i"] + (["-u", rj.user] if rj.user else []) + \
-                  [rj.sandbox, "tar", "-C", rj.cwd, "-xf", "-"]
+                  [rj.sandbox, "tar", "--no-same-owner", "-C", rj.cwd, "-xf", "-"]
             with open(path, "rb") as f:
                 p = await asyncio.create_subprocess_exec(*cmd, stdin=f, stdout=asyncio.subprocess.PIPE,
                                                          stderr=asyncio.subprocess.PIPE)
