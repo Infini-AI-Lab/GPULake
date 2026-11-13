@@ -32,13 +32,15 @@ INSTRUCTION_TARGETS = {"/logs/agent/sessions/CLAUDE.md": "CLAUDE.md", "~/.claude
 MODELS = {"claude-code": "anthropic/claude-sonnet-5-5", "codex": "openai/gpt-6.1-sol", "oracle": None}
 
 
-def coord_config(out, gpu, agent_gpu_hours=100, max_lease_hours=2):
-    sock = os.path.expanduser("~/.gpucoord/demo.sock")
+def coord_config(out, gpus, agent_gpu_hours=100, max_lease_hours=2, port=PORT):
+    # a second launcher at the same time needs its own port, admin socket and instance (job container names)
+    suffix = "" if port == PORT else f"-{port}"
+    sock = os.path.expanduser(f"~/.gpucoord/demo{suffix}.sock")
     cfg = {
-        "server": {"listen": [f"127.0.0.1:{PORT}", f"10.100.0.1:{PORT}"], "public_url": f"http://10.100.0.1:{PORT}",
+        "server": {"listen": [f"127.0.0.1:{port}", f"10.100.0.1:{port}"], "public_url": f"http://10.100.0.1:{port}",
                    "admin_socket": sock, "db": os.path.join(out, "coord.db"), "log_dir": os.path.join(out, "logs"),
-                   "tick": "1s", "sample_every": "1s", "instance": INSTANCE},
-        "pool": {"initial": [gpu], "settle": "60s", "respect_foreign": True},
+                   "tick": "1s", "sample_every": "1s", "instance": INSTANCE + suffix},
+        "pool": {"initial": list(gpus), "settle": "60s", "respect_foreign": True},
         "runner": {"attach_grace": "15s", "stop_timeout": 15, "shm_size": "8g"},
         "policy": {"min_hours": 0.01, "idle_reclaim": "10m", "claim_deadline": "5m", "expiry_grace": "1m",
                    "defaults": {"max_gpus_per_lease": 1, "max_hours_per_lease": max_lease_hours, "max_concurrent_gpus": 1,
@@ -109,13 +111,15 @@ def login_env(llm=True):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--gpu", type=int, required=True)
+    ap.add_argument("--gpu", required=True, type=lambda v: [int(x) for x in v.split(",")],
+                    help="GPU index, or a comma-separated list (e.g. 6,7): the pool the agents share")
     ap.add_argument("--out", required=True)
     ap.add_argument("--claude-tasks", default="")
     ap.add_argument("--codex-tasks", default="")
     ap.add_argument("--oracle-tasks", default="", help="run the tasks' solution/solve.sh (no LLM)")
     ap.add_argument("--agent-gpu-hours", type=float, default=100,
                     help="GPU-hour budget per trial (8 h window), e.g. 0.5 (30 GPU-minutes) for the demo-tasks")
+    ap.add_argument("--port", type=int, default=PORT, help="coordinator port; another value for a second run at once")
     ap.add_argument("--attempts", type=int, default=1, help="trials per task and harness (all run at once)")
     ap.add_argument("--max-lease-hours", type=float, default=2,
                     help="longest lease (and so longest GPU job) an agent may hold, e.g. 0.5")
@@ -131,7 +135,7 @@ def main():
     a = ap.parse_args()
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
-    cfg, sock = coord_config(out, a.gpu, a.agent_gpu_hours, a.max_lease_hours)
+    cfg, sock = coord_config(out, a.gpu, a.agent_gpu_hours, a.max_lease_hours, a.port)
     # MLE-Bench tasks and our demo tasks go in separate Harbor jobs: the extra compose file MLE-Bench images need
     # (no-firewall.yaml, with Compose's `!override` tag) is per job, and Harbor's own YAML parsing of the demo
     # tasks' egress setup rejects that tag. Both jobs of a harness run at once; names differ by a "--tasks" suffix.
@@ -173,7 +177,7 @@ def main():
     # which agent held the GPU when: OUT/timeline.html (also: python -m gpucoord.timeline OUT/coord.db ...)
     tl = subprocess.run([sys.executable, "-m", "gpucoord.timeline", os.path.join(out, "coord.db"),
                          "-o", os.path.join(out, "timeline.html"), "--harbor-jobs", os.path.join(out, "jobs"),
-                         "--title", f"GPU sharing: {', '.join(dict.fromkeys(k.split('--')[0] for k in jobs))} on GPU {a.gpu}"],
+                         "--title", f"GPU sharing: {', '.join(dict.fromkeys(k.split('--')[0] for k in jobs))} on GPU{'s' if len(a.gpu) > 1 else ''} {', '.join(map(str, a.gpu))}"],
                         cwd=ROOT, capture_output=True, text=True)
     print(tl.stdout.strip() or tl.stderr.strip()[-500:])
 

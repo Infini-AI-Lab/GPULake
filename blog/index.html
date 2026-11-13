@@ -219,7 +219,7 @@
   <div class="stat"><div class="n">8 → 1</div><div class="l">coding agents building inference servers on one H200, all passing grading</div></div>
   <div class="stat"><div class="n">91%</div><div class="l">of the time the shared GPU was running an agent's job</div></div>
   <div class="stat"><div class="n">665×</div><div class="l">best agent-built TTS server vs. the reference pipeline, audited by hand</div></div>
-  <div class="stat"><div class="n">70%</div><div class="l">of a GPU wasted when each agent holds one for its whole session</div></div>
+  <div class="stat"><div class="n">49 → 0.4</div><div class="l">minutes an agent waits for its first GPU, holding vs. sharing two H200s</div></div>
 </div>
 
 <h2>An agent needs a GPU a fraction of the time</h2>
@@ -380,6 +380,56 @@ which is why the TTS speedups are so large.
 a median wait of 2 minutes (5.8 minutes at the 95th percentile). Hatched bars are the graders, which
 lease the same GPU. No agent used more than 24 of its 30 GPU-minutes.</figcaption>
 </figure>
+
+<h2>Holding a GPU vs. sharing it, with real agents</h2>
+
+<p>
+To see what sharing buys with real agents on real work, we ran the Qwen3.5-2B serving task twice with
+the same setup: eight agents (four Claude Code, four Codex) on <strong>two</strong> H200s, each with 4 CPUs,
+5 hours and a budget of 1 GPU-hour. The only difference was how the agents were told to use the GPUs.
+Under <em>hold</em>, each agent asked for one GPU at the start and kept it for its session, the way a
+dedicated-GPU setup works. Under <em>share</em>, each agent submitted short GPU jobs through GPUCoord.
+</p>
+
+<figure>
+<img src="timeline-q8-hold.png" alt="Timeline: eight agents holding GPUs for their sessions on two H200s" style="width:100%;border:1px solid var(--line);border-radius:10px" />
+<img src="timeline-q8-share.png" alt="Timeline: eight agents sharing two H200s through short jobs" style="width:100%;border:1px solid var(--line);border-radius:10px;margin-top:10px" />
+<figcaption>Top, <em>hold</em>: the first agents to ask keep both GPUs for 24–46 minutes each (light bars:
+held, no job running); the four Claude Code agents wait 52–73 minutes before they touch a GPU. Bottom,
+<em>share</em>: every agent gets its first GPU within 1.5 minutes, and the GPUs are free whenever no one
+is running a job.</figcaption>
+</figure>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>Hold</th><th>Share (GPUCoord jobs)</th></tr></thead>
+  <tbody>
+    <tr><td>Wait for an agent's first GPU, median (max)</td><td>49 min (73 min)</td><td class="hl">0.4 min (1.5 min)</td></tr>
+    <tr><td>Held GPU time with no job running</td><td>57%</td><td class="hl">0%</td></tr>
+    <tr><td>GPU-minutes occupied / used by jobs</td><td>162 / 72</td><td class="hl">78 / 78</td></tr>
+    <tr><td>Claude Code: time to finish · speedup</td><td>73–85 min · 8.3–14.5×</td><td class="hl">16–22 min · 15.6–17.8×</td></tr>
+    <tr><td>Codex: time to finish · speedup</td><td>25–86 min · 19.6–21.0×</td><td>40–110 min · 9.0–22.4× (one failed the MATH500 gate)</td></tr>
+    <tr><td>Passed grading</td><td>8 / 8</td><td>7 / 8</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>
+Holding wastes the GPU and, worse, the agents' time. The two Codex agents that asked first kept both
+GPUs while they read and edited, running a job less than half the time they held one. The Claude Code
+agents finished their CPU-side work, then sat in the queue for about an hour and got only 3–8 minutes on a
+GPU before submitting, which shows in their lower speedups. With sharing, the same work took a quarter of
+the wall-clock time per Claude Code agent and half the GPU occupancy for the whole run, and the GPUs were
+idle and available 64% of the time for anyone else. The run still lasted 108 minutes because one Codex
+agent kept iterating alone for its last hour (and its fastest engine then failed the accuracy gate).
+</p>
+<p>
+Does sharing cost the agents anything? As a baseline we also gave one Claude Code and one Codex agent two
+GPUs to themselves, with the same task and budget. They reached 15.5× and 8.6×, no better than the shared
+agents. With eight agents per run and one per baseline arm, these are small samples, and agents vary a
+lot from run to run, but none of the runs suggests that waiting a minute or two for a GPU makes an
+agent's result worse; waiting an hour for one does.
+</p>
 
 <h2>How GPUCoord compares</h2>
 

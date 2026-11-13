@@ -189,3 +189,23 @@ The live monitor (`python -m gpucoord.monitor RUN_DIR`) during the run, 9 minute
   up to 300 s were cut, and a verifier queued behind another user's job gave up after ~9 min instead of its
   4 h. Fix: waiting API calls send their headers within 5 s and a space every 5 s until the JSON body
   (`gpucoord/api.py`, `tests/test_api_keepalive.py`); through the real sidecar a 37 s queue wait now succeeds.
+
+## E4: holding vs sharing two GPUs, and a dedicated baseline (Qwen3.5-2B serving)
+
+8 agents (4 Claude Code, 4 Codex) on serve-qwen35-2b, GPUs 6 and 7, 4 CPUs, 5 h, 1 GPU-hour budget each.
+`share`: the default playbook (short jobs, leases ≤ 30 min). `hold`: the `hold` playbook (one lease per
+session, leases ≤ 1 h). `dedicated`: 1 Claude Code + 1 Codex agent alone on GPUs 2 and 3, share playbook.
+
+| | hold | share |
+|---|---|---|
+| first-GPU wait, median (max) | 49 min (73) | 0.4 min (1.5) |
+| held GPU time with no job | 57% | 0% |
+| GPU-min occupied / running jobs | 162 / 72 | 78 / 78 |
+| run length | 86 min | 108 min (one Codex agent alone for its last hour) |
+| Claude Code: agent time, reward | 73–85 min, 8.3–14.5 | 16–22 min, 15.6–17.8 |
+| Codex: agent time, reward | 25–86 min, 19.6–21.0 | 40–110 min, 9.0–22.4 (one failed the MATH500 gate) |
+| passed | 8/8 | 7/8 |
+
+Dedicated: Claude Code 15.5 (12.6 min), Codex 8.6 (159 min). Under hold, the first two Codex agents kept both
+GPUs for 24–46 min each, running jobs < 50% of it; the Claude Code agents waited 52–73 min, then used 3–8
+GPU-minutes. Timelines: `blog/timeline-q8-hold.png`, `blog/timeline-q8-share.png`. No login tokens in the outputs.
