@@ -1,0 +1,34 @@
+# Rented GPUs for harbor_demo.py --backends (the E5 runs): RunPod and Vast.ai, 2 slots each, RTX 4090.
+# Image: the CUDA kernel tasks' own base (Ubuntu 24.04, CUDA 12.8 devel), so binaries an agent builds in its
+# sandbox run on the machine. Keys are read from the files named here; set spend_limit_usd to your budget.
+backends:
+  runpod:
+    provider: runpod
+    api_key_file: ~/.gpucoord/runpod_key
+    gpu_type: ["NVIDIA GeForce RTX 4090", "NVIDIA RTX 6000 Ada Generation", "NVIDIA L40S", "NVIDIA L4"]
+    gpu_name: NVIDIA GeForce RTX 4090
+    compute_cap: "8.9"
+    memory_gib: 24
+    cloud_type: [SECURE, COMMUNITY]
+    env: {NVIDIA_DISABLE_REQUIRE: "1"}   # CUDA 12.8 image on 12.4+ drivers (minor-version compatibility)
+    slots: 2
+    image: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    disk_gb: 40
+    keep_warm: 10m
+    boot_timeout: 6m
+    spend_limit_usd: 1.5
+  vast:
+    provider: vast
+    api_key_file: ~/.gpucoord/vast_api
+    gpu_type: RTX 4090
+    gpu_name: NVIDIA GeForce RTX 4090
+    compute_cap: "8.9"
+    memory_gib: 24
+    min_cuda: "12.8"
+    start_sshd: true
+    slots: 2
+    image: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    disk_gb: 40
+    keep_warm: 10m
+    boot_timeout: 6m
+    spend_limit_usd: 1.5

@@ -209,3 +209,45 @@ session, leases ≤ 1 h). `dedicated`: 1 Claude Code + 1 Codex agent alone on GP
 Dedicated: Claude Code 15.5 (12.6 min), Codex 8.6 (159 min). Under hold, the first two Codex agents kept both
 GPUs for 24–46 min each, running jobs < 50% of it; the Claude Code agents waited 52–73 min, then used 3–8
 GPU-minutes. Timelines: `blog/timeline-q8-hold.png`, `blog/timeline-q8-share.png`. No login tokens in the outputs.
+
+## E5: real coding agents on rented GPUs (RunPod + Vast.ai)
+
+Pool: local GPU 7 plus 2 RunPod and 2 Vast.ai slots (RTX 4090, image `nvidia/cuda:12.8.1-devel-ubuntu24.04`,
+config `cloud-backends.yaml`). Agents (Claude Code claude-sonnet-5-5, Codex gpt-6.1-sol) may use only the rented
+slots (`--agent-backends runpod,vast`); the graders lease local GPU 7. MLE-Bench CUDA kernel tasks, binary reward.
+
+| run | tasks (Claude Code; Codex) | solved | agent jobs on rented GPUs | machines rented / warm reuses | wall time |
+|---|---|---|---|---|---|
+| 2 | topk-indices, radix-partition; histogram-atomics, blockwise-softmax | 3 / 4 | 8 | 5 / 3 | 12 min |
+| 3 | fp8-cast-pack, warp-scan-segmented; linear-recurrence, relu2-aggregation | 4 / 4 | 20 | 4 / 13 | 15 min |
+
+* Machines were reachable 32–123 s after the grant (RunPod 32–50 s; Vast.ai 51–122 s).
+* Radix-partition (run 2): its first machine (Vast.ai) never came up; the job sat in "starting" until the
+  lease expired. The agent resubmitted, reached 134x on the 4090, and missed the bar on the H200 grader by a hair
+  (69.0x vs 70x): tuned for different hardware. Since then a machine that fails or times out
+  (`boot_timeout`) puts a submitted job back in the queue (`J.. requeued`), and the lease clock starts when the
+  machine is up (`L..: clock starts 47s later`), so boot time is not charged to the agent.
+* Two agent jobs in run 3 exited 127: one ran a binary it had not built yet, one called `nsys` (not in the image).
+* Cloud spend for all live testing after the $5 cap (preflights, a stopped first run, runs 2 and 3), from the
+  providers' balances: RunPod $1.07, Vast.ai $0.54. No machines left; agents' logins never reached a machine.
+
+Found and fixed on the way (each first seen with real agents or real providers):
+* RunPod's API rate limit (HTTP 429) when four agents start jobs at once: machine addresses are cached and asked
+  again only when a connection fails; 429s back off.
+* `--snapshot` jobs saw the image's `/app`: the working directory is now archived from the live sandbox at
+  submit time (a `docker commit` leaves out volumes).
+* Binaries built in the sandbox (Ubuntu 24.04) failed on Ubuntu 22.04 machine images: use the task's base image.
+  RunPod needs an sshd start command for non-RunPod images; Vast.ai's own ssh setup fails on Ubuntu 24.04 CUDA
+  images (`start_sshd: true` installs and starts sshd). SSH sessions miss the image's ENV (PATH to nvcc): jobs
+  load it from the container's main process.
+* `gpurun gpus` listed the local H200 (graders only) to agents that may only use 4090s: it now lists the GPUs the
+  asking agent may use, with the backend's declared `compute_cap` before any machine has booted.
+* The agent's environment (sent by gpurun) carries its Claude / Codex tokens: variables that look like
+  credentials are not sent to rented machines (`pass_env` to allow one).
+* After a restart, the orphan sweep could terminate a machine the coordinator was just creating; a stopped
+  coordinator left warm machines rented. Now: the sweep waits, and on stop (SIGTERM too) machines not running a
+  job are given back.
+* Vast.ai: an offer can be rented by someone else between search and rent: the next offer is tried.
+
+![run 2](results/e5/timeline-run2.png)
+![run 3](results/e5/timeline-run3.png)

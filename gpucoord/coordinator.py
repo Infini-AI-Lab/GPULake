@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import datetime as dt
 import hashlib
 import json
@@ -13,8 +14,8 @@ from dataclasses import dataclass
 
 from .config import parse_duration
 from .inventory import resolve
-from .policy import Policy, usage
-from .runner import GONE, RunnerError, Sandbox
+from .policy import Decision, Policy, usage
+from .runner import MachineUnavailable, GONE, RunnerError, Sandbox
 
 log = logging.getLogger("gpucoord")
 
@@ -106,6 +107,7 @@ class Coordinator:
         self.detached_at: dict[int, float] = {}   # job id -> when it last had no follower
         self._sb_cache: dict[str, tuple[float, Sandbox | None]] = {}
         self._specs: dict[int, dict] = {}         # queued submitted job -> env (memory only: may hold secrets)
+        self._requeues: dict[int, int] = {}       # submitted job -> times its machine was unavailable
         self._last_liveness = 0.0
         self.sample_every = parse_duration(cfg["server"].get("sample_every", "5s"))
         self.sample_keep = parse_duration(cfg["server"].get("sample_keep", "3d"))
@@ -421,7 +423,7 @@ class Coordinator:
             if n > cap:
                 self.end_lease(l, "cancelled", f"the pool now has only {cap} GPU(s) on one machine")
                 continue
-            pick = self._fit(free, n)
+            pick = self._fit(free, n, l)
             if shadow is None:
                 if pick:
                     self._grant(l, pick, now)
@@ -442,8 +444,15 @@ class Coordinator:
     def _group(self, uuid: str) -> str:
         return self.runner.group(uuid) if hasattr(self.runner, "group") else "local"
 
-    def _fit(self, free: list[str], n: int) -> list[str] | None:
-        """The first n free GPUs (pool order) that one lease may combine, i.e. on one backend; None if none fit."""
+    def _fit(self, free: list[str], n: int, l: dict | None = None) -> list[str] | None:
+        """n free GPUs that one lease may combine, i.e. on one backend the lease's agent may use; None if none fit.
+        Pool order, except that a backend may rank its GPUs for the lease (a rented machine still warm for this
+        agent first; one warm for another agent last, so it is not given up needlessly)."""
+        allowed = self.policy.agent_limits(l["user"], l["agent"]).backends if l else None
+        if allowed is not None:
+            free = [u for u in free if self._group(u) in allowed]
+        if l and hasattr(self.runner, "preference"):
+            free = sorted(free, key=lambda u: self.runner.preference(l, u))   # stable: pool order within a rank
         by: dict[str, list[str]] = {}
         for u in free:
             g = by.setdefault(self._group(u), [])
@@ -771,15 +780,30 @@ class Coordinator:
         return v
 
     async def _start_job(self, l: dict, jid: int, sb: Sandbox, argv, cwd, env, user, snapshot: bool,
-                         pretaken: bool = False) -> bool:
-        """Start job jid (state 'starting') on lease l. False if the runner could not start it."""
+                         pretaken: bool = False, requeue: bool = False) -> bool | str:
+        """Start job jid (state 'starting') on lease l. False if the runner could not start it; "requeue" (only
+        when requeue=True) if the machine behind the lease's GPUs could not be had, so the job can wait for others."""
         try:
             kw = {"pretaken": True} if pretaken else {}
             name = await self.runner.start(jid, l["id"], l["gpu_uuids"], sb, argv, cwd, env, user,
                                            snapshot=snapshot, **kw)
+        except MachineUnavailable as e:
+            if requeue:
+                return "requeue"
+            self.store.update_job(jid, state="failed", ended=self.clock(),
+                                  error=(f"{e} -- the machine behind this lease's GPUs is unavailable: release the "
+                                         f"lease and request again (other GPUs will be tried)")[-2000:])
+            return False
         except RunnerError as e:
             self.store.update_job(jid, state="failed", ended=self.clock(), error=str(e)[-2000:])
             return False
+        wait = self.runner.boot_wait(jid) if hasattr(self.runner, "boot_wait") else 0.0
+        if wait > 1:   # the lease clock (and its charge) starts when its machine is up, not at the grant
+            cur = self.store.lease(l["id"])
+            if cur["granted"] is not None and not self.store.jobs("lease_id=? AND id<>? AND started IS NOT NULL",
+                                                                   l["id"], jid):
+                self.store.update_lease(l["id"], granted=cur["granted"] + wait, expires=cur["expires"] + wait)
+                log.info("L%d: clock starts %.0fs later (its machine was starting)", l["id"], wait)
         self.store.update_job(jid, state="running", container=name,
                               snapshot_s=getattr(self.runner, "snapshot_s", {}).get(jid))
         self.detached_at[jid] = self.clock()
@@ -823,7 +847,10 @@ class Coordinator:
         self._specs[jid] = {"env": env, "user": user}
         if snapshot and hasattr(self.runner, "presnapshot"):
             try:
-                await self.runner.presnapshot(jid, sb)
+                if "cwd" in inspect.signature(self.runner.presnapshot).parameters:
+                    await self.runner.presnapshot(jid, sb, cwd=cwd)
+                else:
+                    await self.runner.presnapshot(jid, sb)
             except RunnerError as e:
                 self._specs.pop(jid, None)
                 self.store.update_job(jid, state="failed", ended=self.clock(), error=str(e)[-2000:])
@@ -867,7 +894,22 @@ class Coordinator:
         self.store.update_job(jid, state="starting", started=now)
         self.store.update_lease(lid, last_active=now)
         ok = await self._start_job(self.store.lease(lid), jid, sb, j["argv"], j["cwd"], env, user,
-                                   bool(j["snapshot"]), pretaken=bool(j["snapshot"]))
+                                   bool(j["snapshot"]), pretaken=bool(j["snapshot"]),
+                                   requeue=self._requeues.get(jid, 0) < 3)
+        if ok == "requeue":   # its machine could not be had: back in the queue, in its old place, for other GPUs
+            self._requeues[jid] = self._requeues.get(jid, 0) + 1
+            l = self.store.lease(lid)
+            if l["state"] == "granted":   # (first: ending a lease cancels the jobs still queued on it)
+                self.end_lease(l, "released", f"J{jid}: its machine is unavailable; the job waits for other GPUs")
+            self._specs[jid] = spec
+            self.store.update_job(jid, state="queued", started=None)
+            p = Principal(l["user"], l["agent"], "", l["sandbox"])
+            nl = self._insert_lease(p, l["gpus"], Decision(True, hours=l["hours"]), l["purpose"], autorun_job=jid)
+            self.store.update_lease(nl, queued_at=l["queued_at"] or l["created"])
+            self.store.update_job(jid, lease_id=nl)
+            log.info("J%d requeued as L%d (attempt %d)", jid, nl, self._requeues[jid] + 1)
+            self.schedule()
+            return
         if not ok:
             l = self.store.lease(lid)
             if l["state"] == "granted":
@@ -1136,17 +1178,25 @@ class Coordinator:
                                   and self._allocatable(r["uuid"], now, lingering)]),
                 "queued_requests": len(self.store.leases("state='queued'"))}
 
-    def gpu_models(self) -> list[dict]:
-        """The pool's GPU models, with the compile flags an agent needs to build for them in its GPU-less
-        sandbox (where nvcc -arch=native silently falls back to a default architecture)."""
+    def gpu_models(self, p: Principal | None = None) -> list[dict]:
+        """The pool's GPU models (those the agent's leases may use), with the compile flags an agent needs to
+        build for them in its GPU-less sandbox (where nvcc -arch=native silently falls back to a default
+        architecture)."""
+        allowed = self.policy.agent_limits(p.user, p.agent).backends if p else None
         groups: dict[tuple, dict] = {}
         for r in self.pool():
             g = self.gpus.get(r["uuid"])
             if r["state"] != "active" or g is None:
                 continue
-            m = groups.setdefault((g.name, g.compute_cap, g.mem_total_mib), {
+            backend = self._group(r["uuid"])
+            if allowed is not None and backend not in allowed:
+                continue
+            m = groups.setdefault((g.name, g.compute_cap, g.mem_total_mib, backend), {
                 "name": g.name, "count": 0, "compute_capability": g.compute_cap or None,
-                "memory_gib": round(g.mem_total_mib / 1024, 1), "max_sm_clock_mhz": g.max_sm_clock_mhz or None})
+                "memory_gib": round(g.mem_total_mib / 1024, 1) or None, "max_sm_clock_mhz": g.max_sm_clock_mhz or None})
+            if backend != "local":
+                m["where"] = (f"rented on demand ({backend}): a job there runs in image "
+                              f"{self.runner.image_of(backend)}, with your working directory copied over")
             m["count"] += 1
             if g.compute_cap and "." in g.compute_cap:
                 major, minor = g.compute_cap.split(".", 1)
@@ -1156,9 +1206,10 @@ class Coordinator:
                 m["torch_cuda_arch_list"] = g.compute_cap
         return list(groups.values())
 
-    def gpu_info(self) -> dict:
-        models = self.gpu_models()
-        out = {"gpus": models, "cuda_driver": getattr(self.inv, "cuda_driver", "") or None,
+    def gpu_info(self, p: Principal | None = None) -> dict:
+        models = self.gpu_models(p)
+        local_only = all("where" not in m for m in models)
+        out = {"gpus": models, "cuda_driver": (getattr(self.inv, "cuda_driver", "") or None) if local_only else None,
                "server": self.pool_summary()}
         archs = sorted({m["nvcc_arch"] for m in models if m.get("nvcc_arch")})
         if archs:
@@ -1187,7 +1238,7 @@ class Coordinator:
                 "job_defaults": {"snapshot": snap},
                 "leases": [self.lease_view(l) for l in mine[-10:]],
                 "jobs": [self.job_view(j) for j in jobs[-10:]],
-                "server": self.pool_summary(), "gpu_models": self.gpu_models(), "budgets": self.budgets(p),
+                "server": self.pool_summary(), "gpu_models": self.gpu_models(p), "budgets": self.budgets(p),
                 "limits": {"max_gpus_per_lease": lim.max_gpus_per_lease,
                            "max_hours_per_lease": lim.max_hours_per_lease,
                            "max_concurrent_gpus": lim.max_concurrent_gpus,

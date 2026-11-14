@@ -497,7 +497,7 @@ function renderGpus() {
     }
     return `<div class="card gpu" style="--accent:${accent}">
       <div class="gauge">${ring(util, a ? color(a) : "var(--util)")}<div class="val"><div class="num">${util == null ? "–" : util + "%"}</div><div class="lbl">utilization</div></div></div>
-      <div style="min-width:0"><div class="top"><span class="gname">GPU ${g.idx}${g.name ? " · " + esc(g.name) : ""}</span></div>
+      <div style="min-width:0"><div class="top"><span class="gname">${esc(g.label || "GPU " + g.idx)}${g.name ? " · " + esc(g.name) : ""}</span></div>
         ${holderHtml}${detail}${spark(g)}
         <div class="facts" style="justify-content:space-between;margin-top:0"><span>10 min ago</span><span>now</span></div></div></div>`;
   }).join("");
@@ -608,7 +608,7 @@ function drawTimeline() {
   };
   rows.forEach(r => {
     if (r.kind === "gpu") {
-      const t = el("text", {x: 4, y: r.y + r.h / 2 + 4, class: "lane-label", "font-weight": 600}, svg); t.textContent = `GPU ${r.g.idx}`;
+      const t = el("text", {x: 4, y: r.y + r.h / 2 + 4, class: "lane-label", "font-weight": 600}, svg); t.textContent = r.g.label || `GPU ${r.g.idx}`;
       D.leases.filter(l => l.granted != null && l.gpus.includes(r.g.idx)).forEach(l => leaseBars(l, byAgent[l.agent], r.y + 2, r.h - 4));
     } else if (r.kind === "util") {
       const t = el("text", {x: 4, y: r.y + r.h / 2 + 4}, svg); t.textContent = "utilization";

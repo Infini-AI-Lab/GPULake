@@ -36,6 +36,7 @@ class Limits:
     max_extensions: int | None = None
     priority: float = 0
     budgets: list[Budget] = field(default_factory=list)
+    backends: list[str] | None = None   # GPU backends this agent's leases may use ("local", "runpod", ...); None: any
 
     @classmethod
     def from_dict(cls, d: dict) -> "Limits":
@@ -47,6 +48,7 @@ class Limits:
             max_extensions=d.get("max_extensions"),
             priority=d.get("priority", 0) or 0,
             budgets=[Budget(float(b["gpu_hours"]), parse_duration(b["window"])) for b in d.get("budgets", [])],
+            backends=list(d["backends"]) if d.get("backends") else None,
         )
 
 

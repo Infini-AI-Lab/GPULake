@@ -210,16 +210,18 @@ async def test_remote_job_end_to_end(tmp_path):
         sb = await local.inspect(name)
         l = lease(7, ["sim:0"])
         b.lease_granted(l)
-        job = await b.start(1, 7, ["sim:0"], sb, ["sh", "-c", "cat in.txt; echo $SECRET; echo out > made.txt; "
-                                                              "echo more >> sub/keep.txt; exit 3"],
-                            "/app", {"SECRET": "s3", "PATH": "/nonsense"}, "")
+        job = await b.start(1, 7, ["sim:0"], sb,
+                            ["sh", "-c", "cat in.txt; echo $MY_SETTING; echo T=$CLAUDE_CODE_OAUTH_TOKEN; "
+                                         "echo K=$OPENAI_API_KEY; echo out > made.txt; echo more >> sub/keep.txt; exit 3"],
+                            "/app", {"MY_SETTING": "s3", "PATH": "/nonsense", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-x",
+                                     "OPENAI_API_KEY": "sk-y"}, "")
         assert job == "sim/j1"
         for _ in range(100):
             if 1 in exits:
                 break
             await asyncio.sleep(0.2)
         assert exits[1] == (3, None)
-        assert open(b.log_path(1)).read() == "hello\ns3\n"
+        assert open(b.log_path(1)).read() == "hello\ns3\nT=\nK=\n"   # logins never reach a rented machine
         out = subprocess.run(["docker", "exec", name, "sh", "-c", "cat /app/made.txt /app/sub/keep.txt"],
                              capture_output=True, text=True).stdout
         assert out == "out\nx\nmore\n"                 # created and changed files came back
@@ -253,3 +255,132 @@ async def test_remote_job_end_to_end(tmp_path):
         if b:
             for m in list(b.machines):
                 subprocess.run(["docker", "rm", "-f", m], capture_output=True)
+
+
+def test_remote_env_drops_logins_and_host_paths():
+    env = {"MY_SETTING": "1", "CLAUDE_CODE_OAUTH_TOKEN": "x", "ANTHROPIC_API_KEY": "x", "OPENAI_API_KEY": "x",
+           "CODEX_HOME": "x", "GPU_COORD_TOKEN": "x", "HF_TOKEN": "x", "AWS_SECRET_ACCESS_KEY": "x", "PATH": "/x",
+           "TASK_TIME_LIMIT_S": "60", "GITHUB_TOKEN": "x"}
+    assert remote.remote_env(env) == {"MY_SETTING": "1", "TASK_TIME_LIMIT_S": "60"}
+    assert remote.remote_env(env, allow=["HF_TOKEN"])["HF_TOKEN"] == "x"
+
+
+async def test_backends_allowed_per_agent_and_warm_machines_preferred(tmp_path):
+    from gpucoord.coordinator import Principal
+    P = lambda a: Principal("u", a, "t-" + a, None)  # noqa: E731
+    p = FakeProvider()
+    c = coordinator(tmp_path, [backend(tmp_path, p)])
+    c.policy.cfg["agents"] = {"u/cloud*": {"backends": ["cloud"]}, "u/*.verify": {"backends": ["local"]}}
+    a = c.request(P("cloud-a"), 1, 1)            # local GPUs are free, but this agent may only use the cloud
+    assert a["gpu_uuids"] == ["cloud:0"]
+    v = c.request(P("x.verify"), 1, 1)
+    assert v["gpu_uuids"] == ["GPU-fake-0"]
+    await asyncio.sleep(0.05)
+    c.release(P("cloud-a"), a["lease_id"])       # cloud:0 now holds a's warm machine
+    bb = c.request(P("cloud-b"), 1, 1)           # another agent: takes cloud:1, leaving a's machine alone
+    assert bb["gpu_uuids"] == ["cloud:1"]
+    c.release(P("cloud-b"), bb["lease_id"])
+    a2 = c.request(P("cloud-a"), 1, 1)           # a comes back: its own warm machine
+    assert a2["gpu_uuids"] == ["cloud:0"]
+    await asyncio.sleep(0.05)
+    assert p.n == 2 and p.terminated == []
+
+
+async def test_orphan_sweep_spares_a_machine_being_created(tmp_path):
+    """After a restart the sweep terminates machines the coordinator doesn't know, never one it is creating."""
+    gate = asyncio.Event()
+
+    class P(FakeProvider):
+        async def create(self, *a):
+            mid, cost = await super().create(*a)
+            await gate.wait()            # created on the provider, not recorded yet
+            return mid, cost
+
+        async def list(self, prefix):
+            return [f"m{i}" for i in range(1, self.n + 1) if f"m{i}" not in self.terminated] + ["stray"]
+    p = P()
+    b = backend(tmp_path, p)
+    b.lease_granted(lease(1, ["cloud:0"]))
+    await asyncio.sleep(0)
+    await b.tick()                       # a machine is being created: no sweep yet
+    assert p.terminated == []
+    gate.set()
+    await settle(b)
+    b._last_tick = 0
+    await b.tick()
+    await asyncio.sleep(0)
+    assert p.terminated == ["stray"] and "m1" in b.machines
+
+
+@needs_docker
+async def test_remote_snapshot_is_the_live_directory_at_submit_time(tmp_path):
+    from gpucoord.backends import Backends
+    from gpucoord.runner import DockerRunner
+    name = f"gctest-sb2-{os.getpid()}"
+    vol = f"gctest-vol-{os.getpid()}"
+    subprocess.run(["docker", "run", "-d", "--name", name, "-v", f"{vol}:/app", "--entrypoint", "sleep", IMG,
+                    "infinity"], check=True, capture_output=True)
+    exits, b = {}, None
+    try:
+        subprocess.run(["docker", "exec", name, "sh", "-c", "echo v1 > /app/a.txt"], check=True)   # on a volume
+        local = DockerRunner({}, str(tmp_path), on_exit=lambda *a: None, instance=f"gctest{os.getpid()}")
+        b = remote.PodBackend("sim", {"provider": "docker", "slots": 1, "image": IMG, "keep_warm": 0},
+                              1000, str(tmp_path), str(tmp_path), f"gctest{os.getpid()}",
+                              on_exit=lambda j, code, err: exits.__setitem__(j, (code, err)), local=local)
+        be = Backends(None, local, [b])
+        sb = await local.inspect(name)
+        await be.presnapshot(5, sb, cwd="/app")                    # submit time
+        subprocess.run(["docker", "exec", name, "sh", "-c", "echo v2 > /app/a.txt"], check=True)   # agent keeps editing
+        b.lease_granted(lease(9, ["sim:0"]))
+        await b.start(5, 9, ["sim:0"], sb, ["cat", "a.txt"], "/app", {}, "", snapshot=True, pretaken=True)
+        for _ in range(100):
+            if 5 in exits:
+                break
+            await asyncio.sleep(0.2)
+        assert exits[5] == (0, None) and open(b.log_path(5)).read() == "v1\n"
+        b.lease_ended(lease(9, ["sim:0"]))
+        await asyncio.sleep(2)
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        subprocess.run(["docker", "volume", "rm", "-f", vol], capture_output=True)
+        if b:
+            for m in list(b.machines):
+                subprocess.run(["docker", "rm", "-f", m], capture_output=True)
+
+
+async def test_submitted_job_requeued_when_its_machine_fails(tmp_path):
+    """A rented machine that fails to start does not fail the job: it waits in the queue, in its place."""
+    from gpucoord.coordinator import Principal
+    from gpucoord.runner import FakeRunner
+    p = FakeProvider(fail="no RTX 4090 available")
+    cloud = backend(tmp_path, p)
+    c = coordinator(tmp_path, [cloud])
+    local = FakeRunner(on_exit=c.on_job_exit)
+    local.sandboxes["sb1"] = Sandbox("sb1id", "sb1", "img", "/app", "", [], mounts=["/app"])
+    c.runner.local = local
+    c.policy.cfg["agents"] = {"u/*": {"backends": ["cloud"]}}
+    a = Principal("u", "a", "t-a", "sb1")
+    v = c.submit(a, 1, 0.5, ["python", "bench.py"])
+    v = await v
+    jid = int(v["job_id"][1:])
+    for _ in range(50):
+        await asyncio.sleep(0.02)
+    j = c.store.job(jid)
+    assert j["state"] == "queued" and c._requeues[jid] == 1
+    old = [l for l in c.store.leases("agent='a'") if l["state"] != "queued"]
+    assert old and old[0]["end_reason"].startswith(f"J{jid}: its machine is unavailable")
+    new = c.store.lease(j["lease_id"])
+    assert new["state"] == "queued" and new["autorun_job"] == jid      # the cloud backend is cooling down
+    assert not cloud.allocatable()
+
+
+async def test_shutdown_gives_back_machines_without_jobs(tmp_path):
+    p = FakeProvider()
+    b = backend(tmp_path, p)
+    b.lease_granted(lease(1, ["cloud:0"]))
+    b.lease_granted(lease(2, ["cloud:1"], agent="a2"))
+    await settle(b)
+    b.lease_ended(lease(1, ["cloud:0"]))
+    b.jobs[7] = remote.RJob(7, "m2", 2, "/app", "sb", "")     # m2 runs a job: kept for a restarted coordinator
+    await b.shutdown()
+    assert p.terminated == ["m1"] and list(b.machines) == ["m2"]

@@ -47,6 +47,11 @@ class RunnerError(Exception):
     pass
 
 
+class MachineUnavailable(RunnerError):
+    """The GPUs exist, but the machine behind them could not be had (a rented machine failed to start or is gone).
+    A submitted job goes back to the queue rather than failing."""
+
+
 @dataclass
 class Sandbox:
     id: str

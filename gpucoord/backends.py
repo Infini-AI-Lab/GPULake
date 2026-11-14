@@ -14,6 +14,8 @@ GPUs of two backends (group()).
 """
 from __future__ import annotations
 
+import os
+
 from .remote import PodBackend
 
 
@@ -47,6 +49,13 @@ class Backends:
         r = self._by_gpu(uuid)
         return r.name if r else "local"
 
+    def preference(self, l: dict, uuid: str) -> int:
+        r = self._by_gpu(uuid)
+        return r.preference(l, uuid) if r else 1
+
+    def image_of(self, backend: str) -> str:
+        return next((r.image for r in self.remotes if r.name == backend), "")
+
     def allocatable(self, uuid: str) -> bool:
         r = self._by_gpu(uuid)
         return r.allocatable() if r else True
@@ -76,11 +85,20 @@ class Backends:
     async def attribute(self, pids):
         return await self.local.attribute(pids)
 
-    async def presnapshot(self, job_id, sb):
-        await self.local.presnapshot(job_id, sb)   # remote jobs copy their files from this snapshot
+    async def presnapshot(self, job_id, sb, cwd=None):
+        """Submit-time snapshot. Where the job will run is not known yet: take the local snapshot, and, with remote
+        backends, also the working directory as a tar file (what a remote job copies to its machine)."""
+        await self.local.presnapshot(job_id, sb)
+        if self.remotes and cwd:
+            await self.remotes[0].tar_cwd(sb, cwd, self.remotes[0].snap_path(job_id))
 
     async def drop_snapshot(self, job_id):
         await self.local.drop_snapshot(job_id)
+        for r in self.remotes[:1]:
+            try:
+                os.unlink(r.snap_path(job_id))
+            except OSError:
+                pass
 
     async def prune_snapshots(self, keep=()):
         await self.local.prune_snapshots(keep)
@@ -101,6 +119,13 @@ class Backends:
 
     def following(self, job_id):
         return self.local.following(job_id) or any(r.following(job_id) for r in self.remotes)
+
+    def boot_wait(self, job_id) -> float:
+        return sum(r.boot_wait.pop(job_id, 0.0) for r in self.remotes)
+
+    async def shutdown(self):
+        for r in self.remotes:
+            await r.shutdown()
 
     def job_note(self, job_id) -> str | None:
         for r in self.remotes:

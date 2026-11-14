@@ -22,13 +22,14 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import time
 from dataclasses import asdict, dataclass, field
 
 from .config import parse_duration
 from .inventory import GpuInfo
-from .runner import DROP_ENV, RunnerError, Sandbox, sh
+from .runner import DROP_ENV, MachineUnavailable, RunnerError, Sandbox, sh
 
 log = logging.getLogger("gpucoord.remote")
 
@@ -36,9 +37,33 @@ WORK = "/gpucoord"   # job scripts, logs and exit codes on a machine
 # Environment the sandbox has that would break the machine's own toolchain.
 REMOTE_DROP_ENV = DROP_ENV | {"PATH", "LD_LIBRARY_PATH", "HOME", "CUDA_HOME", "CUDA_PATH", "VIRTUAL_ENV",
                               "CONDA_PREFIX", "PYTHONHOME", "NVIDIA_DRIVER_CAPABILITIES", "LIBRARY_PATH"}
+# A job's environment comes from the agent's process (gpurun sends it), which holds the agent's own logins
+# (Claude / Codex tokens, API keys). Those must not reach a machine rented from someone else.
+SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSW|CREDENTIAL|AUTH|COOKIE|SESSION|^CLAUDE|^ANTHROPIC|^OPENAI|"
+                         r"^CODEX|^GEMINI|^GOOGLE_APPLICATION|^AWS_|^AZURE_|^HF_|^HUGGING", re.I)
+
+
+def remote_env(env: dict, allow=()) -> dict:
+    """The part of a job's environment that may be sent to a rented machine."""
+    return {k: v for k, v in env.items() if k in allow or (k not in REMOTE_DROP_ENV and not SECRET_NAME.search(k)
+                                                           and k.isidentifier() and "\n" not in v)}
+
+
+# An SSH session does not get the environment the image declares (Dockerfile ENV: PATH to nvcc, CUDA_HOME, ...);
+# the container's main process has it.
+IMAGE_ENV = ("if [ -r /proc/1/environ ]; then tr '\\0' '\\n' < /proc/1/environ | while IFS= read -r kv; do\n"
+             "  case \"$kv\" in PATH=*|LD_LIBRARY_PATH=*|LIBRARY_PATH=*|CUDA_HOME=*|CUDA_PATH=*|CUDA_VERSION=*|"
+             "NVIDIA_*|CONDA_*|VIRTUAL_ENV=*|PYTHONPATH=*|LANG=*|LC_ALL=*) printf 'export %s\\n' \"$(printf %s \"$kv\" | "
+             "sed \"s/=\\(.*\\)/='\\1'/\")\";; esac\n"
+             "done > /tmp/.gpucoord-image-env; . /tmp/.gpucoord-image-env; fi\n"
+             "export PATH=\"$PATH:/usr/local/cuda/bin:/usr/local/nvidia/bin\"\n")
 
 
 # ============================================================================ transports
+class _Later(Exception):
+    pass
+
+
 class Transport:
     """Runs shell commands on a machine."""
 
@@ -105,21 +130,34 @@ class _Http:
 
     async def req(self, method: str, url: str, body=None, ok=(200, 201, 202, 204)):
         import aiohttp
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as s:
-            async with s.request(method, url, json=body, headers={"Authorization": f"Bearer {self.key}"}) as r:
-                text = await r.text()
-                if r.status == 404:
-                    return 404, None
-                if r.status in (401, 403):
-                    raise RunnerError(f"{self.cfg['_name']}: the provider refused the API key (HTTP {r.status} on "
-                                      f"{method} {url.split('?')[0]}): it is invalid, or lacks permission to "
-                                      f"{'read' if method == 'GET' else 'create or change'} machines")
-                if r.status not in ok:
-                    raise RunnerError(f"{method} {url.split('?')[0]}: HTTP {r.status}: {text[:500]}")
-                try:
-                    return r.status, json.loads(text) if text else None
-                except ValueError:
-                    return r.status, text
+        for attempt in range(6):
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as s:
+                async with s.request(method, url, json=body, headers={"Authorization": f"Bearer {self.key}"}) as r:
+                    text = await r.text()
+                    if r.status == 429 and attempt < 5:   # rate limited: back off (providers count per minute)
+                        await asyncio.sleep(min(60, 5 * 2 ** attempt))
+                        continue
+                    return self._result(r.status, text, method, url, ok)
+
+    def _result(self, status, text, method, url, ok):
+        if status == 404:
+            return 404, None
+        if status in (401, 403):
+            raise RunnerError(f"{self.cfg['_name']}: the provider refused the API key (HTTP {status} on "
+                              f"{method} {url.split('?')[0]}): it is invalid, or lacks permission to "
+                              f"{'read' if method == 'GET' else 'create or change'} machines")
+        if status not in ok:
+            raise RunnerError(f"{method} {url.split('?')[0]}: HTTP {status}: {text[:500]}")
+        try:
+            return status, json.loads(text) if text else None
+        except ValueError:
+            return status, text
+
+
+SSHD_INSTALL = ("(command -v sshd >/dev/null || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install "
+                "-y -qq openssh-server >/dev/null)) && mkdir -p /root/.ssh /run/sshd && chmod 700 /root/.ssh")
+RUNPOD_SSHD = (SSHD_INSTALL + " && echo \"$PUBLIC_KEY\" >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys"
+               " && /usr/sbin/sshd && sleep infinity")
 
 
 class RunPod(_Http):
@@ -132,12 +170,27 @@ class RunPod(_Http):
     async def create(self, name, gpus, image, pubkey):
         c = self.cfg
         body = {"name": name, "imageName": image, "gpuTypeIds": list(_as_list(c["gpu_type"])), "gpuCount": gpus,
-                "cloudType": c.get("cloud_type", "SECURE"), "containerDiskInGb": int(c.get("disk_gb", 50)),
-                "volumeInGb": 0, "ports": ["22/tcp"], "env": {"PUBLIC_KEY": pubkey}}
+                "containerDiskInGb": int(c.get("disk_gb", 50)),
+                "volumeInGb": 0, "ports": ["22/tcp"], "env": dict(c.get("env") or {}, PUBLIC_KEY=pubkey)}
         if c.get("data_centers"):
             body["dataCenterIds"] = list(_as_list(c["data_centers"]))
-        _, d = await self.req("POST", f"{self.API}/pods", body)
-        return d["id"], float(d.get("costPerHr") or 0)
+        if c.get("min_cuda"):
+            body["allowedCudaVersions"] = [v for v in ("11.8", "12.0", "12.1", "12.2", "12.3", "12.4", "12.5", "12.6",
+                                                       "12.7", "12.8", "12.9", "13.0")   # what the API accepts
+                                           if tuple(map(int, v.split("."))) >= tuple(map(int, str(c["min_cuda"]).split(".")))]
+        if not image.startswith("runpod/"):   # RunPod's own images start sshd with PUBLIC_KEY; others need help
+            body["dockerStartCmd"] = ["bash", "-c", RUNPOD_SSHD]
+        err = None
+        for cloud in _as_list(c.get("cloud_type", "SECURE")):   # e.g. [SECURE, COMMUNITY]: the next when one is out
+            try:
+                _, d = await self.req("POST", f"{self.API}/pods", dict(body, cloudType=cloud))
+                return d["id"], float(d.get("costPerHr") or 0)
+            except RunnerError as e:
+                if "no instances currently available" not in str(e):
+                    raise
+                err = e
+        raise RunnerError(f"RunPod has no {gpus}x {' / '.join(_as_list(c['gpu_type']))} available right now "
+                          f"({' or '.join(_as_list(c.get('cloud_type', 'SECURE')))} cloud)") from err
 
     async def status(self, mid):
         code, d = await self.req("GET", f"{self.API}/pods/{mid}")
@@ -171,6 +224,8 @@ class Vast(_Http):
              "type": "on-demand", "limit": 50}
         if c.get("max_price_per_hour"):
             q["dph_total"] = {"lte": float(c["max_price_per_hour"])}
+        if c.get("min_cuda"):
+            q["cuda_max_good"] = {"gte": float(c["min_cuda"])}
         _, d = await self.req("POST", f"{self.API}/bundles/", q)
         # the cheapest offers are often unreliable hosts or slow links (the image is pulled at start)
         rel, down = float(c.get("min_reliability", 0.97)), float(c.get("min_inet_down_mbps", 200))
@@ -179,12 +234,25 @@ class Vast(_Http):
         if not offers:
             raise RunnerError(f"Vast.ai has no rentable offer of {gpus}x {c['gpu_type']} (reliability >= {rel}, "
                               f"download >= {down:.0f} Mbps) right now")
-        o = offers[0]
-        _, r = await self.req("PUT", f"{self.API}/asks/{o['id']}/",
-                              {"client_id": "me", "image": image, "disk": int(c.get("disk_gb", 50)),
-                               "label": name, "runtype": "ssh", "onstart": "", "env": {}})
+        onstart = ""
+        if c.get("start_sshd"):   # images Vast's own ssh setup does not handle (seen: Ubuntu 24.04 CUDA images)
+            onstart = (SSHD_INSTALL + f" && echo {shlex.quote(pubkey)} >> /root/.ssh/authorized_keys && "
+                       "chmod 600 /root/.ssh/authorized_keys && (pgrep -x sshd >/dev/null || /usr/sbin/sshd)")
+        env = {str(k): str(v) for k, v in (c.get("env") or {}).items()}   # (the CLI's -e KEY=VALUE)
+        r, o = None, None
+        for o in offers[:5]:   # an offer can be rented by someone else between the search and here: try the next
+            try:
+                _, r = await self.req("PUT", f"{self.API}/asks/{o['id']}/",
+                                      {"client_id": "me", "image": image, "disk": int(c.get("disk_gb", 50)),
+                                       "label": name, "runtype": "ssh", "onstart": onstart, "env": env})
+            except RunnerError as e:
+                if "no_such_ask" not in str(e) and "not available" not in str(e):
+                    raise
+                continue
+            if (r or {}).get("success"):
+                break
         if not (r or {}).get("success"):
-            raise RunnerError(f"Vast.ai did not rent offer {o['id']}: {r}")
+            raise RunnerError(f"Vast.ai: none of the {len(offers[:5])} cheapest qualifying offers could be rented ({r})")
         mid = str(r["new_contract"])
         await self.req("POST", f"{self.API}/instances/{mid}/ssh/", {"ssh_key": pubkey})
         return mid, float(o.get("dph_total") or 0)
@@ -315,6 +383,7 @@ class PodBackend:
         self.gpu_static: dict[str, dict] = {}   # slot -> name / memory / compute capability, once seen
         self.util: dict[str, tuple[int, int]] = {}
         self._ready: dict[str, asyncio.Task] = {}  # machine id -> boot task
+        self._transport: dict[str, Transport] = {}  # machine id -> how to reach it (asked again only on failure)
         self._terminating: set[asyncio.Task] = set()
         self._tasks: dict[int, asyncio.Task] = {}
         self._last_tick = 0.0
@@ -323,6 +392,7 @@ class PodBackend:
         self._failed_at = 0.0   # last time a machine failed to start
         self.snapshot_s: dict[int, float] = {}
         self.notes: dict[int, str] = {}
+        self.boot_wait: dict[int, float] = {}   # job id -> seconds its start waited for the machine to come up
         self._load()
 
     # ------------------------------------------------------------------ state
@@ -361,14 +431,26 @@ class PodBackend:
         for i, s in enumerate(self.slots):
             st = self.gpu_static.get(s, {})
             util, mem = self.util.get(s, (0, 0))
-            out.append(GpuInfo(s, self.index_base + i, st.get("name") or f"{self.cfg.get('gpu_type', '?')} "
-                                                                        f"({self.name})",
-                               mem if s in leased else 0, st.get("mem_total", 0), util if s in leased else 0,
-                               compute_cap=st.get("cc", ""), max_sm_clock_mhz=0))
+            # until a machine has been seen, the config says what it will be (gpu_name, compute_cap, memory_gib)
+            out.append(GpuInfo(s, self.index_base + i,
+                               st.get("name") or self.cfg.get("gpu_name") or str(_as_list(self.cfg.get("gpu_type", "?"))[0]),
+                               mem if s in leased else 0,
+                               st.get("mem_total") or int(float(self.cfg.get("memory_gib", 0)) * 1024),
+                               util if s in leased else 0,
+                               compute_cap=st.get("cc") or str(self.cfg.get("compute_cap", "")), max_sm_clock_mhz=0))
         return out
 
     def owns(self, uuid: str) -> bool:
         return uuid in self.slots
+
+    def preference(self, l: dict, uuid: str) -> int:
+        """0: a machine still warm for this agent holds the GPU; 2: one warm for another agent (taking it ends
+        that machine); 1: no machine."""
+        owner = f"{l['user']}/{l['agent']}"
+        for m in self.machines.values():
+            if uuid in m.slots and m.lease is None and m.state in ("warm", "booting"):
+                return 0 if m.owner == owner else 2
+        return 1
 
     def allocatable(self) -> bool:
         """False while no new machine can be had: spend limit reached, or one just failed to start."""
@@ -436,7 +518,7 @@ class PodBackend:
             if not m.id.startswith("pending-") and m.id in self.machines:
                 self._terminate(m, "failed to start")
             self._save()
-            raise RunnerError(m.error) from None
+            raise MachineUnavailable(m.error) from None
 
     async def _wait_running(self, m: Machine) -> Transport:
         deadline = time.monotonic() + self.boot_timeout
@@ -465,16 +547,25 @@ class PodBackend:
             p = [x.strip() for x in line.split(",")]
             if len(p) >= 3:
                 self.gpu_static[s] = {"name": p[0], "mem_total": int(float(p[1])), "cc": p[2]}
+        if self.cfg.get("setup"):   # once per machine, e.g. tools the image lacks
+            t0 = time.monotonic()
+            rc, out, err = await t.run(self.cfg["setup"], timeout=parse_duration(self.cfg.get("setup_timeout", "15m")))
+            if rc != 0:
+                raise RunnerError(f"the machine setup command failed (rc {rc}): {(err or out).strip()[-400:]}")
+            log.info("%s: setup of %s took %.0fs", self.name, m.id, time.monotonic() - t0)
 
     async def transport(self, m: Machine) -> Transport:
         task = self._ready.get(m.id)
         if task is not None and not task.done():
             return await asyncio.shield(task)
         if m.state == "failed":
-            raise RunnerError(m.error)
+            raise MachineUnavailable(m.error)
+        if m.id in self._transport:   # providers rate-limit their APIs: don't ask for every command
+            return self._transport[m.id]
         s = await self.provider.status(m.id)
         if s["state"] != "running":
-            raise RunnerError(f"{self.name} machine {m.id} is {s['state']} ({s['detail']})")
+            raise MachineUnavailable(f"{self.name} machine {m.id} is {s['state']} ({s['detail']})")
+        self._transport[m.id] = s["transport"]
         return s["transport"]
 
     def lease_ended(self, l: dict):
@@ -489,6 +580,7 @@ class PodBackend:
 
     def _terminate(self, m: Machine, why: str):
         self.machines.pop(m.id, None)
+        self._transport.pop(m.id, None)
         self.spent += m.cost_per_hr * (time.time() - m.created) / 3600
         task = self._ready.pop(m.id, None)
         if task and not task.done() and not m.id.startswith("pending-"):   # (pending: _boot cleans up)
@@ -510,20 +602,37 @@ class PodBackend:
                 await asyncio.sleep(10 * (k + 1))
         log.error("%s: could not terminate machine %s; it may still be billing", self.name, mid)
 
+    async def shutdown(self):
+        """The coordinator is stopping: give back every machine not running a job (a warm machine is only a cache;
+        one running a job is kept, so a restarted coordinator can re-attach to the job)."""
+        busy = {j.machine for j in self.jobs.values()}
+        for m in list(self.machines.values()):
+            if m.id not in busy:
+                self._terminate(m, "coordinator stopping")
+        if self._terminating:
+            await asyncio.gather(*self._terminating, return_exceptions=True)
+
     async def tick(self):
         now = time.time()
         if now - self._last_tick < 10:
             return
         self._last_tick = now
         if not self._reconciled:
-            self._reconciled = True
             try:
-                known = set(self.machines)
-                for mid in await self.provider.list(self.prefix):
-                    if mid not in known:
+                if any(mid.startswith("pending-") for mid in self.machines):
+                    raise _Later()   # one being created now would look like an orphan: sweep later
+                listed = await self.provider.list(self.prefix)
+                if any(mid.startswith("pending-") for mid in self.machines):
+                    raise _Later()
+                self._reconciled = True
+                for mid in listed:
+                    if mid not in self.machines:
                         log.info("%s: terminating orphaned machine %s", self.name, mid)
                         await self._terminate_retry(mid)
+            except _Later:
+                pass
             except Exception as e:
+                self._reconciled = True
                 log.warning("%s: listing machines failed: %s", self.name, e)
         for m in list(self.machines.values()):
             if m.lease is None and m.state in ("warm", "failed", "ready") and \
@@ -555,27 +664,31 @@ class PodBackend:
     def following(self, job_id: int) -> bool:
         return job_id in self._tasks
 
-    async def _pack(self, job_id: int, sb: Sandbox, cwd: str, snapshot: bool, pretaken: bool) -> tuple[str, str]:
-        """The job's working directory as a tar file (from the live sandbox, or from its snapshot)."""
-        path = os.path.join(self.log_dir, f"j{job_id}.up.tar")
+    def snap_path(self, job_id: int) -> str:
+        return os.path.join(self.log_dir, f"j{job_id}.snap.tar")
+
+    async def tar_cwd(self, sb: Sandbox, cwd: str, path: str):
+        """The sandbox's cwd, as it is now, into a tar file. (Not from a `docker commit` snapshot: that leaves
+        out the sandbox's volumes, and an agent's work is often on one.)"""
         ex = []
         for e in self.excludes:
             ex += ["--exclude", e]
-        if snapshot:
-            img = self.local.snapshot_image(job_id)
-            if not (pretaken and await self.local._image_exists(img)):
-                await self.local._snapshot(job_id, sb)
-            cmd = ["docker", "run", "--rm", "-u", "0", "--network", "none", "--entrypoint", "tar", img,
-                   "-C", cwd, *ex, "-cf", "-", "."]
-        else:
-            cmd = ["docker", "exec", "-u", "0", sb.id, "tar", "-C", cwd, *ex, "-cf", "-", "."]
         with open(path, "wb") as f:
-            p = await asyncio.create_subprocess_exec(*cmd, stdout=f, stderr=asyncio.subprocess.PIPE)
+            p = await asyncio.create_subprocess_exec("docker", "exec", "-u", "0", sb.id, "tar", "-C", cwd, *ex,
+                                                     "-cf", "-", ".", stdout=f, stderr=asyncio.subprocess.PIPE)
             _, err = await p.communicate()
-        if snapshot:
-            await self.local._drop_snapshot(job_id)
         if p.returncode not in (0, 1):   # 1: a file changed while it was read
             raise RunnerError(f"could not read {cwd} from the sandbox: {err.decode(errors='replace').strip()[-300:]}")
+
+    async def _pack(self, job_id: int, sb: Sandbox, cwd: str, snapshot: bool, pretaken: bool) -> tuple[str, str]:
+        """The job's working directory as a tar file: as it was at submit time (--snapshot, taken then by
+        presnapshot), else as it is now."""
+        path = os.path.join(self.log_dir, f"j{job_id}.up.tar")
+        snap = self.snap_path(job_id)
+        if snapshot and os.path.exists(snap):
+            os.replace(snap, path)
+        else:
+            await self.tar_cwd(sb, cwd, path)
         size = os.path.getsize(path)
         if size > self.sync_max:
             os.unlink(path)
@@ -593,10 +706,12 @@ class PodBackend:
         m = next((x for x in self.machines.values() if x.lease == lease_id), None)
         if m is None:
             raise RunnerError(f"no {self.name} machine for L{lease_id}")
+        tb = time.monotonic()
+        t = await self.transport(m)   # immediate unless the machine is still starting
+        self.boot_wait[job_id] = time.monotonic() - tb
         t0 = time.monotonic()
         tar, digest = await self._pack(job_id, sb, cwd, snapshot, pretaken)
         try:
-            t = await self.transport(m)
             if m.synced.get(cwd) != digest:
                 rc, _, err = await t.run(f"mkdir -p {shlex.quote(cwd)} && tar --no-same-owner -C {shlex.quote(cwd)} -xf -",
                                          stdin_file=tar, timeout=1800)
@@ -606,10 +721,11 @@ class PodBackend:
         finally:
             os.unlink(tar)
         self.snapshot_s[job_id] = time.monotonic() - t0
-        envs = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items()
-                       if k not in REMOTE_DROP_ENV and k.isidentifier() and "\n" not in v)
+        envs = "".join(f"export {k}={shlex.quote(v)}\n"
+                       for k, v in remote_env(env, self.cfg.get("pass_env") or ()).items())
         j = f"{WORK}/j{job_id}"
-        script = (f"cd {shlex.quote(cwd)} || exit 97\n. {j}.env\nrm -f {j}.env\nexport CUDA_DEVICE_ORDER=PCI_BUS_ID\n"
+        script = (IMAGE_ENV + f"cd {shlex.quote(cwd)} || exit 97\n. {j}.env\nrm -f {j}.env\n"
+                  f"export CUDA_DEVICE_ORDER=PCI_BUS_ID\n"
                   f"exec {' '.join(shlex.quote(a) for a in argv)}\n")
         launch = (f"umask 077; mkdir -p {WORK}; cat > {j}.env; printf %s {shlex.quote(script)} > {j}.sh; touch {j}.start; "
                   f"rm -f {j}.rc; nohup sh -c 'setsid sh {j}.sh > {j}.log 2>&1 < /dev/null & echo $! > {j}.pid; "
@@ -651,7 +767,8 @@ class PodBackend:
                 if rc == 0 and out.strip().lstrip("-").isdigit():
                     code = int(out.strip())
                     break
-                await asyncio.sleep(3)   # connection dropped: follow again from where we were
+                self._transport.pop(m.id, None)   # connection dropped: look the machine up again,
+                await asyncio.sleep(3)            # and follow from where we were
             if code is not None:
                 await self._copy_back(job_id, m, t)
         except asyncio.CancelledError:

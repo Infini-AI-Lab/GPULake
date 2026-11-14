@@ -71,6 +71,8 @@ async def serve(cfg: dict, inventory=None, runner=None):
     finally:
         for r in runners:
             await r.cleanup()
+        if hasattr(runner, "shutdown"):   # rented machines not running a job are given back
+            await runner.shutdown()
 
 
 def main(argv=None):
@@ -81,8 +83,18 @@ def main(argv=None):
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = load_config(a.config)
+
+    async def run():
+        # SIGTERM (systemd, a launcher's terminate()) ends the service the way Ctrl-C does, so cleanup runs
+        import signal
+        task = asyncio.current_task()
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+        try:
+            await serve(cfg)
+        except asyncio.CancelledError:
+            log.info("stopping")
     try:
-        asyncio.run(serve(cfg))
+        asyncio.run(run())
     except KeyboardInterrupt:
         pass
 

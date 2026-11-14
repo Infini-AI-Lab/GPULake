@@ -32,7 +32,7 @@ INSTRUCTION_TARGETS = {"/logs/agent/sessions/CLAUDE.md": "CLAUDE.md", "~/.claude
 MODELS = {"claude-code": "anthropic/claude-sonnet-5-5", "codex": "openai/gpt-6.1-sol", "oracle": None}
 
 
-def coord_config(out, gpus, agent_gpu_hours=100, max_lease_hours=2, port=PORT):
+def coord_config(out, gpus, agent_gpu_hours=100, max_lease_hours=2, port=PORT, backends=None, agent_backends=None):
     # a second launcher at the same time needs its own port, admin socket and instance (job container names)
     suffix = "" if port == PORT else f"-{port}"
     sock = os.path.expanduser(f"~/.gpucoord/demo{suffix}.sock")
@@ -50,6 +50,12 @@ def coord_config(out, gpus, agent_gpu_hours=100, max_lease_hours=2, port=PORT):
                    "agents": {"*/*.verify": {"max_hours_per_lease": 2, "budgets": [{"gpu_hours": 100, "window": "8h"}]}},
                    "users": {"default": {"max_concurrent_gpus": 64, "budgets": [{"gpu_hours": 100, "window": "8h"}]}}},
     }
+    if backends:   # rented GPUs (gpucoord.remote): every backend's slots join the pool after the local GPUs
+        cfg["backends"] = backends
+        cfg["pool"]["initial"] += [f"{name}:{i}" for name, b in backends.items() for i in range(int(b.get("slots", 1)))]
+    if agent_backends:   # which backends the coding agents may use; graders stay on this host's GPUs
+        cfg["policy"]["agents"] = {"*/*": {"backends": agent_backends},
+                                   "*/*.verify": dict(cfg["policy"]["agents"]["*/*.verify"], backends=["local"])}
     path = os.path.join(out, "coord.yaml")
     json.dump(cfg, open(path, "w"), indent=1)
     return path, sock
@@ -120,6 +126,10 @@ def main():
     ap.add_argument("--agent-gpu-hours", type=float, default=100,
                     help="GPU-hour budget per trial (8 h window), e.g. 0.5 (30 GPU-minutes) for the demo-tasks")
     ap.add_argument("--port", type=int, default=PORT, help="coordinator port; another value for a second run at once")
+    ap.add_argument("--backends", help="YAML file with a `backends:` map (RunPod, Vast.ai, ...; see README): "
+                                       "their GPUs join the pool after --gpu")
+    ap.add_argument("--agent-backends", help="comma-separated backends the agents may use (e.g. runpod,vast); "
+                                             "graders always use the local GPUs (--gpu)")
     ap.add_argument("--attempts", type=int, default=1, help="trials per task and harness (all run at once)")
     ap.add_argument("--max-lease-hours", type=float, default=2,
                     help="longest lease (and so longest GPU job) an agent may hold, e.g. 0.5")
@@ -135,7 +145,10 @@ def main():
     a = ap.parse_args()
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
-    cfg, sock = coord_config(out, a.gpu, a.agent_gpu_hours, a.max_lease_hours, a.port)
+    import yaml
+    backends = yaml.safe_load(open(a.backends))["backends"] if a.backends else None
+    cfg, sock = coord_config(out, a.gpu, a.agent_gpu_hours, a.max_lease_hours, a.port, backends,
+                             a.agent_backends.split(",") if a.agent_backends else None)
     # MLE-Bench tasks and our demo tasks go in separate Harbor jobs: the extra compose file MLE-Bench images need
     # (no-firewall.yaml, with Compose's `!override` tag) is per job, and Harbor's own YAML parsing of the demo
     # tasks' egress setup rejects that tag. Both jobs of a harness run at once; names differ by a "--tasks" suffix.

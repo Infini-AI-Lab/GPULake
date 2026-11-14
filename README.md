@@ -292,9 +292,17 @@ How a lease on remote GPUs works:
 * Spend is estimated from each machine's hourly price. At `spend_limit_usd`, or for `fail_cooldown` (5 min)
   after a machine fails to start, the backend's GPUs are not handed out. `gpuctl status` lists each backend's
   machines, their state and the spend so far.
-* Tested live on RunPod (RTX 4090, secure cloud: reachable 30 s after the grant) and Vast.ai (RTX 3090:
-  41 s, including the image pull): submit, held lease, stop, foreground runs, warm reuse across a
-  coordinator restart, termination after `keep_warm`.
+* Validated with real Claude Code and Codex agents on RunPod and Vast.ai RTX 4090s (7 of 8 CUDA kernel tasks
+  solved, 28 agent jobs on rented GPUs, graders on a local GPU; `experiments/timeshare/RESULTS.md`, E5).
+* Agents may be limited to some backends (`policy.agents.<pattern>.backends: [runpod, vast]`), e.g. to keep
+  graders local. `gpurun gpus` lists only the GPUs the asking agent may use; give a backend `gpu_name`,
+  `compute_cap` and `memory_gib` so agents know what to compile for before a machine has booted.
+* A machine that fails or does not come up within `boot_timeout` puts a submitted job back in the queue; the
+  lease clock starts when the machine is up. Environment variables that look like credentials (TOKEN, KEY,
+  SECRET, ...; the agent's own logins) are never sent to a rented machine (`pass_env` allows one).
+* Images: use the sandbox's base image when agents build binaries in their sandbox (glibc must match).
+  RunPod starts sshd itself for non-RunPod images; Vast.ai needs `start_sshd: true` for images its ssh setup
+  does not handle (seen: Ubuntu 24.04 CUDA images). `setup:` runs a command once per machine.
 * Each backend gets its own SSH key (`<db dir>/keys/<backend>_ed25519`, created on first start); RunPod
   receives it as `PUBLIC_KEY` (RunPod's images start sshd with it), Vast.ai attaches it to the instance.
 

@@ -126,7 +126,7 @@ async def get_status(request):
 
 async def get_gpus(request):
     c, p = request.app[COORD], await principal(request)
-    return _json(c.annotate(p, c.gpu_info()))
+    return _json(c.annotate(p, c.gpu_info(p)))
 
 
 async def post_job(request):

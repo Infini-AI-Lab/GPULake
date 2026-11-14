@@ -144,7 +144,7 @@ async def call_tool(c: Coordinator, p: Principal, name: str, a: dict) -> dict:
     if name == "gpu_status":
         return c.status(p)
     if name == "gpu_info":
-        return c.gpu_info()
+        return c.gpu_info(p)
     if name == "gpu_run":
         v = await c.submit_job(p, a["lease_id"], ["sh", "-c", a["command"]], cwd=a.get("cwd"), detach=True,
                                notify_signal=a.get("notify_signal"), notify_before=a.get("notify_before_s"),

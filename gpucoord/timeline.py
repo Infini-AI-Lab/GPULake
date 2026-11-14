@@ -140,7 +140,9 @@ def load(db_path: str, harbor_jobs: str | None = None, user: str | None = None,
         out_jobs.append({"id": j["id"], "lease": j["lease_id"], "start": rel(start), "end": rel(j["ended"]),
                          "state": j["state"], "exit_code": j["exit_code"], "argv": argv[:300]})
     return {"t0": t0, "span": round(t1 - t0, 2), "color_by": color_by, "color_groups": jobs_seen, "now_rel": rel(now) if t_to is None else None,
-            "gpus": [{"uuid": u, "idx": i, "util": util.get(u, [])} for u, i in sorted(pool.items(), key=lambda kv: kv[1])],
+            "gpus": [{"uuid": u, "idx": i, "util": util.get(u, []),
+                      "label": f"GPU {i}" if u.startswith("GPU-") else u}   # rented slots by name: runpod:0
+                     for u, i in sorted(pool.items(), key=lambda kv: kv[1])],
             "agents": order, "leases": out_leases, "jobs": out_jobs, "db": os.path.abspath(db_path),
             "made": time.strftime("%Y-%m-%d %H:%M:%S %Z")}
 
@@ -352,7 +354,7 @@ function draw() {
 
   rows.forEach(r => {
     if (r.kind === "gpu") {
-      const t = el("text", {x: 4, y: r.y + r.h / 2 + 4, class: "lane-label"}, svg); t.textContent = `GPU ${r.g.idx}`;
+      const t = el("text", {x: 4, y: r.y + r.h / 2 + 4, class: "lane-label"}, svg); t.textContent = r.g.label || `GPU ${r.g.idx}`;
       el("line", {x1: LBL, x2: LBL + plotW, y1: r.y + r.h, y2: r.y + r.h, stroke: "var(--axis)", "stroke-width": 1}, svg);
       D.leases.filter(l => l.granted != null && l.gpus.includes(r.g.idx)).forEach(l => {
         const a = byAgent[l.agent];
@@ -375,7 +377,7 @@ function draw() {
       hit.addEventListener("mousemove", e => {
         const t = view[0] + (e.offsetX - LBL) / plotW * (view[1] - view[0]);
         let best = null; for (const p of r.g.util) if (!best || Math.abs(p[0] - t) < Math.abs(best[0] - t)) best = p;
-        if (best) showTip(e, () => `<b>GPU ${r.g.idx}</b> · ${clock(best[0])} (+${fmtDur(best[0])})<br><span class="k">utilization</span> ${best[1]}%`);
+        if (best) showTip(e, () => `<b>${esc(r.g.label || "GPU " + r.g.idx)}</b> · ${clock(best[0])} (+${fmtDur(best[0])})<br><span class="k">utilization</span> ${best[1]}%`);
       });
       hit.addEventListener("mouseleave", hideTip);
     } else if (r.kind === "head") {
