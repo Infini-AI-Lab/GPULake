@@ -266,8 +266,9 @@ backends:
     keep_warm: 10m                            # a released machine waits this long for its agent's next lease
     spend_limit_usd: 20                       # no new machines once the estimated spend reaches this
     sync_max_mb: 2048                         # largest working directory a job may copy
-  # vast:   {provider: vast, api_key_file: ~/.gpucoord/vast_key, gpu_type: "H100 SXM", slots: 1,
-  #          max_price_per_hour: 3}
+  # vast:   {provider: vast, api_key_file: ~/.gpucoord/vast_key, gpu_type: "RTX 3090", slots: 1,
+  #          image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-runtime, max_price_per_hour: 3,
+  #          min_reliability: 0.97, min_inet_down_mbps: 200}   # picks the cheapest offer that qualifies
   # sim:    {provider: docker, gpus: [3], image: my-cuda-image, slots: 1}
 ```
 
@@ -291,6 +292,9 @@ How a lease on remote GPUs works:
 * Spend is estimated from each machine's hourly price. At `spend_limit_usd`, or for `fail_cooldown` (5 min)
   after a machine fails to start, the backend's GPUs are not handed out. `gpuctl status` lists each backend's
   machines, their state and the spend so far.
+* Tested live on RunPod (RTX 4090, secure cloud: reachable 30 s after the grant) and Vast.ai (RTX 3090:
+  41 s, including the image pull): submit, held lease, stop, foreground runs, warm reuse across a
+  coordinator restart, termination after `keep_warm`.
 * Each backend gets its own SSH key (`<db dir>/keys/<backend>_ed25519`, created on first start); RunPod
   receives it as `PUBLIC_KEY` (RunPod's images start sshd with it), Vast.ai attaches it to the instance.
 

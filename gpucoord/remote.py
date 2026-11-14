@@ -168,13 +168,17 @@ class Vast(_Http):
         q = {"verified": {"eq": True}, "external": {"eq": False}, "rentable": {"eq": True}, "rented": {"eq": False},
              "gpu_name": {"eq": c["gpu_type"]}, "num_gpus": {"eq": gpus},
              "disk_space": {"gte": int(c.get("disk_gb", 50))}, "order": [["dph_total", "asc"]],
-             "type": "on-demand", "limit": 5}
+             "type": "on-demand", "limit": 50}
         if c.get("max_price_per_hour"):
             q["dph_total"] = {"lte": float(c["max_price_per_hour"])}
         _, d = await self.req("POST", f"{self.API}/bundles/", q)
-        offers = (d or {}).get("offers") or []
+        # the cheapest offers are often unreliable hosts or slow links (the image is pulled at start)
+        rel, down = float(c.get("min_reliability", 0.97)), float(c.get("min_inet_down_mbps", 200))
+        offers = [o for o in (d or {}).get("offers") or []
+                  if (o.get("reliability2") or o.get("reliability") or 0) >= rel and (o.get("inet_down") or 0) >= down]
         if not offers:
-            raise RunnerError(f"Vast.ai has no rentable offer of {gpus}x {c['gpu_type']} right now")
+            raise RunnerError(f"Vast.ai has no rentable offer of {gpus}x {c['gpu_type']} (reliability >= {rel}, "
+                              f"download >= {down:.0f} Mbps) right now")
         o = offers[0]
         _, r = await self.req("PUT", f"{self.API}/asks/{o['id']}/",
                               {"client_id": "me", "image": image, "disk": int(c.get("disk_gb", 50)),
