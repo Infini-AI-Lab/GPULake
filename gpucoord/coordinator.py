@@ -328,21 +328,88 @@ class Coordinator:
                                     "notes": d.notes, "retryable": d.retryable, "budgets": self.budgets(p)}
         return d, denial
 
-    def _insert_lease(self, p: Principal, gpus: int, d, purpose: str, autorun_job: int | None = None) -> int:
+    def _insert_lease(self, p: Principal, gpus: int, d, purpose: str, autorun_job: int | None = None,
+                      want: tuple | None = None) -> int:
         now = self.clock()
         lid = self.store.x("INSERT INTO leases(user,agent,gpus,hours,purpose,state,priority,created,queued_at,"
                            "sandbox,autorun_job) VALUES(?,?,?,?,?,'queued',?,?,?,?,?)", p.user, p.agent, int(gpus),
                            d.hours, (purpose or "")[:500], self.policy.priority(p.user, p.agent), now, now,
                            p.container, autorun_job)
-        log.info("L%d requested by %s/%s: %d GPU x %.2fh (%s)%s", lid, p.user, p.agent, gpus, d.hours, purpose,
-                 f" to run J{autorun_job}" if autorun_job else "")
+        if want and (want[0] or want[1]):
+            self.store.update_lease(lid, want_backends=json.dumps(want[0]) if want[0] else None,
+                                    want_gpu_type=want[1])
+        log.info("L%d requested by %s/%s: %d GPU x %.2fh (%s)%s%s", lid, p.user, p.agent, gpus, d.hours, purpose,
+                 f" to run J{autorun_job}" if autorun_job else "",
+                 f" on {want[0] or 'any backend'}{', ' + want[1] if want[1] else ''}" if want and any(want) else "")
         return lid
 
-    def request(self, p: Principal, gpus: int, hours: float, purpose: str = "") -> dict:
+    # ---------------------------------------------------------------- where a lease may run
+    def backend_names(self) -> list[str]:
+        return ["local"] + [r.name for r in getattr(self.runner, "remotes", [])]
+
+    def _want(self, backend=None, gpu_type=None) -> tuple:
+        """An agent's choice of backends ("runpod", "local,vast", ["vast"]) and GPU type ("4090", "H200", "8.9",
+        "sm_89"), checked. (None, None): the scheduler picks."""
+        names = None
+        if backend:
+            names = [x.strip() for x in (backend.split(",") if isinstance(backend, str) else backend) if x.strip()]
+            bad = [x for x in names if x not in self.backend_names()]
+            if bad:
+                raise ApiError(400, f"unknown backend {', '.join(bad)}; this server has: "
+                                    f"{', '.join(self.backend_names())} (omit it to let the scheduler pick)")
+        return names or None, (str(gpu_type).strip() or None) if gpu_type else None
+
+    @staticmethod
+    def _type_ok(g, gpu_type: str | None) -> bool:
+        if not gpu_type:
+            return True
+        t = gpu_type.lower().replace("nvidia", "").strip()
+        cc = (getattr(g, "compute_cap", "") or "")
+        return bool(t) and (t in (g.name or "").lower() or t == cc or t == "sm_" + cc.replace(".", ""))
+
+    def _gpu_ok(self, uuid: str, user: str, agent: str, want_backends, want_type) -> bool:
+        """May a lease of this agent, asking for these backends / GPU type, get this GPU?"""
+        b = self._group(uuid)
+        allowed = self.policy.agent_limits(user, agent).backends
+        if allowed is not None and b not in allowed:
+            return False
+        if want_backends and b not in want_backends:
+            return False
+        return self._type_ok(self.gpus.get(uuid), want_type) if want_type else True
+
+    def _lease_gpu_ok(self, l: dict, uuid: str) -> bool:
+        wb = json.loads(l["want_backends"]) if l.get("want_backends") else None
+        return self._gpu_ok(uuid, l["user"], l["agent"], wb, l.get("want_gpu_type"))
+
+    def _unfit(self, p: Principal, gpus: int, want: tuple) -> dict | None:
+        """A denial when no machine in the pool could ever give this request its GPUs."""
+        if not any(want) and gpus > self.capacity():
+            return None   # simply more GPUs than the pool has: the policy's own denial says so
+        sizes: dict[str, int] = {}
+        for r in self.pool():
+            if r["state"] == "active" and self._gpu_ok(r["uuid"], p.user, p.agent, *want):
+                sizes[self._group(r["uuid"])] = sizes.get(self._group(r["uuid"]), 0) + 1
+        if max(sizes.values(), default=0) >= gpus:
+            return None
+        asked = " and ".join(x for x in (f"backend {', '.join(want[0])}" if want[0] else "",
+                                         f"GPU type {want[1]!r}" if want[1] else "") if x) or "your allowed backends"
+        return {"state": "denied", "retryable": False,
+                "reason": f"no machine here has {gpus} GPU(s) matching {asked}"
+                          + (f" (most: {max(sizes.values())})" if sizes else ""),
+                "options": self.gpu_models(p),
+                "hint": "choose from options (backend / name / compute_capability), or omit --backend and "
+                        "--gpu-type to let the scheduler pick"}
+
+    def request(self, p: Principal, gpus: int, hours: float, purpose: str = "", backend=None,
+                gpu_type=None) -> dict:
+        want = self._want(backend, gpu_type)
+        unfit = self._unfit(p, int(gpus), want)
+        if unfit:
+            return unfit
         d, denial = self._admit(p, gpus, hours)
         if denial:
             return denial
-        lid = self._insert_lease(p, gpus, d, purpose)
+        lid = self._insert_lease(p, gpus, d, purpose, want=want)
         self.schedule()
         v = self.lease_view(self.store.lease(lid))
         if d.notes:
@@ -448,9 +515,8 @@ class Coordinator:
         """n free GPUs that one lease may combine, i.e. on one backend the lease's agent may use; None if none fit.
         Pool order, except that a backend may rank its GPUs for the lease (a rented machine still warm for this
         agent first; one warm for another agent last, so it is not given up needlessly)."""
-        allowed = self.policy.agent_limits(l["user"], l["agent"]).backends if l else None
-        if allowed is not None:
-            free = [u for u in free if self._group(u) in allowed]
+        if l:
+            free = [u for u in free if self._lease_gpu_ok(l, u)]
         if l and hasattr(self.runner, "preference"):
             free = sorted(free, key=lambda u: self.runner.preference(l, u))   # stable: pool order within a rank
         by: dict[str, list[str]] = {}
@@ -815,7 +881,7 @@ class Coordinator:
     # ---------------------------------------------------------------- submitted jobs
     async def submit(self, p: Principal, gpus: int, hours: float, argv: list[str], purpose: str = "",
                      cwd: str | None = None, env: dict | None = None, user: str | None = None,
-                     snapshot: bool | None = None) -> dict:
+                     snapshot: bool | None = None, backend=None, gpu_type=None) -> dict:
         """Queue a job that starts by itself once `gpus` GPUs are free, and releases them when it exits.
         The caller does not wait: it gets the job id at once and polls (or is told on its next call).
         With snapshot, the sandbox is captured now, so the job runs what the agent had at submit time."""
@@ -827,6 +893,10 @@ class Coordinator:
         sb = await self.sandbox(p.container, max_age=0)
         if sb is None or not sb.running:
             raise ApiError(409, f"sandbox container {p.container!r} is not running")
+        want = self._want(backend, gpu_type)
+        unfit = self._unfit(p, int(gpus), want)
+        if unfit:
+            return unfit
         d, denial = self._admit(p, gpus, hours)
         if denial:
             return denial
@@ -862,7 +932,7 @@ class Coordinator:
             if snapshot and hasattr(self.runner, "drop_snapshot"):
                 await self.runner.drop_snapshot(jid)
             return denial
-        lid = self._insert_lease(p, gpus, d, purpose or " ".join(argv)[:200], autorun_job=jid)
+        lid = self._insert_lease(p, gpus, d, purpose or " ".join(argv)[:200], autorun_job=jid, want=want)
         self.store.update_job(jid, lease_id=lid)
         self.schedule()
         v = self.job_view(self.store.job(jid))
@@ -904,7 +974,9 @@ class Coordinator:
             self._specs[jid] = spec
             self.store.update_job(jid, state="queued", started=None)
             p = Principal(l["user"], l["agent"], "", l["sandbox"])
-            nl = self._insert_lease(p, l["gpus"], Decision(True, hours=l["hours"]), l["purpose"], autorun_job=jid)
+            nl = self._insert_lease(p, l["gpus"], Decision(True, hours=l["hours"]), l["purpose"], autorun_job=jid,
+                                    want=(json.loads(l["want_backends"]) if l["want_backends"] else None,
+                                          l["want_gpu_type"]))
             self.store.update_lease(nl, queued_at=l["queued_at"] or l["created"])
             self.store.update_job(jid, lease_id=nl)
             log.info("J%d requeued as L%d (attempt %d)", jid, nl, self._requeues[jid] + 1)
@@ -1016,7 +1088,12 @@ class Coordinator:
         now = self.clock()
         v = {"lease_id": f"L{l['id']}", "state": l["state"], "gpus": l["gpus"], "hours": round(l["hours"], 3),
              "purpose": l["purpose"], "requested_at": iso(l["created"]), "warnings": []}
+        if l.get("want_backends") or l.get("want_gpu_type"):
+            v["asked_for"] = {k: x for k, x in (("backend", json.loads(l["want_backends"]) if l.get("want_backends")
+                                                 else None), ("gpu_type", l.get("want_gpu_type"))) if x}
         if l["granted"] is not None:
+            v["backend"] = self._group(l["gpu_uuids"][0]) if l["gpu_uuids"] else None
+            v["gpu_names"] = sorted({getattr(self.gpus.get(u), "name", "") for u in l["gpu_uuids"]})
             v["gpu_uuids"] = l["gpu_uuids"]
             v["gpu_indices"] = [getattr(self.gpus.get(u), "index", None) for u in l["gpu_uuids"]]
             v["granted_at"] = iso(l["granted"])
@@ -1192,11 +1269,13 @@ class Coordinator:
             if allowed is not None and backend not in allowed:
                 continue
             m = groups.setdefault((g.name, g.compute_cap, g.mem_total_mib, backend), {
-                "name": g.name, "count": 0, "compute_capability": g.compute_cap or None,
+                "backend": backend, "name": g.name, "count": 0, "compute_capability": g.compute_cap or None,
                 "memory_gib": round(g.mem_total_mib / 1024, 1) or None, "max_sm_clock_mhz": g.max_sm_clock_mhz or None})
             if backend != "local":
-                m["where"] = (f"rented on demand ({backend}): a job there runs in image "
-                              f"{self.runner.image_of(backend)}, with your working directory copied over")
+                img = self.runner.image_of(backend)
+                m["where"] = (f"rented on demand ({backend}): a job there runs in "
+                              f"{img if img.startswith('your') else 'image ' + img}, with your working directory "
+                              f"copied over; --backend local keeps a job on this host")
             m["count"] += 1
             if g.compute_cap and "." in g.compute_cap:
                 major, minor = g.compute_cap.split(".", 1)
@@ -1210,7 +1289,10 @@ class Coordinator:
         models = self.gpu_models(p)
         local_only = all("where" not in m for m in models)
         out = {"gpus": models, "cuda_driver": (getattr(self.inv, "cuda_driver", "") or None) if local_only else None,
-               "server": self.pool_summary()}
+               "server": self.pool_summary(),
+               "choose": "request / batch / submit take --backend (" + ", ".join(sorted({m["backend"] for m in models}))
+                         + ") and --gpu-type (a model, e.g. a substring of a name above, or a compute capability); "
+                           "leave them out and the scheduler picks (local GPUs first)"}
         archs = sorted({m["nvcc_arch"] for m in models if m.get("nvcc_arch")})
         if archs:
             tl = ";".join(sorted({m["torch_cuda_arch_list"] for m in models if m.get("torch_cuda_arch_list")}))

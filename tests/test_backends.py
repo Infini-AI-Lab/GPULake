@@ -31,7 +31,7 @@ class FakeProvider:
         self.created, self.terminated, self.cost, self.fail = [], [], cost, fail
         self.n = 0
 
-    async def create(self, name, gpus, image, pubkey):
+    async def create(self, name, gpus, image, pubkey, pull_auth=None):
         if self.fail:
             raise RunnerError(self.fail)
         self.n += 1
@@ -384,3 +384,80 @@ async def test_shutdown_gives_back_machines_without_jobs(tmp_path):
     b.jobs[7] = remote.RJob(7, "m2", 2, "/app", "sb", "")     # m2 runs a job: kept for a restarted coordinator
     await b.shutdown()
     assert p.terminated == ["m1"] and list(b.machines) == ["m2"]
+
+
+async def test_agents_choose_backend_and_gpu_type_or_let_the_scheduler_pick(tmp_path):
+    from gpucoord.coordinator import Principal
+    from gpucoord.coordinator import ApiError
+    P = lambda a: Principal("u", a, "t-" + a, None)  # noqa: E731
+    p = FakeProvider()
+    cloud = backend(tmp_path, p, gpu_name="NVIDIA GeForce RTX 4090", compute_cap="8.9", memory_gib=24)
+    c = coordinator(tmp_path, [cloud])
+    c.refresh_inventory()
+    a = c.request(P("a"), 1, 1)                                    # no choice: local first
+    assert a["backend"] == "local" and a["gpu_uuids"] == ["GPU-fake-0"]
+    b = c.request(P("b"), 1, 1, backend="cloud")                   # by backend
+    assert b["backend"] == "cloud" and b["asked_for"] == {"backend": ["cloud"]}
+    d = c.request(P("d"), 1, 1, gpu_type="4090")                   # by model: local GPU-fake-1 is free, but no 4090
+    assert d["gpu_uuids"] == ["cloud:1"] and d["gpu_names"] == ["NVIDIA GeForce RTX 4090"]
+    e = c.request(P("e"), 1, 1, gpu_type="sm_90")                  # by compute capability (FakeGPU is 9.0)
+    assert e["gpu_uuids"] == ["GPU-fake-1"]
+    f = c.request(P("f"), 1, 1, backend="local")                   # local is busy: waits rather than going elsewhere
+    assert f["state"] == "queued"
+    g = c.request(P("g"), 1, 1, gpu_type="H100")                   # nothing here can ever match: denied at once
+    assert g["state"] == "denied" and "H100" in g["reason"] and not g["retryable"] and g["options"]
+    h = c.request(P("h"), 3, 1, backend="cloud")
+    assert h["state"] == "denied" and "most: 2" in h["reason"]
+    with pytest.raises(ApiError, match="unknown backend aws"):
+        c.request(P("i"), 1, 1, backend="aws")
+    info = c.gpu_info(P("z"))
+    assert {m["backend"] for m in info["gpus"]} == {"local", "cloud"} and "--backend" in info["choose"]
+    c.release(P("e"), e["lease_id"])                               # GPU-fake-1 frees up: f (local only) gets it
+    assert c.store.lease(int(f["lease_id"][1:]))["gpu_uuids"] == ["GPU-fake-1"]
+
+
+@needs_docker
+async def test_machine_runs_the_sandbox_image_pushed_through_a_registry(tmp_path):
+    """image: sandbox -> the sandbox's own image is pushed to the registry and the machine runs it."""
+    from gpucoord.runner import DockerRunner
+    if subprocess.run(["docker", "image", "inspect", "registry:2"], capture_output=True).returncode != 0:
+        pytest.skip("needs registry:2")
+    tag, reg, name = f"gctest-sbimg:{os.getpid()}", f"gctest-reg-{os.getpid()}", f"gctest-sb3-{os.getpid()}"
+    port = 15000 + os.getpid() % 1000
+    (tmp_path / "Dockerfile").write_text(f"FROM {IMG}\nRUN echo from-the-sandbox-image > /opt/marker\n")
+    subprocess.run(["docker", "build", "-q", "-t", tag, str(tmp_path)], check=True, capture_output=True)
+    subprocess.run(["docker", "run", "-d", "--name", reg, "-p", f"127.0.0.1:{port}:5000", "registry:2"], check=True,
+                   capture_output=True)
+    subprocess.run(["docker", "run", "-d", "--name", name, "--entrypoint", "sleep", tag, "infinity"], check=True,
+                   capture_output=True)
+    exits, b = {}, None
+    try:
+        subprocess.run(["docker", "exec", name, "mkdir", "-p", "/app"], check=True)
+        local = DockerRunner({}, str(tmp_path), on_exit=lambda *a: None, instance=f"gctest{os.getpid()}")
+        b = remote.PodBackend("sim", {"provider": "docker", "slots": 1, "image": "sandbox", "keep_warm": 0,
+                                      "registry": {"repo": f"127.0.0.1:{port}/gcsb"}},
+                              1000, str(tmp_path), str(tmp_path), f"gctest{os.getpid()}",
+                              on_exit=lambda j, code, err: exits.__setitem__(j, (code, err)), local=local)
+        sb = await local.inspect(name)
+        l = dict(lease(3, ["sim:0"]), sandbox=name)
+        b.lease_granted(l)
+        await b.start(1, 3, ["sim:0"], sb, ["cat", "/opt/marker"], "/app", {}, "")
+        for _ in range(150):
+            if 1 in exits:
+                break
+            await asyncio.sleep(0.2)
+        assert exits[1] == (0, None) and open(b.log_path(1)).read() == "from-the-sandbox-image\n"
+        m = next(iter(b.machines.values()))
+        assert m.image.startswith(f"127.0.0.1:{port}/gcsb:")      # pulled from the registry, not the local tag
+        ran = subprocess.run(["docker", "inspect", "-f", "{{.Config.Image}}", m.id], capture_output=True, text=True)
+        assert ran.stdout.strip() == m.image
+        b.lease_ended(l)
+        await asyncio.sleep(2)
+    finally:
+        for c in (name, reg):
+            subprocess.run(["docker", "rm", "-f", c], capture_output=True)
+        if b:
+            for mid in list(b.machines):
+                subprocess.run(["docker", "rm", "-f", mid], capture_output=True)
+        subprocess.run(["sh", "-c", f"docker images -q '127.0.0.1:{port}/gcsb' | xargs -r docker rmi -f; "
+                                    f"docker rmi -f {tag}"], capture_output=True)

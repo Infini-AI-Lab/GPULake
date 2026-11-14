@@ -58,6 +58,11 @@ over half of all GPU job time was in jobs that also ran `nvcc`). Guide §6.0 has
 - **Know the target, don't probe:** `gpurun gpus` (MCP `gpu_info`) gives name, compute capability and
   `nvcc_arch` with no GPU. PyTorch extensions: `export TORCH_CUDA_ARCH_LIST=9.0` (the value it reports)
   before building. Hopper `wgmma`/`setmaxnreg` code needs `-arch=sm_90a`.
+- **Where it runs:** the server may have GPUs of more than one kind and place (`backend`: `local` on this
+  host, or machines rented on demand). Leave the choice to the scheduler unless you need it; then add
+  `--backend local` (e.g. a server you query on localhost, files outside your working directory) or
+  `--gpu-type H200` / `--gpu-type 8.9` to `request`, `batch` or `submit`. Compile for the GPU you will get.
+  A job on a rented machine runs with your working directory copied there and back; its response says so.
 - **Submit binaries, not builds:** compile into `runs/vN/` in the sandbox; the job only runs them. A
   task's `build.sh` that compiles *and* runs: do the compile part yourself, submit the run part.
 - **Check what you can on the CPU:** `nvcc -Xptxas -v` (registers, spills, shared memory per kernel),

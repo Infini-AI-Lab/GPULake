@@ -86,7 +86,8 @@ async def principal(request):
 # ------------------------------------------------------------------ agent API
 async def post_lease(request):
     c, p, b = request.app[COORD], await principal(request), await _body(request)
-    v = c.request(p, int(b["gpus"]), float(b["hours"]), str(b.get("purpose", "")))
+    v = c.request(p, int(b["gpus"]), float(b["hours"]), str(b.get("purpose", "")), backend=b.get("backend"),
+                  gpu_type=b.get("gpu_type"))
     if v["state"] == "queued" and b.get("wait_s"):
         notes = v.get("notes")
 
@@ -158,7 +159,8 @@ async def submit_job(request):
     async def work():
         return c.annotate(p, await c.submit(p, gpus, hours, b["argv"], purpose=str(b.get("purpose", "")),
                                             cwd=b.get("cwd"), env=env, user=b.get("user"),
-                                            snapshot=b.get("snapshot")))
+                                            snapshot=b.get("snapshot"), backend=b.get("backend"),
+                                            gpu_type=b.get("gpu_type")))
     return await _slow(request, work())
 
 

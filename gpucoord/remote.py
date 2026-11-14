@@ -167,7 +167,7 @@ class RunPod(_Http):
     def __init__(self, cfg):
         super().__init__(cfg, "RUNPOD_API_KEY")
 
-    async def create(self, name, gpus, image, pubkey):
+    async def create(self, name, gpus, image, pubkey, pull_auth=None):
         c = self.cfg
         body = {"name": name, "imageName": image, "gpuTypeIds": list(_as_list(c["gpu_type"])), "gpuCount": gpus,
                 "containerDiskInGb": int(c.get("disk_gb", 50)),
@@ -179,7 +179,10 @@ class RunPod(_Http):
                                                        "12.7", "12.8", "12.9", "13.0")   # what the API accepts
                                            if tuple(map(int, v.split("."))) >= tuple(map(int, str(c["min_cuda"]).split(".")))]
         if not image.startswith("runpod/"):   # RunPod's own images start sshd with PUBLIC_KEY; others need help
-            body["dockerStartCmd"] = ["bash", "-c", RUNPOD_SSHD]
+            body["dockerEntrypoint"] = ["bash", "-c"]   # (an image's own ENTRYPOINT would get the command as args)
+            body["dockerStartCmd"] = [RUNPOD_SSHD]
+        if pull_auth:
+            body["containerRegistryAuthId"] = await self._registry_auth(*pull_auth)
         err = None
         for cloud in _as_list(c.get("cloud_type", "SECURE")):   # e.g. [SECURE, COMMUNITY]: the next when one is out
             try:
@@ -191,6 +194,17 @@ class RunPod(_Http):
                 err = e
         raise RunnerError(f"RunPod has no {gpus}x {' / '.join(_as_list(c['gpu_type']))} available right now "
                           f"({' or '.join(_as_list(c.get('cloud_type', 'SECURE')))} cloud)") from err
+
+    async def _registry_auth(self, user, password) -> str:
+        """RunPod pulls private images with a stored credential: create it once (named after its content)."""
+        name = "gpucoord-" + hashlib.sha256(f"{user}:{password}".encode()).hexdigest()[:12]
+        _, d = await self.req("GET", f"{self.API}/containerregistryauth")
+        for a in d or []:
+            if a.get("name") == name:
+                return a["id"]
+        _, d = await self.req("POST", f"{self.API}/containerregistryauth",
+                              {"name": name, "username": user, "password": password})
+        return d["id"]
 
     async def status(self, mid):
         code, d = await self.req("GET", f"{self.API}/pods/{mid}")
@@ -216,7 +230,7 @@ class Vast(_Http):
     def __init__(self, cfg):
         super().__init__(cfg, "VAST_API_KEY")
 
-    async def create(self, name, gpus, image, pubkey):
+    async def create(self, name, gpus, image, pubkey, pull_auth=None):
         c = self.cfg
         q = {"verified": {"eq": True}, "external": {"eq": False}, "rentable": {"eq": True}, "rented": {"eq": False},
              "gpu_name": {"eq": c["gpu_type"]}, "num_gpus": {"eq": gpus},
@@ -242,9 +256,11 @@ class Vast(_Http):
         r, o = None, None
         for o in offers[:5]:   # an offer can be rented by someone else between the search and here: try the next
             try:
-                _, r = await self.req("PUT", f"{self.API}/asks/{o['id']}/",
-                                      {"client_id": "me", "image": image, "disk": int(c.get("disk_gb", 50)),
-                                       "label": name, "runtype": "ssh", "onstart": onstart, "env": env})
+                body = {"client_id": "me", "image": image, "disk": int(c.get("disk_gb", 50)),
+                        "label": name, "runtype": "ssh", "onstart": onstart, "env": env}
+                if pull_auth:
+                    body["image_login"] = f"-u {pull_auth[0]} -p {pull_auth[1]} {image.split('/')[0]}"
+                _, r = await self.req("PUT", f"{self.API}/asks/{o['id']}/", body)
             except RunnerError as e:
                 if "no_such_ask" not in str(e) and "not available" not in str(e):
                     raise
@@ -291,11 +307,16 @@ class DockerMachines:
                               '{{.Label "gpucoord.machine.gpus"}}')
         return {g for line in out.split() for g in line.split(",") if g}
 
-    async def create(self, name, gpus, image, pubkey):
+    async def create(self, name, gpus, image, pubkey, pull_auth=None):
         args = ["docker", "run", "-d", "--init", "--name", name, "--label", "gpucoord.machine=1",
                 "--shm-size", str(self.cfg.get("shm_size", "8g"))]
         if self.free_gpus:
             used = await self._used(name.rsplit("-", 1)[0])
+            rc, out, _ = await sh("nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits")
+            for line in out.splitlines() if rc == 0 else []:   # never on a GPU someone else is using
+                i, mem = (x.strip() for x in line.split(","))
+                if int(float(mem)) > 1024:
+                    used.add(i)
             pick = [g for g in self.free_gpus if g not in used][:gpus]
             if len(pick) < gpus:
                 raise RunnerError(f"no free local GPU for a {gpus}-GPU machine")
@@ -322,6 +343,64 @@ class DockerMachines:
 
 
 PROVIDERS = {"runpod": RunPod, "vast": Vast, "docker": DockerMachines}
+
+
+class Registry:
+    """Where sandbox images go so rented machines can run them (backend option `image: sandbox`).
+
+    registry:
+      repo: ghcr.io/me/gpucoord-sandbox      # images are pushed as <repo>:<image id prefix>
+      push_username: me                       # optional: else this host's own docker login is used
+      push_password_file: ~/.gpucoord/registry_push
+      pull_username: me                       # what the provider uses to pull (a read-only token)
+      pull_password_file: ~/.gpucoord/registry_pull
+    """
+
+    def __init__(self, cfg: dict, state_dir: str, name: str):
+        self.repo = cfg["repo"].rstrip("/")
+        self.host = self.repo.split("/")[0] if "." in self.repo.split("/")[0] or ":" in self.repo.split("/")[0] \
+            else "docker.io"
+        self.cfg = cfg
+        self.docker_config = os.path.join(state_dir, f"docker-{name}")   # push login kept apart from the host's
+        self.pushed: set[str] = set()
+        self._lock = asyncio.Lock()
+
+    @staticmethod
+    def _secret(path):
+        return open(os.path.expanduser(path)).read().strip() if path else None
+
+    def pull_auth(self) -> tuple[str, str] | None:
+        pw = self._secret(self.cfg.get("pull_password_file"))
+        return (self.cfg.get("pull_username", ""), pw) if pw else None
+
+    async def push(self, image_id: str) -> str:
+        """Push a local image; returns the reference a machine pulls."""
+        ref = f"{self.repo}:{image_id.split(':')[-1][:16]}"
+        async with self._lock:
+            if ref in self.pushed:
+                return ref
+            dc = []
+            pw = self._secret(self.cfg.get("push_password_file"))
+            if pw:
+                os.makedirs(self.docker_config, mode=0o700, exist_ok=True)
+                dc = ["--config", self.docker_config]
+                p = await asyncio.create_subprocess_exec("docker", *dc, "login", self.host, "-u",
+                                                         self.cfg.get("push_username", ""), "--password-stdin",
+                                                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                                                         stderr=asyncio.subprocess.PIPE)
+                _, err = await p.communicate(pw.encode())
+                if p.returncode != 0:
+                    raise RunnerError(f"registry login to {self.host} failed: {err.decode(errors='replace').strip()}")
+            rc, out, err = await sh("docker", "tag", image_id, ref)
+            if rc != 0:
+                raise RunnerError(f"docker tag {image_id[:19]} failed: {err.strip()}")
+            t0 = time.monotonic()
+            rc, out, err = await sh("docker", *dc, "push", "-q", ref, timeout=parse_duration(self.cfg.get("push_timeout", "1h")))
+            if rc != 0:
+                raise RunnerError(f"pushing the sandbox image to {self.repo} failed: {(err or out).strip()[-300:]}")
+            log.info("pushed %s in %.0fs", ref, time.monotonic() - t0)
+            self.pushed.add(ref)
+            return ref
 
 
 def _as_list(v):
@@ -376,6 +455,11 @@ class PodBackend:
         self.prefix = f"{instance}-{name}-"
         cfg = dict(cfg, _name=name, _key=self._ensure_key(state_dir))
         self.provider = provider or PROVIDERS[cfg.get("provider", name)](cfg)
+        # image: sandbox -> machines run the image the agent's sandbox was created from (pushed to `registry`)
+        self.sandbox_image = self.image == "sandbox"
+        self.registry = Registry(cfg["registry"], state_dir, name) if cfg.get("registry") else None
+        if self.sandbox_image and not self.registry and cfg.get("provider", name) != "docker":
+            raise SystemExit(f"backend {name!r}: image: sandbox needs a `registry` the provider can pull from")
         self.state_path = os.path.join(state_dir, f"{instance}-{name}.json")
         self.machines: dict[str, Machine] = {}
         self.jobs: dict[int, RJob] = {}
@@ -433,7 +517,9 @@ class PodBackend:
             util, mem = self.util.get(s, (0, 0))
             # until a machine has been seen, the config says what it will be (gpu_name, compute_cap, memory_gib)
             out.append(GpuInfo(s, self.index_base + i,
-                               st.get("name") or self.cfg.get("gpu_name") or str(_as_list(self.cfg.get("gpu_type", "?"))[0]),
+                               st.get("name") or self.cfg.get("gpu_name") or
+                               (str(_as_list(self.cfg["gpu_type"])[0]) if self.cfg.get("gpu_type")
+                                else f"({self.name}: model known once a machine starts)"),
                                mem if s in leased else 0,
                                st.get("mem_total") or int(float(self.cfg.get("memory_gib", 0)) * 1024),
                                util if s in leased else 0,
@@ -492,9 +578,16 @@ class PodBackend:
                 raise RunnerError(f"{self.name}: spend limit ${self.spend_limit:.2f} reached "
                                   f"(spent ~${self.spend():.2f}); no new machines")
             name = f"{self.prefix}L{l['id']}"
+            pull_auth = None
+            if self.sandbox_image:   # the sandbox's own image: push it where the provider can pull it
+                sb = await self.local.inspect(l.get("sandbox") or "") if l.get("sandbox") else None
+                if sb is None:
+                    raise MachineUnavailable("image: sandbox, but the lease's sandbox container is gone")
+                m.image = await self.registry.push(sb.image) if self.registry else sb.image
+                pull_auth = self.registry.pull_auth() if self.registry else None
             if self._terminating:   # machines being given up first (their GPUs may be the ones we get)
                 await asyncio.gather(*self._terminating, return_exceptions=True)
-            mid, cost = await self.provider.create(name, len(m.slots), m.image, self.pubkey)
+            mid, cost = await self.provider.create(name, len(m.slots), m.image, self.pubkey, pull_auth)
             if self.machines.get(m.id) is not m:   # dropped while it was being created
                 log.info("%s: machine %s no longer needed; terminating", self.name, mid)
                 await self._terminate_retry(mid)

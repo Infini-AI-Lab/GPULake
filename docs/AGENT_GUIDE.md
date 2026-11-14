@@ -72,7 +72,8 @@ You have two interfaces. Use whichever your harness gives you; both talk to the 
 | `gpurun extend LEASE HOURS` | Extend a granted lease. May be refused (see §7). |
 | `gpurun release LEASE` / `gpurun release --all` | Give a lease back (stops its jobs). Prints `charged_gpu_hours`. |
 | `gpurun status` | Your leases, jobs, budgets, limits, and free GPUs on the server. |
-| `gpurun gpus` | The pool's GPU models: name, compute capability, memory, and the `nvcc_arch` / `TORCH_CUDA_ARCH_LIST` to compile for in your sandbox. Needs no GPU. |
+| `gpurun gpus` | The GPUs you may use: backend (`local`, or a rented-machine backend such as `runpod`), name, compute capability, memory, and the `nvcc_arch` / `TORCH_CUDA_ARCH_LIST` to compile for in your sandbox. Needs no GPU. |
+| `--backend NAME[,NAME]`, `--gpu-type MODEL\|CC` (on `request`, `batch`, `submit`; MCP `backend`, `gpu_type`) | Choose where to run (e.g. `--backend local`) or what (e.g. `--gpu-type 4090`, `--gpu-type 8.9`). Omitted: the scheduler picks, local GPUs first. A choice nothing here can match is denied at once, with the options. |
 | `gpurun batch -g GPUS -t HOURS -p "purpose" [-w SECS] [--retry-denied] -- CMD...` | Request + wait + run + release in one command, blocking. |
 | `gpurun submit -g GPUS -t HOURS -p "purpose" [--snapshot] -- CMD...` | Queue CMD as a job and return at once with its `job_id`. It starts by itself when GPUs are free and releases them when it exits. `-t` is its time limit. With `--snapshot` it runs your sandbox as it was at submit time. Exit 0 accepted, 4 denied. |
 | `gpurun job JOB [--wait SECS]` | A job's state (`queued`, `running`, `exited`, ...), `queue_position`, `queued_s`, `run_s`. With `--wait` it blocks until the job ends and exits with the job's exit code (**124** if it is still going). |

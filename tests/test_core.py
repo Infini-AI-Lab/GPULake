@@ -892,7 +892,7 @@ def test_gpu_info_gives_compile_targets_without_a_gpu():
     gpu_info tells them what to target instead of an nvidia-smi probe job."""
     c, clock, inv, runner = make(pool=(0, 1))
     v = c.gpu_info()
-    assert v["gpus"] == [{"name": "FakeGPU", "count": 2, "compute_capability": "9.0", "memory_gib": 80.0,
+    assert v["gpus"] == [{"backend": "local", "name": "FakeGPU", "count": 2, "compute_capability": "9.0", "memory_gib": 80.0,
                           "max_sm_clock_mhz": 1980, "nvcc_arch": "sm_90", "nvcc_arch_specific": "sm_90a",
                           "torch_cuda_arch_list": "9.0"}]
     assert v["cuda_driver"] == "12.8" and "-arch=sm_90" in v["hint"] and "-arch=native" in v["hint"]

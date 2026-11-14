@@ -50,6 +50,11 @@ TOOLS = [
          "gpus": {"type": "integer", "minimum": 1, "description": "Number of GPUs"},
          "hours": {"type": "number", "exclusiveMinimum": 0, "description": "How long you need them, e.g. 0.5"},
          "purpose": {"type": "string", "description": "One line: what the GPUs are for"},
+         "backend": {"type": "string", "description": "Optional: where to run, e.g. local, runpod, vast "
+                                                        "(comma-separated for several). Omit to let the scheduler "
+                                                        "pick; gpu_info lists the backends and GPUs you may use."},
+         "gpu_type": {"type": "string", "description": "Optional: GPU model or compute capability, e.g. H200, "
+                                                         "4090, 8.9. Omit to let the scheduler pick."},
          "wait_s": {"type": "integer", "minimum": 0, "maximum": 120, "default": 0,
                     "description": "Wait up to this many seconds for a grant if the request is queued"}},
          "required": ["gpus", "hours", "purpose"]}},
@@ -108,6 +113,11 @@ TOOLS = [
          "hours": {"type": "number", "exclusiveMinimum": 0, "description": "Time limit for the job, e.g. 0.05"},
          "command": {"type": "string", "description": "Shell command, run with sh -c"},
          "purpose": {"type": "string"},
+         "backend": {"type": "string", "description": "Optional: where to run, e.g. local, runpod, vast "
+                                                        "(comma-separated for several). Omit to let the scheduler "
+                                                        "pick; gpu_info lists the backends and GPUs you may use."},
+         "gpu_type": {"type": "string", "description": "Optional: GPU model or compute capability, e.g. H200, "
+                                                         "4090, 8.9. Omit to let the scheduler pick."},
          "cwd": {"type": "string", "description": "Working directory (default: the sandbox's workdir)"},
          "snapshot": {"type": "boolean",
                       "description": "Capture your sandbox's filesystem now, so the job runs exactly what you have "
@@ -129,7 +139,8 @@ TOOLS = [
 
 async def call_tool(c: Coordinator, p: Principal, name: str, a: dict) -> dict:
     if name == "gpu_request":
-        v = c.request(p, a["gpus"], a["hours"], a.get("purpose", ""))
+        v = c.request(p, a["gpus"], a["hours"], a.get("purpose", ""), backend=a.get("backend"),
+                      gpu_type=a.get("gpu_type"))
         if v["state"] == "queued" and a.get("wait_s"):
             v2 = await c.wait(p, v["lease_id"], min(int(a["wait_s"]), 120))
             v2.setdefault("notes", v.get("notes", []))
@@ -158,7 +169,8 @@ async def call_tool(c: Coordinator, p: Principal, name: str, a: dict) -> dict:
         return v
     if name == "gpu_submit":
         return await c.submit(p, a["gpus"], a["hours"], ["sh", "-c", a["command"]], purpose=a.get("purpose", ""),
-                              cwd=a.get("cwd"), snapshot=a.get("snapshot"))
+                              cwd=a.get("cwd"), snapshot=a.get("snapshot"), backend=a.get("backend"),
+                              gpu_type=a.get("gpu_type"))
     if name == "gpu_logs":
         v = await c.wait_job(p, a["job_id"], min(int(a.get("wait_s", 0)), 300))
         v["output_tail"] = c.log_tail(int(v["job_id"][1:]), int(a.get("tail", 100)))

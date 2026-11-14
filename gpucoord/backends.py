@@ -54,7 +54,8 @@ class Backends:
         return r.preference(l, uuid) if r else 1
 
     def image_of(self, backend: str) -> str:
-        return next((r.image for r in self.remotes if r.name == backend), "")
+        r = next((r for r in self.remotes if r.name == backend), None)
+        return "" if r is None else ("your sandbox's own image" if r.sandbox_image else r.image)
 
     def allocatable(self, uuid: str) -> bool:
         r = self._by_gpu(uuid)

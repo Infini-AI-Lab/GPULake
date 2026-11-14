@@ -60,6 +60,9 @@ class Store:
         # submitted jobs (gpurun submit): the lease exists only to run this job, which starts when it is granted
         self._add_column("leases", "autorun_job", "INTEGER")
         self._add_column("jobs", "started", "REAL", "UPDATE jobs SET started=created")  # NULL while queued
+        # what the agent asked for (NULL: the scheduler picks): backends (JSON list) and a GPU type
+        self._add_column("leases", "want_backends", "TEXT")
+        self._add_column("leases", "want_gpu_type", "TEXT")
 
     def _add_column(self, table: str, col: str, decl: str, backfill: str | None = None):
         if col not in {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}:

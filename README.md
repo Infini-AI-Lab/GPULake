@@ -294,6 +294,22 @@ How a lease on remote GPUs works:
   machines, their state and the spend so far.
 * Validated with real Claude Code and Codex agents on RunPod and Vast.ai RTX 4090s (7 of 8 CUDA kernel tasks
   solved, 28 agent jobs on rented GPUs, graders on a local GPU; `experiments/timeshare/RESULTS.md`, E5).
+* **Agents may choose, or leave it to the scheduler.** `gpurun request|batch|submit --backend local|runpod|vast`
+  (comma-separated for several) and `--gpu-type H200|4090|8.9|sm_89` (a model name substring or a compute
+  capability); MCP `gpu_request` / `gpu_submit` take `backend` and `gpu_type`. Without them the scheduler picks,
+  in pool order (local first). A choice no machine here can satisfy is denied at once with the options;
+  one that is only busy waits for its GPUs. `--backend local` is how an agent gets full local semantics
+  (shared volumes, its localhost) when it needs them. `gpurun gpus` lists each GPU's backend.
+* **Run the sandbox's own image on rented machines** (`image: sandbox`): the image the agent's sandbox was
+  created from is pushed to `registry` (once per image) and the machine runs it, so its tools, libraries and
+  glibc match the sandbox. Pushing uses this host's docker login or `push_username` / `push_password_file`;
+  providers pull with `pull_username` / `pull_password_file`, which should be a read-only token (GitHub:
+  a classic token with only `read:packages`), since it is handed to the provider. The first push of a
+  large image takes minutes; later machines only pull.
+  ```yaml
+  image: sandbox
+  registry: {repo: ghcr.io/me/gpucoord-sandbox, pull_username: me, pull_password_file: ~/.gpucoord/registry_pull}
+  ```
 * Agents may be limited to some backends (`policy.agents.<pattern>.backends: [runpod, vast]`), e.g. to keep
   graders local. `gpurun gpus` lists only the GPUs the asking agent may use; give a backend `gpu_name`,
   `compute_cap` and `memory_gib` so agents know what to compile for before a machine has booted.

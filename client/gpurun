@@ -6,7 +6,9 @@
   gpurun extend LEASE HOURS                             extend a granted lease
   gpurun release LEASE | --all                          release a lease (or all of yours)
   gpurun status                                         leases, jobs, budgets, free GPUs
-  gpurun gpus                                           GPU model, compute capability, nvcc -arch to compile
+  gpurun gpus                                           GPUs you may use (backend, model, compute capability,
+                                                        nvcc -arch); request/batch/submit take --backend and
+                                                        --gpu-type to choose (default: the scheduler picks)
                                                         for (no GPU needed; don't probe with nvidia-smi jobs)
   gpurun [run] [--detach] [--cwd DIR] LEASE -- CMD...   run CMD on the leased GPUs (streams output,
                                                         exits with CMD's exit code)
@@ -344,18 +346,34 @@ def mcp_bridge():
     return 0
 
 
+def choice(a):
+    """--backend / --gpu-type, when given (else the scheduler picks)."""
+    d = {}
+    if getattr(a, "backend", None):
+        d["backend"] = a.backend
+    if getattr(a, "gpu_type", None):
+        d["gpu_type"] = a.gpu_type
+    return d
+
+
 def new_lease(a):
     """POST a lease; with --retry-denied, retry transient denials (own open leases, budget window)
     until the --wait time is used up. Returns (view, seconds of --wait left)."""
     t0 = time.time()
     while True:
-        v = api("POST", "/v1/leases", {"gpus": a.gpus, "hours": a.hours, "purpose": a.purpose, "wait_s": 0})
+        v = api("POST", "/v1/leases", dict(choice(a), gpus=a.gpus, hours=a.hours, purpose=a.purpose, wait_s=0))
         left = a.wait - (time.time() - t0)
         if v.get("state") != "denied" or not getattr(a, "retry_denied", False) or not v.get("retryable") \
                 or left <= 0:
             return v, max(left, 0)
         sys.stderr.write("gpurun: denied (%s); retrying for up to %ds more\n" % (v.get("reason"), left))
         time.sleep(min(15, max(left, 1)))
+
+
+def add_choice(p):
+    p.add_argument("--backend", help="where to run: local, runpod, vast, ... (comma-separated for several); "
+                                     "default: the scheduler picks. `gpurun gpus` lists yours")
+    p.add_argument("--gpu-type", help="GPU model or compute capability, e.g. H200, 4090, 8.9; default: any")
 
 
 def main(argv):
@@ -372,6 +390,7 @@ def main(argv):
     p.add_argument("-p", "--purpose", default="")
     p.add_argument("-w", "--wait", type=float, default=0, help="seconds to wait if queued")
     p.add_argument("--retry-denied", action="store_true", help="retry denials that clear by themselves (your other leases ending, budget window) within --wait")
+    add_choice(p)
     p = sub.add_parser("wait")
     p.add_argument("lease")
     p.add_argument("-t", "--timeout", type=float, default=300)
@@ -407,6 +426,7 @@ def main(argv):
     p.add_argument("-p", "--purpose", default="")
     p.add_argument("-w", "--wait", type=float, default=600, help="max seconds to wait in the queue")
     p.add_argument("--retry-denied", action="store_true", help="retry denials that clear by themselves (your other leases ending, budget window) within --wait")
+    add_choice(p)
     p.add_argument("--cwd")
     p.add_argument("--notify-signal", metavar="SIG", help=sig_help)
     p.add_argument("--notify-before", metavar="DUR", help="how long before expiry, e.g. 5m (default 5m)")
@@ -420,6 +440,7 @@ def main(argv):
     p.add_argument("-w", "--wait", type=float, default=0,
                    help="with --retry-denied: keep retrying a denial that clears by itself for this long")
     p.add_argument("--retry-denied", action="store_true")
+    add_choice(p)
     p.add_argument("--cwd")
     p.add_argument("--snapshot", dest="snapshot", action="store_true", default=None)
     p.add_argument("--no-snapshot", dest="snapshot", action="store_false")
@@ -509,8 +530,8 @@ def main(argv):
         cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
         if not cmd:
             die("no command given")
-        body = {"gpus": a.gpus, "hours": a.hours, "purpose": a.purpose, "argv": cmd, "cwd": a.cwd or os.getcwd(),
-                "env": dict(os.environ), "user": "%d:%d" % (os.getuid(), os.getgid())}
+        body = dict(choice(a), gpus=a.gpus, hours=a.hours, purpose=a.purpose, argv=cmd, cwd=a.cwd or os.getcwd(),
+                    env=dict(os.environ), user="%d:%d" % (os.getuid(), os.getgid()))
         if a.snapshot is not None:
             body["snapshot"] = a.snapshot
         t0 = time.time()
