@@ -127,7 +127,8 @@ class GpucoordDockerEnvironment(DockerEnvironment):
                  gpucoord_verifier_hours: float = 0.5, gpucoord_verifier_wait_s: int = 3600,
                  gpucoord_token_ttl: str = "2d", gpucoord_instruction_files: dict | None = None,
                  gpucoord_repo: str | None = None, gpucoord_snapshot: bool = False,
-                 gpucoord_agent_clis: bool | list[str] = False, gpucoord_skill_dir: str | None = None, **kwargs):
+                 gpucoord_agent_clis: bool | list[str] = False, gpucoord_skill_dir: str | None = None,
+                 gpucoord_verifier_backend: str | None = "local", **kwargs):
         # GPU jobs see the sandbox's mounts (--volumes-from). Harbor >= 0.25 no longer bind-mounts
         # /logs/{agent,verifier,artifacts} by default (auto_mounting=False; logs are copied out after each
         # phase), which would hide /logs/verifier from the verifier's GPU job. Bind them, as Harbor did
@@ -148,6 +149,10 @@ class GpucoordDockerEnvironment(DockerEnvironment):
         self._gc_verifier_gpus = task_gpus if gpucoord_verifier_gpus is None else int(gpucoord_verifier_gpus)
         self._gc_verifier_hours = float(gpucoord_verifier_hours)
         self._gc_verifier_wait_s = int(gpucoord_verifier_wait_s)
+        # The verifier writes its reward to /logs/verifier, which only a job on this host sees (a rented
+        # machine gets just the working directory): keep it on local GPUs unless told otherwise (None: any).
+        b = gpucoord_verifier_backend
+        self._gc_verifier_where = f" --backend {shlex.quote(b)}" if b else ""
         self._gc_ttl = gpucoord_token_ttl
         # GPU jobs (the agent's and the verifier's) start from a snapshot of the sandbox, so they see
         # patched installed libraries and pip installs, not only the shared workdir and /tests
@@ -238,7 +243,8 @@ class GpucoordDockerEnvironment(DockerEnvironment):
                 # Without the plugin the queue wait counts against Harbor's verifier timeout.
                 purpose = f"harbor verifier {self.session_id}"
                 snap = "--snapshot" if self._gc_snapshot else "--no-snapshot"
-                command = (f"gpurun batch -g {self._gc_verifier_gpus} -t {self._gc_verifier_hours:g} {snap} "
+                command = (f"gpurun batch -g {self._gc_verifier_gpus} -t {self._gc_verifier_hours:g} {snap}"
+                           f"{self._gc_verifier_where} "
                            f"-w {self._gc_verifier_wait_s} --retry-denied -p {shlex.quote(purpose)} "
                            f"-- bash -c {shlex.quote(command)} {log}")
                 env = dict(env or {}, GPU_COORD_TOKEN=self._gc_verify_token)
@@ -266,7 +272,8 @@ class GpucoordDockerEnvironment(DockerEnvironment):
         purpose = shlex.quote(f"harbor verifier {self.session_id}")
         t0 = time.monotonic()
         r = await DockerEnvironment.exec(
-            self, f"gpurun request {self._gc_verifier_gpus} {self._gc_verifier_hours:g} -p {purpose} "
+            self, f"gpurun request {self._gc_verifier_gpus} {self._gc_verifier_hours:g} -p {purpose}"
+                  f"{self._gc_verifier_where} "
                   f"-w {self._gc_verifier_wait_s} --retry-denied 2>>/logs/verifier/gpucoord.log",
             user="root", env={"GPU_COORD_TOKEN": self._gc_verify_token},
             timeout_sec=self._gc_verifier_wait_s + 300)

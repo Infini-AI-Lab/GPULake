@@ -287,3 +287,33 @@ Found on the way: Modal's `Sandbox.create` waits silently while no GPU of the ty
 15-minute hangs on L4 before this was understood; an abandoned request leaves no sandbox, checked); Daytona
 GPU sandboxes must be ephemeral; Daytona deletes asynchronously (the listing now skips sandboxes being
 destroyed).
+
+## E6: agent usability, and a mixed local + RunPod + Vast.ai + Modal pool
+
+**Where agents lost time** (mined from E2–E5: 26 trials, 303 agent GPU jobs; details in the commit log):
+queued jobs never said why (one agent polled 23 times for a job blocked by another user's processes);
+`run_s` included a rented machine's boot; `-t 5m` was rejected (6 of 26 trials failed their first submit);
+agents guessed job ids (10 calls); jobs were submitted before their binary existed; hold-style leases sat
+57% idle while others queued; Codex polled (149 status checks before jobs ended) and Claude Code blocked.
+Changes: `waiting_for`, `setup_s`, durations, `last` / `-q` / `--wait-end`, fail-fast submits, limit
+denials that say what is in flight, `idle_reclaim_contended`, GPU facts (SM count, clock, bandwidth,
+remote tools), and docs that teach one blocking wait instead of polling.
+
+**Hand-off gap** (8 emulated agents, `submit`, real kernels, same seed, old and new code side by side on
+GPUs 7 and 6): mean 0.284 s -> 0.073 s, p90 0.653 -> 0.124 s (79 hand-offs; a rerun of the new code: 0.061 s).
+
+**Real agents** (`mixed-backends.yaml`: local GPU 7 + one slot each on RunPod, Vast.ai, Modal; no backend
+restriction, the scheduler places work; run3's four kernel tasks, Claude Code + Codex): done in 7 min,
+18 jobs (16 local, 1 RunPod, 1 Vast.ai). Per trial, vs E5: 7.5 GPU-tool calls (14.5), 1.2 status / job / log
+checks (7.0), and the new calls used at once: 4.5 per trial of `--wait-end`, `submit -q`, `last`; a Codex
+agent added `--retry-denied -w 1800` right after a limit denial suggested it. Different setup from E5 (agents
+could use the local GPU), so not a controlled comparison. 3 of 4 tasks solved; the fourth was not graded:
+
+* **Grader on a rented GPU (fixed).** With agents unrestricted, a grader asked for a GPU while the local one
+  was busy and got RunPod; its reward file under /logs never came back. Graders now ask for `--backend local`
+  (Harbor plugin, `gpucoord_verifier_backend`), and the demo policy pins `*.verify` to local.
+* **A job waited for a Vast.ai boot while the local GPU was free** (the agent noticed, stopped it, and resubmitted
+  with `--backend local`; its `gpurun stop` did nothing on a starting job and the job stayed `starting`).
+  Now such a job moves to a GPU ready now, and stop / release cancel a job waiting for its machine.
+
+Cloud spend: about $0.12 (RunPod $0.08 and Vast.ai, Modal unused); no machines left.

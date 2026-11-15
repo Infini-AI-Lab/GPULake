@@ -565,3 +565,66 @@ async def test_modal_waits_a_bounded_time_per_gpu_type_then_falls_back():
     p.cfg["gpu_type"] = ["L4"]
     with pytest.raises(RunnerError, match="no free L4"):
         await p.create("gc-modal-L2", 1, "img", "", None)
+
+
+class SlowBootProvider(FakeProvider):
+    """Machines that never finish booting (a slow Vast.ai host)."""
+    async def status(self, mid):
+        if mid in self.terminated:
+            return {"state": "gone", "transport": None, "detail": ""}
+        return {"state": "booting", "transport": None, "detail": "loading image"}
+
+
+def _two_locals_held(c):
+    from gpucoord.coordinator import Principal
+    other = Principal("u", "other", "t-o", None)
+    return [c.request(other, 1, 1, "") for _ in range(2)], other
+
+
+async def _cloud_job(tmp_path):
+    from gpucoord.coordinator import Principal
+    from gpucoord.runner import FakeRunner
+    p = SlowBootProvider()
+    cloud = backend(tmp_path, p, keep_warm=0)
+    c = coordinator(tmp_path, [cloud])
+    local = FakeRunner(on_exit=c.on_job_exit)
+    local.sandboxes["sb1"] = Sandbox("sb1id", "sb1", "img", "/app", "", [], mounts=["/app"])
+    local.prune_logs = lambda *a, **kw: None
+
+    async def _noop(*a, **kw):
+        return None
+    local.prune_snapshots = _noop
+    c.runner.local = local
+    held, other = _two_locals_held(c)
+    a = Principal("u", "a", "t-a", "sb1")
+    v = await c.submit(a, 1, 0.5, ["python", "-c", "print(1)"])
+    jid = int(v["job_id"][1:])
+    for _ in range(20):
+        await asyncio.sleep(0.02)
+    j = c.store.job(jid)
+    assert j["state"] == "starting" and c.store.lease(j["lease_id"])["gpu_uuids"][0].startswith("cloud:")
+    assert "machine is starting" in c.job_view(j)["waiting_for"][0]
+    return c, local, held, other, a, jid
+
+
+async def test_job_waiting_for_a_booting_machine_moves_to_a_gpu_free_now(tmp_path):
+    c, local, held, other, a, jid = await _cloud_job(tmp_path)
+    c.MOVE_AFTER_S = 0
+    await c.tick()                                   # nothing free yet: it keeps waiting
+    assert c.store.job(jid)["state"] == "starting"
+    c.release(other, held[0]["lease_id"])           # a local GPU frees up
+    for _ in range(10):
+        await c.tick()
+        await asyncio.sleep(0.02)
+    j = c.store.job(jid)
+    l = c.store.lease(j["lease_id"])
+    assert l["gpu_uuids"][0].startswith("GPU-") and j["state"] in ("running", "exited")
+    moved = [x for x in c.store.leases("agent='a'") if x["end_reason"] and "moved to GPU" in x["end_reason"]]
+    assert moved and jid not in c._requeues          # a move is not counted as a failed attempt
+
+
+async def test_stopping_a_job_while_its_machine_boots_cancels_it(tmp_path):
+    c, local, held, other, a, jid = await _cloud_job(tmp_path)
+    v = await c.stop_job(a, f"J{jid}")
+    assert v["state"] == "cancelled" and "stopped before it started" in v["error"]
+    assert c.store.lease(c.store.job(jid)["lease_id"])["state"] == "released"

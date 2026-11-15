@@ -812,6 +812,7 @@ class PodBackend:
         self._phase: dict[int, tuple] = {}      # starting job -> (phase, machine id, since)
         self.tools: dict[str, list[str]] = {}   # image -> the TOOLS it has (probed on each machine's setup)
         self.ran: set[int] = set()              # job ids started on this backend
+        self._abort: dict[int, tuple] = {}      # job waiting for its machine -> (event, [(move, reason)])
         self._load()
 
     # ------------------------------------------------------------------ state
@@ -882,6 +883,27 @@ class PodBackend:
                 f"{os.path.basename(argv[0])} may not be there"
                 + (f" (it has: {', '.join(have)})" if have else "")
                 + ", or a file the command runs was not built yet. `--backend local` runs on this host.")
+
+    def booting_since(self, job_id) -> float | None:
+        """When a starting job began waiting for its machine to boot (monotonic), if it still is."""
+        ph = self._phase.get(job_id)
+        return ph[2] if ph and ph[0] == "machine" else None
+
+    def abort_start(self, job_id, reason: str, move: bool = False) -> bool:
+        """Stop waiting for the machine of a starting job: move=True raises MachineUnavailable (the coordinator
+        puts the job back in the queue for other GPUs), else RunnerError (the job is cancelled)."""
+        ab = self._abort.get(job_id)
+        if not ab or self.booting_since(job_id) is None:
+            return False
+        ab[1].append((move, reason))
+        ab[0].set()
+        return True
+
+    def ready_for(self, l: dict, uuid: str) -> bool:
+        """Is a machine for this slot up right now, kept for this lease's agent (no boot to wait for)?"""
+        owner = f"{l['user']}/{l['agent']}"
+        return any(uuid in m.slots and m.lease is None and m.state == "warm" and m.owner == owner
+                   for m in self.machines.values())
 
     def start_note(self, job_id) -> str | None:
         ph = self._phase.get(job_id)
@@ -1193,11 +1215,22 @@ class PodBackend:
             raise RunnerError(f"no {self.name} machine for L{lease_id}")
         tb = time.monotonic()
         self._phase[job_id] = ("machine", m.id, tb)
+        ev = self._abort.setdefault(job_id, (asyncio.Event(), []))
         try:
-            t = await self.transport(m)   # immediate unless the machine is still starting
+            tt = asyncio.ensure_future(self.transport(m))   # immediate unless the machine is still starting
+            et = asyncio.ensure_future(ev[0].wait())
+            await asyncio.wait({tt, et}, return_when=asyncio.FIRST_COMPLETED)
+            et.cancel()
+            if not tt.done():   # aborted while the machine boots (the boot itself goes on: the machine stays
+                tt.cancel()     # warm for this agent, or is given back)
+                move, reason = ev[1][0]
+                raise (MachineUnavailable if move else RunnerError)(reason)
+            t = tt.result()
         except BaseException:
             self._phase.pop(job_id, None)
             raise
+        finally:
+            self._abort.pop(job_id, None)
         self.boot_wait[job_id] = time.monotonic() - tb
         t0 = time.monotonic()
         self._phase[job_id] = ("copy", m.id, t0)

@@ -91,8 +91,9 @@ gpurun --detach L3 -- python -m sglang.launch_server --port 30000   # then curl 
 gpurun logs -f J7 ; gpurun stop J7
 gpurun extend L3 0.5 ; gpurun release L3 ; gpurun status
 gpurun batch -g 1 -t 0.25 -p "unit tests" -- pytest tests/gpu   # request+wait+run+release
-gpurun submit -g 1 -t 0.05 -p "bench v3" -- ./runs/v3/bench      # queue a job, return at once (J9)
-gpurun job J9 --wait 600 ; gpurun logs J9                      # its exit code / output; gpurun jobs
+J=$(gpurun submit -q -g 1 -t 3m -p "bench v3" -- ./runs/v3/bench)   # queue a job, return at once (J9)
+gpurun job $J --wait 600 ; gpurun logs $J                      # its exit code / output; `last` = newest job
+gpurun submit -g 1 -t 3m --wait-end 900 -- ./runs/v3/bench     # submit + wait + print output, one call
 gpurun gpus      # GPU model + what to compile for (nvcc -arch=sm_90, TORCH_CUDA_ARCH_LIST), no GPU needed
 ```
 
@@ -110,8 +111,20 @@ runs:
   then, even if it keeps editing. Without it the job reads the shared workspace when it starts.
 * The job's environment (it may hold secrets) stays in the coordinator's memory and is never written to
   its database. After a coordinator restart, a still-queued job gets the sandbox's own environment.
-* `gpurun stop J9` cancels a queued job. Policy limits apply as for leases (a submission is a lease
-  request; `max_pending_requests` caps how many an agent queues).
+* `gpurun stop J9` cancels a queued job, or one still waiting for its rented machine to boot. Policy limits
+  apply as for leases (a submission is a lease request; `max_pending_requests` caps how many an agent queues).
+  A denial for a limit says what the agent has in flight; `--retry-denied -w 1800` queues the job as soon as
+  the limit allows.
+* `-t` / `hours` take durations (`3m`, `90s`, `1h`) or hours (`0.05`), on the CLI, HTTP and MCP.
+* A submit whose program (`./runs/v3/bench`) or script (`python bench.py`) does not exist in the sandbox is
+  refused at once, instead of failing after its wait in the queue (and, on a rented GPU, a machine boot).
+
+**Agents see why they wait.** A queued request or job has `waiting_for`: the requests ahead of it, and what
+each GPU it could get is doing (held by a lease until when, busy with another user's work outside the
+coordinator, settling, a backend not renting). A job starting on a rented machine says it is booting (and
+that its clock starts once it is up) or copying the working directory. `run_s` is the job's own time; boot and
+copy are `setup_s`. Built from mining 26 real agent trials (303 GPU jobs): queued agents polled up to 23 times
+for a job blocked by another user's processes, with nothing telling them why.
 
 `experiments/timeshare/` measures the effect with emulated and real agents sharing one GPU.
 
@@ -217,7 +230,13 @@ lease nears expiry, `warnings` say so.
   * Precedence: per job `gpurun --snapshot/--no-snapshot` or `gpu_run(snapshot=…)` > the caller's or the
     sandbox's `GPU_COORD_SNAPSHOT` > `runner.snapshot` (default false).
 * **Idle reclaim:** a granted lease with no running jobs and no GPU activity of **its own** for
-  `idle_reclaim` is ended. Another user's process on its GPUs doesn't keep it alive.
+  `idle_reclaim` (15 min) is ended; while another agent's queued request could use its GPUs, after
+  `idle_reclaim_contended` (5 min), and the lease's warnings say so. Another user's process on its GPUs
+  doesn't keep it alive. (With real agents holding leases for whole sessions, 57% of held time was idle
+  while others queued up to 73 min.)
+* **Hand-off:** released GPUs are re-read every 100 ms for up to 3 s and given to queued work as soon as they
+  are clear (an exiting CUDA process stays visible to NVML for a moment). 8 emulated agents with real kernels,
+  run side by side: mean idle gap between jobs 0.284 s -> 0.073 s (p90 0.653 -> 0.124 s).
 * **No agent can spend another agent's GPU-hours:**
   * Leases, jobs and budgets are keyed by `user/agent`. An agent can only see, run on,
     extend or release its own leases and jobs; any other ID returns 404.
@@ -297,7 +316,11 @@ How a lease on remote GPUs works:
 * One lease never mixes backends: k GPUs on a remote backend are one machine with k GPUs. Pool order decides
   preference, so with local GPUs listed first, the cloud is used only when they are all taken.
 * The machine is rented when the lease is granted, so it boots while the agent works (RunPod and Vast.ai take
-  about 1–5 minutes; a job submitted meanwhile starts when it is up). When the lease ends the machine stays
+  about 1–5 minutes; a job submitted meanwhile starts when it is up). A submitted job that has waited 20 s for
+  a boot moves to a GPU that is ready now (a local one, or a machine already up for its agent) when one frees
+  up and nobody queued wants it; the booting machine is kept warm for the agent or given back.
+* `gpurun gpus` lists each rented backend's `tools` (probed on its machines: `nvcc`, `ncu`, `nsys`, ...);
+  an exit 127 there is explained (the machine runs another image). When the lease ends the machine stays
   warm for `keep_warm`, for the same agent's next lease only: a machine is never handed to another agent,
   so no files or processes pass between agents. Then it is terminated.
 * A job runs in the backend's `image`, not the sandbox's. Its working directory (`--cwd`, default the

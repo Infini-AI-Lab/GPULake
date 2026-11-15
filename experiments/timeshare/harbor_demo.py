@@ -53,7 +53,9 @@ def coord_config(out, gpus, agent_gpu_hours=100, max_lease_hours=2, port=PORT, b
     if backends:   # rented GPUs (gpucoord.remote): every backend's slots join the pool after the local GPUs
         cfg["backends"] = backends
         cfg["pool"]["initial"] += [f"{name}:{i}" for name, b in backends.items() for i in range(int(b.get("slots", 1)))]
-    if agent_backends:   # which backends the coding agents may use; graders stay on this host's GPUs
+    if backends:   # graders always stay on this host's GPUs (they write their reward under /logs)
+        cfg["policy"]["agents"]["*/*.verify"]["backends"] = ["local"]
+    if agent_backends:   # which backends the coding agents may use
         cfg["policy"]["agents"] = {"*/*": {"backends": agent_backends},
                                    "*/*.verify": dict(cfg["policy"]["agents"]["*/*.verify"], backends=["local"])}
     path = os.path.join(out, "coord.yaml")

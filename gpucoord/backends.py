@@ -141,6 +141,21 @@ class Backends:
                 return r.exit_note(job_id, argv, code)
         return None
 
+    def booting_since(self, job_id):
+        for r in self.remotes:
+            t = r.booting_since(job_id)
+            if t is not None:
+                return t
+        return None
+
+    def abort_start(self, job_id, reason, move=False) -> bool:
+        return any(r.abort_start(job_id, reason, move) for r in self.remotes)
+
+    def ready_for(self, l, uuid) -> bool:
+        """Could a job start on this GPU without waiting for a machine to boot?"""
+        r = self._by_gpu(uuid)
+        return True if r is None else r.ready_for(l, uuid)
+
     def start_note(self, job_id) -> str | None:
         """What a starting remote job is waiting for (machine boot, copy), for the job view."""
         for r in self.remotes:

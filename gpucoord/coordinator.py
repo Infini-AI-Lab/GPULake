@@ -108,6 +108,8 @@ class Coordinator:
         self.respect_foreign = bool(cfg["pool"].get("respect_foreign", True))
         self.tick_s = parse_duration(cfg["server"]["tick"])
         self._regrant: set[str] = set()
+        self._moving: dict[int, str] = {}       # job -> why it is being moved off a booting machine
+        self._avoid: dict[int, set] = {}        # requeued lease -> GPUs it must not get (the ones it left)
         self._regrant_task = None
         self.public_url = cfg["server"]["public_url"]
         self.own_leftover = float(cfg["runner"].get("stop_timeout", 30)) + 30
@@ -404,6 +406,40 @@ class Coordinator:
             return False
         return self._type_ok(self.gpus.get(uuid), want_type) if want_type else True
 
+    MOVE_AFTER_S = 20.0
+
+    def _move_off_booting(self):
+        """A submitted job waiting for a rented machine to boot moves to GPUs it may use that are ready now (a
+        local GPU, or a machine already up for its agent), when nobody queued could use them. Seen with a real
+        agent: its job waited 2 min for a Vast.ai boot while the local GPU was free; the agent released it by hand."""
+        if not hasattr(self.runner, "booting_since"):
+            return
+        starting = self.store.jobs("state='starting'")
+        if not starting:
+            return
+        held, now = self._held(), self.clock()
+        lingering, queue = self._lingering(), self._queue()
+        free = [r["uuid"] for r in self.pool() if r["state"] == "active" and r["uuid"] not in held
+                and self._allocatable(r["uuid"], now, lingering)
+                and not any(self._lease_gpu_ok(q, r["uuid"]) for q in queue)]
+        for j in starting:
+            since = self.runner.booting_since(j["id"])
+            if since is None or time.monotonic() - since < self.MOVE_AFTER_S or j["id"] in self._moving:
+                continue
+            l = self.store.lease(j["lease_id"])
+            if not l or l["state"] != "granted" or l.get("autorun_job") != j["id"]:
+                continue
+            ready = [u for u in free if u not in l["gpu_uuids"] and self.runner.ready_for(l, u)]
+            pick = self._fit(ready, l["gpus"], l)
+            if not pick:
+                continue
+            why = (f"J{j['id']} moved to {', '.join(self._gpu_label(u) for u in pick)}, free now, instead of waiting "
+                   f"for its {self._group(l['gpu_uuids'][0])} machine to boot")
+            if self.runner.abort_start(j["id"], why, move=True):
+                self._moving[j["id"]] = why
+                log.info("%s", why)
+                free = [u for u in free if u not in pick]
+
     def _wanted_by_queue(self, l: dict) -> bool:
         """Could a queued request (of another agent) use one of this lease's GPUs?"""
         return any(q["id"] != l["id"] and (q["user"], q["agent"]) != (l["user"], l["agent"]) and
@@ -542,11 +578,15 @@ class Coordinator:
         if l["state"] == "queued":
             state = "cancelled" if state == "released" else state
         self.store.update_lease(l["id"], state=state, ended=now, end_reason=reason)
+        self._avoid.pop(l["id"], None)
         for u in l["gpu_uuids"]:
             self.released_at[u] = now
         for j in self.store.jobs("lease_id=? AND state IN ('starting','running')", l["id"]):
             if j["container"]:
                 self.spawn(self.runner.stop(j["container"]))
+            elif j["state"] == "starting" and hasattr(self.runner, "abort_start") and \
+                    j["id"] not in self._moving and self.runner.abort_start(j["id"], f"not started: {reason}"):
+                pass   # its start raises; _start_job marks it cancelled
         for j in self.store.jobs("lease_id=? AND state='queued'", l["id"]):  # submitted, never started
             self.store.update_job(j["id"], state="cancelled", ended=now, error=f"not started: {reason}")
             self._specs.pop(j["id"], None)
@@ -631,7 +671,8 @@ class Coordinator:
         Pool order, except that a backend may rank its GPUs for the lease (a rented machine still warm for this
         agent first; one warm for another agent last, so it is not given up needlessly)."""
         if l:
-            free = [u for u in free if self._lease_gpu_ok(l, u)]
+            avoid = self._avoid.get(l["id"], ())
+            free = [u for u in free if self._lease_gpu_ok(l, u) and u not in avoid]
         if l and hasattr(self.runner, "preference"):
             free = sorted(free, key=lambda u: self.runner.preference(l, u))   # stable: pool order within a rank
         by: dict[str, list[str]] = {}
@@ -704,6 +745,7 @@ class Coordinator:
                     self.detached_at[j["id"]] = math.inf
                     self.spawn(self.runner.stop(j["container"]))
         self._send_expiry_signals(now)
+        self._move_off_booting()
         for l in self.store.leases("state='granted'"):
             if l["claimed"] is None:
                 if now - l["assigned"] >= self.policy.claim_deadline:
@@ -978,7 +1020,9 @@ class Coordinator:
                                          f"lease and request again (other GPUs will be tried)")[-2000:])
             return False
         except RunnerError as e:
-            self.store.update_job(jid, state="failed", ended=self.clock(), error=str(e)[-2000:])
+            ended = self.store.lease(l["id"])["state"] != "granted"
+            self.store.update_job(jid, state="cancelled" if ended else "failed", ended=self.clock(),
+                                  error=str(e)[-2000:])
             return False
         wait = self.runner.boot_wait(jid) if hasattr(self.runner, "boot_wait") else 0.0
         if wait > 1:   # the lease clock (and its charge) starts when its machine is up, not at the grant
@@ -1118,10 +1162,13 @@ class Coordinator:
                                    bool(j["snapshot"]), pretaken=bool(j["snapshot"]),
                                    requeue=self._requeues.get(jid, 0) < 3)
         if ok == "requeue":   # its machine could not be had: back in the queue, in its old place, for other GPUs
-            self._requeues[jid] = self._requeues.get(jid, 0) + 1
+            moved = self._moving.pop(jid, None)
+            if not moved:
+                self._requeues[jid] = self._requeues.get(jid, 0) + 1
             l = self.store.lease(lid)
             if l["state"] == "granted":   # (first: ending a lease cancels the jobs still queued on it)
-                self.end_lease(l, "released", f"J{jid}: its machine is unavailable; the job waits for other GPUs")
+                self.end_lease(l, "released", moved or f"J{jid}: its machine is unavailable; the job waits for "
+                                                       f"other GPUs")
             self._specs[jid] = spec
             self.store.update_job(jid, state="queued", started=None)
             p = Principal(l["user"], l["agent"], "", l["sandbox"])
@@ -1130,6 +1177,8 @@ class Coordinator:
                                           l["want_gpu_type"]))
             self.store.update_lease(nl, queued_at=l["queued_at"] or l["created"])
             self.store.update_job(jid, lease_id=nl)
+            if moved:
+                self._avoid[nl] = set(l["gpu_uuids"])   # not back onto the machine it just left
             log.info("J%d requeued as L%d (attempt %d)", jid, nl, self._requeues[jid] + 1)
             self.schedule()
             return
@@ -1180,6 +1229,7 @@ class Coordinator:
                                f"J{jid} finished (exit code {code})" if code is not None else f"J{jid} ended: {error}")
         self.attached.pop(jid, None)
         self.detached_at.pop(jid, None)
+        self._moving.pop(jid, None)
         log.info("J%d exited: code=%s error=%s", jid, code, error)
         self.notify()
         self.schedule()
@@ -1207,6 +1257,17 @@ class Coordinator:
             if l and l["state"] in ("queued", "granted"):
                 self.end_lease(l, "released", f"J{j['id']} stopped before it started")
                 self.schedule()
+            return self.job_view(self.store.job(j["id"]))
+        if j["state"] == "starting" and not j["container"]:   # e.g. waiting for its rented machine to boot
+            l = self.store.lease(j["lease_id"])
+            if l and l["state"] == "granted" and l.get("autorun_job") == j["id"]:
+                self.end_lease(l, "released", f"J{j['id']} stopped before it started")
+                self.schedule()
+            elif hasattr(self.runner, "abort_start"):
+                self.runner.abort_start(j["id"], "stopped before it started")
+            for _ in range(50):
+                if self.store.job(j["id"])["state"] == "starting":
+                    await self.wait_change(0.2)
             return self.job_view(self.store.job(j["id"]))
         if j["state"] in ("starting", "running") and j["container"]:
             await self.runner.stop(j["container"])
