@@ -317,3 +317,30 @@ could use the local GPU), so not a controlled comparison. 3 of 4 tasks solved; t
   Now such a job moves to a GPU ready now, and stop / release cancel a job waiting for its machine.
 
 Cloud spend: about $0.12 (RunPod $0.08 and Vast.ai, Modal unused); no machines left.
+
+## E7: no local GPUs (a laptop / CPU server renting everything)
+
+**Coordinator on a GPU-less host.** In a container without NVIDIA devices or NVML (`NVML Shared Library Not
+Found`), the coordinator started with `local_gpus: auto` ("no local GPUs ... only rented GPUs are scheduled"),
+pool `["modal:0"]`. Through `gpurun` from an agent sandbox: `gpurun gpus` says the server has no GPUs of its
+own; `--backend local` is refused with that reason; `submit --sync /tests --sync /logs/out --wait-end` ran
+on a Modal T4 (setup 10.4 s, run 6.7 s) and the file it wrote under `/logs/out` came back. On stop, the
+Modal sandbox was given back. (Found: SDK providers no longer need `ssh-keygen`.)
+
+**Real agents, `harbor_demo.py --gpu none`** (`mixed-backends.yaml`: one slot each on RunPod, Vast.ai, Modal;
+run3's four kernel tasks; agents and graders all on rented GPUs, graders with `/tests` and `/logs/verifier`
+synced):
+
+| run | leases (RunPod / Vast.ai / Modal) | graded | solved | wall | spend |
+|---|---|---|---|---|---|
+| first | 25 (11 / 8 / 6) | 3 of 4 | 1 | 15 min | ~$0.45 |
+| after the fixes | 28 (7 / 9 / 12) | 4 of 4 | 2 | 18 min | ~$0.58 |
+
+* First run, two bugs, both fixed: remote jobs inherited the launcher's `umask 077`, so a grader's reward came
+  back mode 600 and Harbor could not read it (3 trials); and a grader whose RunPod lease found "no instances
+  available" failed instead of moving on (now the same lease goes back to the front of the queue for other GPUs).
+* The two unsolved tasks were correct but under speed bars set on the H200 (fp8: 11.5x of 20x; warp-scan:
+  4.0x of 10x on a rented 4090 / L4); the same tasks pass on the H200. Rented graders need bars calibrated for
+  the GPUs they run on.
+* Each machine's boot (38-113 s) moved its lease clock (`clock starts 53s later`), so agents were not charged
+  for it. No machines left, no login tokens in the outputs.
