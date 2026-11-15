@@ -251,3 +251,22 @@ Found and fixed on the way (each first seen with real agents or real providers):
 
 ![run 2](results/e5/timeline-run2.png)
 ![run 3](results/e5/timeline-run3.png)
+
+### E5b: machines running the sandbox's own image (`image: sandbox`)
+
+The cuda-topk-indices task image (13.1 GB, Ubuntu 24.04, CUDA 12.8, CUTLASS, flashinfer; its apt sources
+stripped) pushed privately to ghcr.io (381 s the first time; the sshd layer added later: 4 s), pulled by the
+providers with a `read:packages`-only token. One job each: `/etc/os-release`, the CUTLASS / flashinfer
+headers, and the task's own `build.sh` on the rented 4090: all from the sandbox image.
+
+| | ready after grant | job |
+|---|---|---|
+| RunPod (RTX 4090) | 80 s | exit 0, built and ran the harness |
+| Vast.ai (RTX 4090) | 172 s | exit 0, built and ran the harness |
+
+First attempt failed on both (20 min, ~$0.43): the image strips its apt sources, so installing sshd at boot
+failed silently. Fix: add sshd in a layer on this host before pushing (a failure shows in seconds). Also found:
+RunPod's hourly REST limit (now: GraphQL fallback; one pod was terminated through GraphQL by hand), stale
+Vast.ai offers on a busy market (now: up to 10 offers, then a second search), and local snapshot images left
+behind by remote `--snapshot` jobs (now dropped). Cloud spend since the $5 cap, all testing: RunPod $1.44,
+Vast.ai $0.84.

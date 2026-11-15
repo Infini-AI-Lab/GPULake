@@ -134,7 +134,7 @@ class _Http:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as s:
                 async with s.request(method, url, json=body, headers={"Authorization": f"Bearer {self.key}"}) as r:
                     text = await r.text()
-                    if r.status == 429 and attempt < 5:   # rate limited: back off (providers count per minute)
+                    if r.status == 429 and attempt < 5 and "hour" not in text:   # per-minute limit: back off
                         await asyncio.sleep(min(60, 5 * 2 ** attempt))
                         continue
                     return self._result(r.status, text, method, url, ok)
@@ -206,7 +206,40 @@ class RunPod(_Http):
                               {"name": name, "username": user, "password": password})
         return d["id"]
 
+    GQL = "https://api.runpod.io/graphql"
+
+    async def _gql(self, query: str) -> dict:
+        """RunPod's GraphQL API: a separate rate limit, used when the REST API is exhausted."""
+        _, d = await self.req("POST", self.GQL, {"query": query})
+        if (d or {}).get("errors"):
+            raise RunnerError(f"RunPod GraphQL: {d['errors'][0].get('message')}")
+        return (d or {}).get("data") or {}
+
+    async def _rest_or_gql(self, rest, gql):
+        try:
+            return await rest()
+        except RunnerError as e:
+            if "HTTP 429" not in str(e):
+                raise
+            log.info("RunPod REST API rate-limited; using GraphQL")
+            return await gql()
+
     async def status(self, mid):
+        return await self._rest_or_gql(lambda: self._status_rest(mid), lambda: self._status_gql(mid))
+
+    async def _status_gql(self, mid):
+        d = (await self._gql('query { pod(input: {podId: "%s"}) { desiredStatus runtime { ports { ip isIpPublic '
+                             'privatePort publicPort } } } }' % mid)).get("pod")
+        if not d or d.get("desiredStatus") == "TERMINATED":
+            return {"state": "gone", "transport": None, "detail": "pod not found"}
+        port = next((p for p in ((d.get("runtime") or {}).get("ports") or [])
+                     if p.get("privatePort") == 22 and p.get("isIpPublic")), None)
+        if d.get("desiredStatus") == "RUNNING" and port:
+            return {"state": "running", "transport": Ssh(port["ip"], port["publicPort"], "root", self.cfg["_key"]),
+                    "detail": ""}
+        return {"state": "booting", "transport": None, "detail": d.get("desiredStatus") or ""}
+
+    async def _status_rest(self, mid):
         code, d = await self.req("GET", f"{self.API}/pods/{mid}")
         if code == 404 or not d or d.get("desiredStatus") == "TERMINATED":
             return {"state": "gone", "transport": None, "detail": "pod not found"}
@@ -216,11 +249,18 @@ class RunPod(_Http):
         return {"state": "booting", "transport": None, "detail": d.get("desiredStatus") or ""}
 
     async def terminate(self, mid):
-        await self.req("DELETE", f"{self.API}/pods/{mid}")
+        await self._rest_or_gql(lambda: self.req("DELETE", f"{self.API}/pods/{mid}"),
+                                lambda: self._gql('mutation { podTerminate(input: {podId: "%s"}) }' % mid))
 
     async def list(self, prefix):
-        _, d = await self.req("GET", f"{self.API}/pods")
-        return [p["id"] for p in (d or []) if str(p.get("name", "")).startswith(prefix)]
+        async def rest():
+            _, d = await self.req("GET", f"{self.API}/pods")
+            return [p["id"] for p in (d or []) if str(p.get("name", "")).startswith(prefix)]
+
+        async def gql():
+            pods = ((await self._gql("query { myself { pods { id name } } }")).get("myself") or {}).get("pods") or []
+            return [p["id"] for p in pods if str(p.get("name", "")).startswith(prefix)]
+        return await self._rest_or_gql(rest, gql)
 
 
 class Vast(_Http):
@@ -240,21 +280,33 @@ class Vast(_Http):
             q["dph_total"] = {"lte": float(c["max_price_per_hour"])}
         if c.get("min_cuda"):
             q["cuda_max_good"] = {"gte": float(c["min_cuda"])}
-        _, d = await self.req("POST", f"{self.API}/bundles/", q)
-        # the cheapest offers are often unreliable hosts or slow links (the image is pulled at start)
         rel, down = float(c.get("min_reliability", 0.97)), float(c.get("min_inet_down_mbps", 200))
-        offers = [o for o in (d or {}).get("offers") or []
-                  if (o.get("reliability2") or o.get("reliability") or 0) >= rel and (o.get("inet_down") or 0) >= down]
-        if not offers:
-            raise RunnerError(f"Vast.ai has no rentable offer of {gpus}x {c['gpu_type']} (reliability >= {rel}, "
-                              f"download >= {down:.0f} Mbps) right now")
+        tried: set = set()
+        r = None
+        for search in range(2):   # listings go stale on a busy market: try many offers, then search again
+            _, d = await self.req("POST", f"{self.API}/bundles/", q)
+            # the cheapest offers are often unreliable hosts or slow links (the image is pulled at start)
+            offers = [o for o in (d or {}).get("offers") or [] if o["id"] not in tried
+                      and (o.get("reliability2") or o.get("reliability") or 0) >= rel and (o.get("inet_down") or 0) >= down]
+            if not offers and search == 0:
+                raise RunnerError(f"Vast.ai has no rentable offer of {gpus}x {c['gpu_type']} (reliability >= {rel}, "
+                                  f"download >= {down:.0f} Mbps) right now")
+            res = await self._rent(offers[:10], tried, name, image, pubkey, pull_auth)
+            if isinstance(res, tuple):
+                return res
+            r = res
+        raise RunnerError(f"Vast.ai: none of the {len(tried)} cheapest qualifying offers could be rented (last: {r})")
+
+    async def _rent(self, offers, tried, name, image, pubkey, pull_auth):
+        c = self.cfg
         onstart = ""
         if c.get("start_sshd"):   # images Vast's own ssh setup does not handle (seen: Ubuntu 24.04 CUDA images)
             onstart = (SSHD_INSTALL + f" && echo {shlex.quote(pubkey)} >> /root/.ssh/authorized_keys && "
                        "chmod 600 /root/.ssh/authorized_keys && (pgrep -x sshd >/dev/null || /usr/sbin/sshd)")
         env = {str(k): str(v) for k, v in (c.get("env") or {}).items()}   # (the CLI's -e KEY=VALUE)
         r, o = None, None
-        for o in offers[:5]:   # an offer can be rented by someone else between the search and here: try the next
+        for o in offers:   # an offer can be rented by someone else between the search and here: try the next
+            tried.add(o["id"])
             try:
                 body = {"client_id": "me", "image": image, "disk": int(c.get("disk_gb", 50)),
                         "label": name, "runtype": "ssh", "onstart": onstart, "env": env}
@@ -264,11 +316,12 @@ class Vast(_Http):
             except RunnerError as e:
                 if "no_such_ask" not in str(e) and "not available" not in str(e):
                     raise
+                r = {"error": str(e)[-300:]}
                 continue
             if (r or {}).get("success"):
                 break
         if not (r or {}).get("success"):
-            raise RunnerError(f"Vast.ai: none of the {len(offers[:5])} cheapest qualifying offers could be rented ({r})")
+            return r
         mid = str(r["new_contract"])
         await self.req("POST", f"{self.API}/instances/{mid}/ssh/", {"ssh_key": pubkey})
         return mid, float(o.get("dph_total") or 0)
@@ -345,6 +398,30 @@ class DockerMachines:
 PROVIDERS = {"runpod": RunPod, "vast": Vast, "docker": DockerMachines}
 
 
+# Rented machines are reached over SSH, so the image needs sshd. Images often lack it, and task images may strip
+# their package sources (so nothing can be installed at run time): add it in a thin layer before pushing, on this
+# host, where a failure shows at once. Package sources are restored only for the install and removed again.
+SSH_LAYER = r'''
+FROM {base}
+USER root
+RUN set -e; if ! command -v sshd >/dev/null 2>&1 && ! [ -x /usr/sbin/sshd ]; then \
+      command -v apt-get >/dev/null || {{ echo "gpucoord: no sshd and no apt-get in this image" >&2; exit 1; }}; \
+      . /etc/os-release; added=""; \
+      if ! ls /etc/apt/sources.list.d/* >/dev/null 2>&1 && ! [ -s /etc/apt/sources.list ]; then \
+        mkdir -p /etc/apt/sources.list.d; added=/etc/apt/sources.list.d/gpucoord-tmp.list; \
+        if [ "$ID" = ubuntu ]; then for s in "" -updates -security; do \
+          echo "deb http://archive.ubuntu.com/ubuntu $VERSION_CODENAME$s main universe" >> $added; done; \
+        else echo "deb http://deb.debian.org/debian $VERSION_CODENAME main" > $added; fi; fi; \
+      apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+        openssh-server >/dev/null && rm -rf /var/lib/apt/lists/*; [ -z "$added" ] || rm -f $added; \
+    fi; mkdir -p /run/sshd
+USER {user}
+'''
+
+_PUSHED: dict[str, asyncio.Lock] = {}   # image ref -> lock; shared by all backends (one push per image)
+_DONE: set[str] = set()
+
+
 class Registry:
     """Where sandbox images go so rented machines can run them (backend option `image: sandbox`).
 
@@ -362,12 +439,14 @@ class Registry:
             else "docker.io"
         self.cfg = cfg
         self.docker_config = os.path.join(state_dir, f"docker-{name}")   # push login kept apart from the host's
-        self.pushed: set[str] = set()
-        self._lock = asyncio.Lock()
+
 
     @staticmethod
     def _secret(path):
-        return open(os.path.expanduser(path)).read().strip() if path else None
+        """A credential file's first non-empty line."""
+        if not path:
+            return None
+        return next((x.strip() for x in open(os.path.expanduser(path)) if x.strip()), None)
 
     def pull_auth(self) -> tuple[str, str] | None:
         pw = self._secret(self.cfg.get("pull_password_file"))
@@ -376,8 +455,8 @@ class Registry:
     async def push(self, image_id: str) -> str:
         """Push a local image; returns the reference a machine pulls."""
         ref = f"{self.repo}:{image_id.split(':')[-1][:16]}"
-        async with self._lock:
-            if ref in self.pushed:
+        async with _PUSHED.setdefault(ref, asyncio.Lock()):
+            if ref in _DONE:
                 return ref
             dc = []
             pw = self._secret(self.cfg.get("push_password_file"))
@@ -391,15 +470,29 @@ class Registry:
                 _, err = await p.communicate(pw.encode())
                 if p.returncode != 0:
                     raise RunnerError(f"registry login to {self.host} failed: {err.decode(errors='replace').strip()}")
-            rc, out, err = await sh("docker", "tag", image_id, ref)
+            rc, user, _ = await sh("docker", "image", "inspect", "-f", "{{.Config.User}}", image_id)
+            base = f"gpucoord-sandbox-base:{image_id.split(':')[-1][:16]}"   # (FROM needs a name, not an id)
+            rc, _, err = await sh("docker", "tag", image_id, base)
             if rc != 0:
                 raise RunnerError(f"docker tag {image_id[:19]} failed: {err.strip()}")
+            df = SSH_LAYER.format(base=base, user=user.strip() or "root")
+            p = await asyncio.create_subprocess_exec("docker", "build", "-q", "-t", ref, "-", stdin=asyncio.subprocess.PIPE,
+                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            try:
+                out, err = await asyncio.wait_for(p.communicate(df.encode()), 1800)
+            except asyncio.TimeoutError:
+                p.kill()
+                raise RunnerError("adding sshd to the sandbox image timed out") from None
+            if p.returncode != 0:
+                raise RunnerError("could not add sshd to the sandbox image (rented machines are reached over SSH): "
+                                  + err.decode(errors="replace").strip()[-400:])
             t0 = time.monotonic()
             rc, out, err = await sh("docker", *dc, "push", "-q", ref, timeout=parse_duration(self.cfg.get("push_timeout", "1h")))
             if rc != 0:
                 raise RunnerError(f"pushing the sandbox image to {self.repo} failed: {(err or out).strip()[-300:]}")
             log.info("pushed %s in %.0fs", ref, time.monotonic() - t0)
-            self.pushed.add(ref)
+            await sh("docker", "rmi", ref, base)   # only names: the image is in the registry, its layers in the sandbox's
+            _DONE.add(ref)
             return ref
 
 
@@ -617,7 +710,12 @@ class PodBackend:
         deadline = time.monotonic() + self.boot_timeout
         detail = ""
         while time.monotonic() < deadline:
-            s = await self.provider.status(m.id)
+            try:
+                s = await self.provider.status(m.id)
+            except RunnerError as e:   # a provider API hiccup (rate limit, 5xx) is not the machine failing
+                detail = str(e)[-200:]
+                await asyncio.sleep(30)
+                continue
             if s["state"] == "gone":
                 raise RunnerError(f"{self.name} machine {m.id} disappeared while starting ({s['detail']})")
             if s["state"] == "running":
@@ -627,7 +725,7 @@ class PodBackend:
                 detail = err.strip()[-200:]
             else:
                 detail = s["detail"]
-            await asyncio.sleep(5)
+            await asyncio.sleep(15)   # providers rate-limit their APIs (RunPod: per minute and per hour)
         raise RunnerError(f"{self.name} machine {m.id} not reachable after {self.boot_timeout / 60:.0f} min "
                           f"({detail})")
 
@@ -778,6 +876,8 @@ class PodBackend:
         presnapshot), else as it is now."""
         path = os.path.join(self.log_dir, f"j{job_id}.up.tar")
         snap = self.snap_path(job_id)
+        if snapshot and self.local is not None:   # the local snapshot image taken at submit time is not used here
+            await self.local._drop_snapshot(job_id)
         if snapshot and os.path.exists(snap):
             os.replace(snap, path)
         else:

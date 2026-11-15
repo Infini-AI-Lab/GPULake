@@ -304,8 +304,15 @@ How a lease on remote GPUs works:
   created from is pushed to `registry` (once per image) and the machine runs it, so its tools, libraries and
   glibc match the sandbox. Pushing uses this host's docker login or `push_username` / `push_password_file`;
   providers pull with `pull_username` / `pull_password_file`, which should be a read-only token (GitHub:
-  a classic token with only `read:packages`), since it is handed to the provider. The first push of a
-  large image takes minutes; later machines only pull.
+  a classic token with only `read:packages`), since it is handed to the provider. Machines are reached over
+  SSH, so before pushing, a thin layer adds `openssh-server` when the image lacks it (restoring the distro's
+  package sources just for that, if the image stripped them, as anti-cheat task images do). The first push of
+  a large image takes minutes; later machines only pull. Validated live: a 13 GB MLE-Bench kernel-task image,
+  private on ghcr.io, pulled with a `read:packages` token by RunPod (machine ready in 80 s) and Vast.ai (172 s),
+  running the task's own `build.sh` with its CUTLASS / flashinfer headers.
+* Provider APIs are rate-limited (RunPod: per minute and per hour). Machine addresses are cached, boot polling
+  is every 15 s, and RunPod status / terminate / list fall back to its GraphQL API when REST is exhausted, so
+  a machine can always be given back.
   ```yaml
   image: sandbox
   registry: {repo: ghcr.io/me/gpucoord-sandbox, pull_username: me, pull_password_file: ~/.gpucoord/registry_pull}

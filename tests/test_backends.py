@@ -338,6 +338,7 @@ async def test_remote_snapshot_is_the_live_directory_at_submit_time(tmp_path):
                 break
             await asyncio.sleep(0.2)
         assert exits[5] == (0, None) and open(b.log_path(5)).read() == "v1\n"
+        assert not await local._image_exists(local.snapshot_image(5))   # the unused local snapshot is gone
         b.lease_ended(lease(9, ["sim:0"]))
         await asyncio.sleep(2)
     finally:
@@ -461,3 +462,26 @@ async def test_machine_runs_the_sandbox_image_pushed_through_a_registry(tmp_path
                 subprocess.run(["docker", "rm", "-f", mid], capture_output=True)
         subprocess.run(["sh", "-c", f"docker images -q '127.0.0.1:{port}/gcsb' | xargs -r docker rmi -f; "
                                     f"docker rmi -f {tag}"], capture_output=True)
+
+
+async def test_runpod_falls_back_to_graphql_when_rest_is_rate_limited():
+    """Terminating a machine must not depend on one rate-limited API."""
+    calls = []
+    rp = remote.RunPod.__new__(remote.RunPod)
+    rp.cfg = {"_name": "runpod", "_key": "/k"}
+
+    async def req(method, url, body=None, ok=None):
+        calls.append((method, url.split("/")[-1] if "graphql" not in url else "graphql", body))
+        if "graphql" not in url:
+            raise RunnerError(f'{method} {url}: HTTP 429: {{"error":"rate limit exceeded for the hour window"}}')
+        q = body["query"]
+        if "podTerminate" in q:
+            return 200, {"data": {"podTerminate": None}}
+        return 200, {"data": {"pod": {"desiredStatus": "RUNNING", "runtime": {"ports": [
+            {"ip": "1.2.3.4", "isIpPublic": True, "privatePort": 22, "publicPort": 4022}]}}}}
+    rp.req = req
+    await rp.terminate("abc")
+    s = await rp.status("abc")
+    assert [c[1] for c in calls] == ["abc", "graphql", "abc", "graphql"]
+    assert 'podTerminate(input: {podId: "abc"})' in calls[1][2]["query"]
+    assert s["state"] == "running" and (s["transport"].host, s["transport"].port) == ("1.2.3.4", 4022)
