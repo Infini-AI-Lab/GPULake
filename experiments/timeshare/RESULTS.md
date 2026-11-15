@@ -333,7 +333,7 @@ synced):
 
 | run | leases (RunPod / Vast.ai / Modal) | graded | solved | wall | spend |
 |---|---|---|---|---|---|
-| first | 25 (11 / 8 / 6) | 3 of 4 | 1 | 15 min | ~$0.45 |
+| first | 25 (9 / 10 / 6) | 3 of 4 | 1 | 15 min | ~$0.45 |
 | after the fixes | 28 (7 / 9 / 12) | 4 of 4 | 2 | 18 min | ~$0.58 |
 
 * First run, two bugs, both fixed: remote jobs inherited the launcher's `umask 077`, so a grader's reward came
