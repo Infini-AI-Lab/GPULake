@@ -25,8 +25,10 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BIN = os.path.join(ROOT, ".venv", "bin")
-IMAGE = "gt-infer:1"
-INSTANCE, PORT = "gpucoord-ts", 17075
+IMAGE = os.environ.get("TS_IMAGE", "gt-infer:1")   # any image with python3
+INSTANCE = os.environ.get("TS_INSTANCE", "gpucoord-ts")   # override to run two experiments at once
+PORT = int(os.environ.get("TS_PORT", "17075"))
+SOCK = os.path.expanduser(os.environ.get("TS_SOCK", "~/.gpucoord/ts.sock"))
 
 
 def sh(*a, check=True, **kw):
@@ -51,7 +53,7 @@ def workload(seed, agent, a):
 
 
 def write_config(out, a):
-    sock = os.path.expanduser("~/.gpucoord/ts.sock")
+    sock = SOCK
     cfg = {
         "server": {"listen": [f"127.0.0.1:{PORT}", f"10.100.0.1:{PORT}"], "public_url": f"http://10.100.0.1:{PORT}",
                    "admin_socket": sock, "db": os.path.join(out, "coord.db"), "log_dir": os.path.join(out, "logs"),
@@ -95,7 +97,7 @@ def run_one(cfg, out, policy, n, a):
             os.makedirs(ws)
             os.chmod(ws, 0o777)
             json.dump(workload(a.seed, k, a), open(os.path.join(ws, "workload.json"), "w"), indent=1)
-            name = f"ts-{user}-a{k}"
+            name = f"ts-{INSTANCE}-{user}-a{k}"   # (two experiments may run at once)
             sh("docker", "rm", "-f", name, check=False)
             args = gpuctl(cfg, "docker-args", "--user", user, "--agent", f"a{k}", "--container", name).stdout.split()
             sh("docker", "run", "-d", *args, "-v", f"{ws}:/work", "-v", f"{HERE}:/exp:ro", "-w", "/work",
@@ -113,7 +115,7 @@ def run_one(cfg, out, policy, n, a):
         t1 = time.time()
         time.sleep(2)  # let the coordinator record the last job exits
         rep = json.loads(gpuctl(cfg, "--json", "report", "--from", str(t0), "--to", str(t1), "--user", user).stdout)
-        leases = json.loads(sh("curl", "-s", "--unix-socket", os.path.expanduser("~/.gpucoord/ts.sock"),
+        leases = json.loads(sh("curl", "-s", "--unix-socket", SOCK,
                                f"http://x/admin/leases?user={user}").stdout)
         agents = []
         for k in range(n):

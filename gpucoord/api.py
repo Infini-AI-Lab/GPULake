@@ -9,7 +9,7 @@ from aiohttp import web
 
 from . import mcp
 from .config import load_config, parse_duration
-from .coordinator import ApiError, Coordinator, parse_id
+from .coordinator import ApiError, Coordinator, as_hours, parse_id
 
 log = logging.getLogger("gpucoord.api")
 COORD = web.AppKey("coord", Coordinator)
@@ -86,7 +86,7 @@ async def principal(request):
 # ------------------------------------------------------------------ agent API
 async def post_lease(request):
     c, p, b = request.app[COORD], await principal(request), await _body(request)
-    v = c.request(p, int(b["gpus"]), float(b["hours"]), str(b.get("purpose", "")), backend=b.get("backend"),
+    v = c.request(p, int(b["gpus"]), as_hours(b["hours"]), str(b.get("purpose", "")), backend=b.get("backend"),
                   gpu_type=b.get("gpu_type"))
     if v["state"] == "queued" and b.get("wait_s"):
         notes = v.get("notes")
@@ -112,7 +112,7 @@ async def get_lease(request):
 
 async def extend_lease(request):
     c, p, b = request.app[COORD], await principal(request), await _body(request)
-    return _json(c.annotate(p, c.extend(p, request.match_info["lid"], float(b["hours"]))))
+    return _json(c.annotate(p, c.extend(p, request.match_info["lid"], as_hours(b["hours"]))))
 
 
 async def release_lease(request):
@@ -154,7 +154,7 @@ async def submit_job(request):
     for k in ("gpus", "hours", "argv"):
         if k not in b:
             raise ApiError(400, f"missing {k!r}")
-    gpus, hours = int(b["gpus"]), float(b["hours"])
+    gpus, hours = int(b["gpus"]), as_hours(b["hours"])
 
     async def work():
         return c.annotate(p, await c.submit(p, gpus, hours, b["argv"], purpose=str(b.get("purpose", "")),

@@ -22,14 +22,17 @@ and the queue (yours included) grows. Work like this:
    sandbox: with no GPU, nvcc silently builds for a default architecture. Rewrite build scripts that use it.
 2. **Submit each GPU step as a short job** and keep working while it waits and runs:
    ```bash
-   gpurun submit -g 1 -t 0.05 -p "bench v3" -- ./runs/v3/bench   # returns at once with a job id (J…)
+   J=$(gpurun submit -q -g 1 -t 3m -p "bench v3" -- ./runs/v3/bench)   # returns at once: the job id (J42)
    # ... meanwhile: prepare the next candidate on the CPU ...
-   gpurun job J42 --wait 600     # blocks until it ends; exits with the job's exit code (124: still going)
-   gpurun logs J42               # its output
+   gpurun job $J --wait 600      # blocks until it ends; exits with the job's exit code (124: still going)
+   gpurun logs $J                # its output   (`last` = your newest job: gpurun logs last)
    ```
+   Nothing to do meanwhile? `gpurun submit -g 1 -t 3m --wait-end 900 -- ./runs/v3/bench` is one call:
+   it waits, prints the end of the output and exits with the job's exit code. A program that does not
+   exist yet (`./runs/v3/bench`, `python bench.py`) is refused at once, before any wait.
    The job starts by itself when a GPU is free and releases it when it exits: nothing to release, no
    GPU held while you think. You are told `J42 … exited with exit code 0` on your next gpurun call.
-3. **Ask for honest, short time:** `-t` is the job's hard limit in hours (0.05 = 3 min, 0.25 = 15 min).
+3. **Ask for honest, short time:** `-t` is the job's hard limit: `3m`, `90s`, `1h` (a bare number is hours).
    Estimate the run time plus ~50%. Short requests start sooner (they fit into gaps); jobs that run past
    their limit are stopped.
 4. **Make each job count:** put correctness check + benchmark, or several variants, into one script and
@@ -37,8 +40,13 @@ and the queue (yours included) grows. Work like this:
 5. **Freeze what you submit:** the job reads your workspace when it *starts*, which may be after you
    have edited more. Copy the candidate to its own directory (`runs/v3/`) and submit that, or use
    `--snapshot` (captures your sandbox at submit time).
-6. **One or two jobs in flight:** wait for a result before you submit more than one ahead; a flooded
-   queue delays everyone, and the coordinator caps your pending requests.
+6. **Few jobs in flight:** wait for a result before you submit more than one ahead; a flooded queue
+   delays everyone. Your limit is in `gpurun status`; a submit denied for it says what you have in flight,
+   and with `--retry-denied -w 1800` it is queued as soon as the limit allows.
+7. **Wait with one call, not a loop:** `gpurun job $J --wait 600` returns when the job ends. A queued or
+   starting job's `waiting_for` says why it waits (requests ahead of yours, a GPU busy with another user's
+   work, a rented machine booting: its clock and charge start once it is up). If your command tool sends
+   long commands to the background, give that one call a long timeout instead of sleeping and polling.
 
 MCP equivalents: `gpu_submit` → `gpu_logs(job_id, wait_s=…)`; `gpu_status` shows everything;
 `gpu_info` the GPU model and compile target.
@@ -46,7 +54,8 @@ MCP equivalents: `gpu_submit` → `gpu_logs(job_id, wait_s=…)`; `gpu_status` s
 **Interactive work (a debugger, a server you query many times, a long training run):** lease instead.
 `gpurun request <gpus> <hours> -p "<purpose>" -w 300` (exit 0 granted, 3 queued, 4 denied), run with
 `gpurun <lease> -- <cmd>` (`--detach` for anything over a minute, then `gpurun logs --tail 50 <job>`),
-and `gpurun release <lease>` the moment you are done. Idle leases are reclaimed. `gpurun batch -g 1 -t
+and `gpurun release <lease>` the moment you are done. Idle leases are reclaimed (after 5 min without a
+job while others are waiting for the GPU; the lease's warnings say so). `gpurun batch -g 1 -t
 0.25 -- <cmd>` is a blocking one-shot (request, run, release). Before finishing the task: `gpurun status`,
 then `gpurun release --all` if anything is open.
 
@@ -55,18 +64,22 @@ then `gpurun release --all` if anything is open.
 A job's time should go to your kernels, not to compiling or starting up (in a measured run of 8 agents,
 over half of all GPU job time was in jobs that also ran `nvcc`). Guide §6.0 has the details and a job script.
 
-- **Know the target, don't probe:** `gpurun gpus` (MCP `gpu_info`) gives name, compute capability and
-  `nvcc_arch` with no GPU. PyTorch extensions: `export TORCH_CUDA_ARCH_LIST=9.0` (the value it reports)
+- **Know the target, don't probe:** `gpurun gpus` (MCP `gpu_info`) gives name, compute capability,
+  `nvcc_arch`, SM count, max SM clock and peak memory bandwidth (for roofline estimates), with no GPU. PyTorch extensions: `export TORCH_CUDA_ARCH_LIST=9.0` (the value it reports)
   before building. Hopper `wgmma`/`setmaxnreg` code needs `-arch=sm_90a`.
 - **Where it runs:** the server may have GPUs of more than one kind and place (`backend`: `local` on this
   host, or machines rented on demand). Leave the choice to the scheduler unless you need it; then add
   `--backend local` (e.g. a server you query on localhost, files outside your working directory) or
   `--gpu-type H200` / `--gpu-type 8.9` to `request`, `batch` or `submit`. Compile for the GPU you will get.
   A job on a rented machine runs with your working directory copied there and back; its response says so.
+  Such a machine runs another image: `gpurun gpus` lists its `tools` (e.g. whether `nsys` is there).
 - **Submit binaries, not builds:** compile into `runs/vN/` in the sandbox; the job only runs them. A
   task's `build.sh` that compiles *and* runs: do the compile part yourself, submit the run part.
 - **Check what you can on the CPU:** `nvcc -Xptxas -v` (registers, spills, shared memory per kernel),
-  `cuobjdump -res-usage`/`-sass` tell you about occupancy and spills before you spend a job.
+  `cuobjdump -res-usage`/`-sass` tell you about occupancy and spills before you spend a job. For Python
+  (PyTorch, Triton, transformers): import the module, build the model, and run one tiny step on the CPU
+  (`device="cpu"`, or `TRITON_INTERPRET=1` for Triton kernels) first: in measured runs, 15 of 19 failed GPU
+  jobs were attribute, import or signature errors such a run shows in seconds.
 - **One job = one complete experiment, failing fast:** `set -e`; a quick correctness check first, then
   the benchmark; several variants or sizes in one script; write results to `runs/vN/out.txt` and print
   one summary line per variant.
@@ -79,7 +92,8 @@ over half of all GPU job time was in jobs that also ran `nvcc`). Guide §6.0 has
 - **JIT caches on the workspace:** Triton, TorchInductor and CUDA compile on first launch inside the job;
   set `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `CUDA_CACHE_PATH` to directories in your workspace
   so the next job reuses them.
-- **Size `-t` from evidence:** `gpurun job J` shows the last run's `run_s`; ask for ~1.5–2× that.
+- **Size `-t` from evidence:** `gpurun job J` shows the last run's `run_s` (the job itself; a rented
+  machine's boot and file copy are `setup_s`, not charged to `-t`); ask for ~1.5–2× that.
 
 ## Rules that prevent most mistakes
 

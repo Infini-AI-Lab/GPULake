@@ -80,6 +80,9 @@ class Backends:
     async def inspect(self, ref):
         return await self.local.inspect(ref)
 
+    async def exists_in(self, sb, cwd, paths):
+        return await self.local.exists_in(sb, cwd, paths) if hasattr(self.local, "exists_in") else []
+
     async def container_by_ip(self, ip):
         return await self.local.container_by_ip(ip)
 
@@ -127,6 +130,24 @@ class Backends:
     async def shutdown(self):
         for r in self.remotes:
             await r.shutdown()
+
+    def tools_of(self, backend: str):
+        r = next((r for r in self.remotes if r.name == backend), None)
+        return r.tools_of() if r else None
+
+    def exit_note(self, job_id, argv, code) -> str | None:
+        for r in self.remotes:
+            if job_id in r.ran:
+                return r.exit_note(job_id, argv, code)
+        return None
+
+    def start_note(self, job_id) -> str | None:
+        """What a starting remote job is waiting for (machine boot, copy), for the job view."""
+        for r in self.remotes:
+            n = r.start_note(job_id)
+            if n:
+                return n
+        return None
 
     def job_note(self, job_id) -> str | None:
         for r in self.remotes:

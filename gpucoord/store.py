@@ -63,6 +63,8 @@ class Store:
         # what the agent asked for (NULL: the scheduler picks): backends (JSON list) and a GPU type
         self._add_column("leases", "want_backends", "TEXT")
         self._add_column("leases", "want_gpu_type", "TEXT")
+        # seconds between 'starting' and 'running' (a rented machine's boot, copying the working directory)
+        self._add_column("jobs", "setup_s", "REAL")
 
     def _add_column(self, table: str, col: str, decl: str, backfill: str | None = None):
         if col not in {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}:

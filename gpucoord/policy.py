@@ -95,6 +95,8 @@ class Policy:
     def __init__(self, pcfg: dict):
         self.cfg = pcfg
         self.idle_reclaim = parse_duration(pcfg["idle_reclaim"])
+        self.idle_reclaim_contended = min(parse_duration(pcfg.get("idle_reclaim_contended", pcfg["idle_reclaim"])),
+                                          self.idle_reclaim)
         self.claim_deadline = parse_duration(pcfg.get("claim_deadline", 0))
         self.expiry_warning = parse_duration(pcfg["expiry_warning"])
         self.expiry_grace = parse_duration(pcfg["expiry_grace"])
@@ -183,7 +185,7 @@ class Policy:
             return Decision(False, reason=f"max {al.max_gpus_per_lease} GPUs per lease for your agent")
         if hours < self.min_hours:
             hours = self.min_hours
-            notes.append(f"hours raised to the minimum {self.min_hours:g}")
+            notes.append(f"time raised to the minimum, {self.min_hours * 60:g} min")
         if al.max_hours_per_lease is not None and hours > al.max_hours_per_lease:
             notes.append(f"hours clamped from {hours:g} to the per-lease max {al.max_hours_per_lease:g}; "
                          "use gpu_extend later if you need more")

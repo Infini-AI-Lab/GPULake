@@ -125,6 +125,37 @@ def api(method, path, body=None, timeout=330, stream=False, quiet=False):
         die("cannot reach coordinator at %s: %s" % (url, e))
 
 
+def hours_arg(s):
+    """A duration: 90s, 5m, 1.5h, 2d; a bare number is hours (0.1 = 6 min)."""
+    t = str(s).strip().lower()
+    try:
+        for suf, k in (("ms", 1 / 3600000.0), ("s", 1 / 3600.0), ("m", 1 / 60.0), ("h", 1.0), ("d", 24.0)):
+            if t.endswith(suf) and t[:-len(suf)].replace(".", "", 1).isdigit():
+                return float(t[:-len(suf)]) * k
+        return float(t)
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("%r: give a duration like 90s, 5m, 1.5h, or a number of hours" % s)
+
+
+def wait_job(job, secs):
+    """Wait up to secs for a job to end; its final (or current) view."""
+    deadline = time.time() + secs
+    while True:
+        left = deadline - time.time()
+        v = api("GET", "/v1/jobs/%s?wait_s=%d" % (job, max(0, min(left, 300))))
+        if v["state"] not in ("queued", "starting", "running") or left <= 0:
+            return v
+
+
+def job_exit(v):
+    if v["state"] in ("queued", "starting", "running"):
+        return 124  # still going (like timeout(1))
+    if v.get("exit_code") is not None:
+        return v["exit_code"]
+    return ERR
+
+
 def show(obj):
     print(json.dumps(obj, indent=1))
     sys.stdout.flush()
@@ -386,7 +417,7 @@ def main(argv):
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("request")
     p.add_argument("gpus", type=int)
-    p.add_argument("hours", type=float)
+    p.add_argument("hours", type=hours_arg, help="how long: 30m, 1h, 90s, or a number of hours")
     p.add_argument("-p", "--purpose", default="")
     p.add_argument("-w", "--wait", type=float, default=0, help="seconds to wait if queued")
     p.add_argument("--retry-denied", action="store_true", help="retry denials that clear by themselves (your other leases ending, budget window) within --wait")
@@ -396,7 +427,7 @@ def main(argv):
     p.add_argument("-t", "--timeout", type=float, default=300)
     p = sub.add_parser("extend")
     p.add_argument("lease")
-    p.add_argument("hours", type=float)
+    p.add_argument("hours", type=hours_arg)
     p = sub.add_parser("release")
     p.add_argument("lease", nargs="?")
     p.add_argument("--all", action="store_true", help="release every open (queued or granted) lease of this agent")
@@ -422,7 +453,7 @@ def main(argv):
     sub.add_parser("mcp", help="run a stdio MCP server that forwards to the coordinator (for agent harnesses)")
     p = sub.add_parser("batch")
     p.add_argument("-g", "--gpus", type=int, required=True)
-    p.add_argument("-t", "--hours", type=float, required=True)
+    p.add_argument("-t", "--hours", type=hours_arg, required=True, help="time limit: 5m, 90s, 1h, or hours")
     p.add_argument("-p", "--purpose", default="")
     p.add_argument("-w", "--wait", type=float, default=600, help="max seconds to wait in the queue")
     p.add_argument("--retry-denied", action="store_true", help="retry denials that clear by themselves (your other leases ending, budget window) within --wait")
@@ -435,10 +466,15 @@ def main(argv):
     p.add_argument("command", nargs=argparse.REMAINDER)
     p = sub.add_parser("submit")
     p.add_argument("-g", "--gpus", type=int, required=True)
-    p.add_argument("-t", "--hours", type=float, required=True, help="time limit of the job (e.g. 0.05 = 3 min)")
+    p.add_argument("-t", "--hours", type=hours_arg, required=True,
+                   help="time limit of the job: 5m, 90s, 1h, or a number of hours (0.05 = 3 min)")
     p.add_argument("-p", "--purpose", default="")
     p.add_argument("-w", "--wait", type=float, default=0,
                    help="with --retry-denied: keep retrying a denial that clears by itself for this long")
+    p.add_argument("--wait-end", type=float, default=0, metavar="SECONDS",
+                   help="wait up to this long for the job to end, then print the end of its output and exit with "
+                        "its exit code: submit, wait and read in one call")
+    p.add_argument("-q", "--quiet", action="store_true", help="print only the job id (J=$(gpurun submit -q ...))")
     p.add_argument("--retry-denied", action="store_true")
     add_choice(p)
     p.add_argument("--cwd")
@@ -543,29 +579,41 @@ def main(argv):
             sys.stderr.write("gpurun: denied (%s); retrying for up to %ds more\n" % (v.get("reason"), left))
             time.sleep(min(15, max(left, 1)))
         warn(v)
-        show(v)
+        if a.quiet and v.get("job_id") and v.get("state") not in ("denied", "failed"):
+            print(v["job_id"])
+        else:
+            show(v)
         if v.get("state") == "denied":
             return 4
         if v.get("state") == "failed":
             return ERR
         j = v["job_id"]
-        where = ("queue position %s" % v["queue_position"]) if v.get("queue_position") else v["state"]
-        sys.stderr.write("gpurun: %s submitted (%s). Keep working; `gpurun job %s --wait 600` waits for it and exits "
-                         "with its exit code, `gpurun logs %s` shows its output.\n" % (j, where, j, j))
+        left = a.wait_end
+        if left > 0:
+            sys.stderr.write("gpurun: %s submitted (%s); waiting up to %ds for it to end\n"
+                             % (j, ("queue position %s" % v["queue_position"]) if v.get("queue_position")
+                                else v["state"], left))
+            v = wait_job(j, left)
+            if not a.quiet:
+                show(v)
+            if v["state"] not in ("queued", "starting", "running"):
+                sys.stderr.write("gpurun: --- last 40 lines of %s's output (all of it: gpurun logs %s) ---\n" % (j, j))
+                out = getattr(sys.stdout, "buffer", sys.stdout)
+                out.write(api("GET", "/v1/jobs/%s/logs?tail=40" % j, stream=True).read())
+                out.flush()
+            else:
+                sys.stderr.write("gpurun: %s still %s; `gpurun job %s --wait 600` to keep waiting\n" % (j, v["state"], j))
+            return job_exit(v)
+        if not a.quiet:
+            where = ("queue position %s" % v["queue_position"]) if v.get("queue_position") else v["state"]
+            sys.stderr.write("gpurun: %s submitted (%s). Keep working; `gpurun job %s --wait 600` (or `gpurun job last "
+                             "--wait 600`) waits for it and exits with its exit code, `gpurun logs %s` shows its "
+                             "output.\n" % (j, where, j, j))
         return 0
     if a.cmd == "job":
-        deadline = time.time() + a.wait
-        while True:
-            left = deadline - time.time()
-            v = api("GET", "/v1/jobs/%s?wait_s=%d" % (a.job, max(0, min(left, 300))))
-            if v["state"] not in ("queued", "starting", "running") or left <= 0:
-                break
+        v = wait_job(a.job, a.wait)
         show(v)
-        if v["state"] in ("queued", "starting", "running"):
-            return 124  # still going (like timeout(1))
-        if v.get("exit_code") is not None:
-            return v["exit_code"]
-        return ERR
+        return job_exit(v)
     if a.cmd == "jobs":
         show(api("GET", "/v1/jobs"))
         return 0

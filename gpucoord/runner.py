@@ -71,6 +71,13 @@ class Sandbox:
         return any(path == m or path.startswith(m.rstrip("/") + "/") for m in self.mounts)
 
 
+async def missing_in_container(container: str, cwd: str, paths: list[str]) -> list[str]:
+    """Of these paths (relative to cwd), the ones that do not exist inside the container."""
+    script = 'cd "$1" 2>/dev/null || exit 0; shift; for f; do [ -e "$f" ] || printf "%s\\n" "$f"; done'
+    rc, out, _ = await sh("docker", "exec", container, "sh", "-c", script, "sh", cwd, *paths, timeout=20)
+    return [x for x in out.splitlines() if x] if rc == 0 else []
+
+
 async def sh(*args: str, timeout: float = 60) -> tuple[int, str, str]:
     p = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE,
                                              stderr=asyncio.subprocess.PIPE)
@@ -150,6 +157,9 @@ class DockerRunner:
         return {pid: GONE if c == GONE else (self._cid_lease.get(c) if c else None) for pid, c in cids.items()}
 
     # ------------------------------------------------------------- sandboxes
+    async def exists_in(self, sb: Sandbox, cwd: str, paths: list[str]) -> list[str]:
+        return await missing_in_container(sb.id, cwd, paths)
+
     async def inspect(self, ref: str) -> Sandbox | None:
         rc, out, _ = await sh("docker", "inspect", "--type", "container", ref)
         if rc != 0:

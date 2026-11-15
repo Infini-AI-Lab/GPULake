@@ -653,6 +653,10 @@ RUN set -e; if ! command -v sshd >/dev/null 2>&1 && ! [ -x /usr/sbin/sshd ]; the
 USER {user}
 '''
 
+# tools agents commonly run in GPU jobs: probed on each machine (shown by `gpurun gpus`)
+TOOLS = ("python3", "python", "pip", "nvcc", "ncu", "nsys", "nvidia-smi", "gcc", "g++", "make", "cmake", "ninja",
+         "git", "uv", "torchrun")
+
 _PUSHED: dict[str, asyncio.Lock] = {}   # image ref -> lock; shared by all backends (one push per image)
 _DONE: set[str] = set()
 
@@ -805,6 +809,9 @@ class PodBackend:
         self.snapshot_s: dict[int, float] = {}
         self.notes: dict[int, str] = {}
         self.boot_wait: dict[int, float] = {}   # job id -> seconds its start waited for the machine to come up
+        self._phase: dict[int, tuple] = {}      # starting job -> (phase, machine id, since)
+        self.tools: dict[str, list[str]] = {}   # image -> the TOOLS it has (probed on each machine's setup)
+        self.ran: set[int] = set()              # job ids started on this backend
         self._load()
 
     # ------------------------------------------------------------------ state
@@ -851,8 +858,49 @@ class PodBackend:
                                mem if s in leased else 0,
                                st.get("mem_total") or int(float(self.cfg.get("memory_gib", 0)) * 1024),
                                util if s in leased else 0,
-                               compute_cap=st.get("cc") or str(self.cfg.get("compute_cap", "")), max_sm_clock_mhz=0))
+                               compute_cap=st.get("cc") or str(self.cfg.get("compute_cap", "")),
+                               max_sm_clock_mhz=st.get("clk") or 0))
         return out
+
+    # typical time from rent to reachable, seen live (for the agent's expectations)
+    BOOT_TYPICAL = {"runpod": "30-90 s", "vast": "1-3 min", "modal": "a few seconds to 2 min", "daytona": "about 1 min",
+                    "docker": "a few seconds"}
+
+    def tools_of(self) -> list[str] | None:
+        """Tools on this backend's machines: probed (most recent image), or None before any machine started."""
+        if self.cfg.get("tools"):
+            return sorted(self.cfg["tools"])
+        return next(reversed(self.tools.values()), None) if self.tools else None
+
+    def exit_note(self, job_id, argv, code) -> str | None:
+        """Explain a 'command not found' (127) on a machine, whose image is not the sandbox's."""
+        if code != 127 or not argv:
+            return None
+        img = "your sandbox's image" if self.sandbox_image else f"image {self.image}"
+        have = self.tools_of()
+        return (f"exit 127 (command not found) on the {self.name} machine, which runs {img}: "
+                f"{os.path.basename(argv[0])} may not be there"
+                + (f" (it has: {', '.join(have)})" if have else "")
+                + ", or a file the command runs was not built yet. `--backend local` runs on this host.")
+
+    def start_note(self, job_id) -> str | None:
+        ph = self._phase.get(job_id)
+        if not ph:
+            return None
+        phase, mid, since = ph
+        if self.jobs.get(job_id) or not any(m.id == mid for m in self.machines.values()):
+            self._phase.pop(job_id, None)
+            return None
+        m = next(m for m in self.machines.values() if m.id == mid)
+        prov = self.cfg.get("provider", self.name)
+        if phase == "machine":
+            age = time.time() - m.created if m.created else time.monotonic() - since
+            limit = self.boot_timeout / 60
+            return (f"its {prov} machine is starting ({age:.0f} s so far; usually {self.BOOT_TYPICAL.get(prov, '1-3 min')}"
+                    f"). Your lease's clock starts when it is up. If it is not up within {limit:.0f} min the job is "
+                    f"put back in the queue for another machine.")
+        return (f"copying your working directory to the {prov} machine ({time.monotonic() - since:.0f} s so far); "
+                f"later jobs on the same machine copy only when the directory changed")
 
     def owns(self, uuid: str) -> bool:
         return uuid in self.slots
@@ -967,13 +1015,21 @@ class PodBackend:
 
     async def _setup(self, m: Machine, t: Transport):
         rc, out, err = await t.run(f"mkdir -p {WORK} && chmod 700 {WORK} && (nvidia-smi --query-gpu=name,"
-                                   f"memory.total,compute_cap --format=csv,noheader,nounits 2>/dev/null || true)")
+                                   f"memory.total,compute_cap,clocks.max.sm --format=csv,noheader,nounits 2>/dev/null"
+                                   f" || true)")
         if rc != 0:
             raise RunnerError(f"setting up {m.id} failed: {err.strip()}")
         for s, line in zip(m.slots, [x for x in out.splitlines() if x.strip()]):
             p = [x.strip() for x in line.split(",")]
             if len(p) >= 3:
-                self.gpu_static[s] = {"name": p[0], "mem_total": int(float(p[1])), "cc": p[2]}
+                clk = p[3] if len(p) > 3 and p[3].isdigit() else "0"
+                self.gpu_static[s] = {"name": p[0], "mem_total": int(float(p[1])), "cc": p[2], "clk": int(clk)}
+        # which common tools the machine's image has (agents see this in `gpurun gpus` before they submit)
+        probe = " ".join(TOOLS)
+        rc, out, _ = await t.run(IMAGE_ENV + f"for x in {probe}; do command -v $x >/dev/null 2>&1 && echo $x; done; "
+                                 "true", timeout=60)
+        if rc == 0:
+            self.tools[m.image] = sorted(set(out.split()))
         if self.cfg.get("setup"):   # once per machine, e.g. tools the image lacks
             t0 = time.monotonic()
             rc, out, err = await t.run(self.cfg["setup"], timeout=parse_duration(self.cfg.get("setup_timeout", "15m")))
@@ -1136,9 +1192,15 @@ class PodBackend:
         if m is None:
             raise RunnerError(f"no {self.name} machine for L{lease_id}")
         tb = time.monotonic()
-        t = await self.transport(m)   # immediate unless the machine is still starting
+        self._phase[job_id] = ("machine", m.id, tb)
+        try:
+            t = await self.transport(m)   # immediate unless the machine is still starting
+        except BaseException:
+            self._phase.pop(job_id, None)
+            raise
         self.boot_wait[job_id] = time.monotonic() - tb
         t0 = time.monotonic()
+        self._phase[job_id] = ("copy", m.id, t0)
         tar, digest = await self._pack(job_id, sb, cwd, snapshot, pretaken)
         try:
             if m.synced.get(cwd) != digest:
@@ -1163,7 +1225,9 @@ class PodBackend:
         rc, out, err = await t.run(launch, stdin=envs)
         if rc != 0 or not out.strip().isdigit():
             raise RunnerError(f"starting the job on {m.id} failed: {(err or out).strip()[-300:]}")
+        self._phase.pop(job_id, None)
         self.jobs[job_id] = RJob(job_id, m.id, lease_id, cwd, sb.id, user or "", int(out.strip()))
+        self.ran.add(job_id)
         self._save()
         open(self.log_path(job_id), "wb").close()
         self.notes[job_id] = (f"runs on a rented {self.name} machine: {cwd} was copied there, and the files the "

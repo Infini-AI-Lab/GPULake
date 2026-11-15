@@ -16,6 +16,16 @@ class GpuInfo:
     procs: list[tuple[int, int]] = field(default_factory=list)  # (pid, used MiB; -1 if NVML doesn't say)
     compute_cap: str = ""      # e.g. "9.0"
     max_sm_clock_mhz: int = 0
+    sm_count: int = 0          # streaming multiprocessors (0: unknown)
+    mem_bw_gbps: int = 0       # peak DRAM bandwidth, GB/s (0: unknown)
+
+
+CORES_PER_SM = {"7": 64, "8.0": 64}   # FP32 cores per SM; 128 for 8.6, 8.9, 9.x, 10.x, 12.x
+
+
+def sm_count(cuda_cores: int, cc: str) -> int:
+    per = CORES_PER_SM.get(cc) or CORES_PER_SM.get(cc.split(".")[0]) or 128
+    return cuda_cores // per if cuda_cores else 0
 
 
 class NvmlInventory:
@@ -41,7 +51,16 @@ class NvmlInventory:
                 clk = int(nv.nvmlDeviceGetMaxClockInfo(h, nv.NVML_CLOCK_SM))
             except Exception:
                 clk = 0
-            self._static[i] = (cc, clk)
+            try:
+                sms = sm_count(int(nv.nvmlDeviceGetNumGpuCores(h)), cc)
+            except Exception:
+                sms = 0
+            try:   # bus width (bits) x memory clock x 2 (double data rate)
+                bw = int(nv.nvmlDeviceGetMemoryBusWidth(h) / 8 * nv.nvmlDeviceGetMaxClockInfo(h, nv.NVML_CLOCK_MEM)
+                         * 2 / 1000)
+            except Exception:
+                bw = 0
+            self._static[i] = (cc, clk, sms, bw)
         return self._static[i]
 
     def gpus(self) -> list[GpuInfo]:
@@ -66,9 +85,9 @@ class NvmlInventory:
                         procs[p.pid] = max(procs.get(p.pid, -1), used // 2**20 if isinstance(used, int) else -1)
                 except nv.NVMLError:
                     pass
-            cc, clk = self._static_info(i, h)
+            cc, clk, sms, bw = self._static_info(i, h)
             out.append(GpuInfo(uuid, i, name, mem.used // 2**20, mem.total // 2**20, util, sorted(procs),
-                               sorted(procs.items()), cc, clk))
+                               sorted(procs.items()), cc, clk, sms, bw))
         return out
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 import datetime as dt
 import hashlib
 import json
@@ -58,6 +59,21 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def as_hours(v) -> float:
+    """Hours from a number (hours) or a duration string ("5m", "90s", "1.5h", "0.1")."""
+    if isinstance(v, (int, float)):
+        return float(v)
+    t = str(v).strip().lower()
+    try:
+        return float(t)
+    except ValueError:
+        pass
+    try:
+        return parse_duration(t) / 3600
+    except ValueError:
+        raise ApiError(400, f"bad time {v!r}: give hours (0.1) or a duration (90s, 5m, 1.5h)") from None
+
+
 def parse_id(s, prefix: str) -> int:
     s = str(s).strip()
     if s[:1].upper() == prefix:
@@ -91,6 +107,8 @@ class Coordinator:
         self.busy_mem = int(cfg["pool"]["busy_mem_mib"])
         self.respect_foreign = bool(cfg["pool"].get("respect_foreign", True))
         self.tick_s = parse_duration(cfg["server"]["tick"])
+        self._regrant: set[str] = set()
+        self._regrant_task = None
         self.public_url = cfg["server"]["public_url"]
         self.own_leftover = float(cfg["runner"].get("stop_timeout", 30)) + 30
         self.notify_before = parse_duration(cfg["runner"].get("notify_before", "5m"))
@@ -322,10 +340,19 @@ class Coordinator:
         return len([r for r in self.pool() if r["state"] == "active"])
 
     def _admit(self, p: Principal, gpus: int, hours: float):
-        d = self.policy.admit(p.user, p.agent, int(gpus), float(hours), self.capacity(),
+        d = self.policy.admit(p.user, p.agent, int(gpus), as_hours(hours), self.capacity(),
                               self._scope_leases(p.user, p.agent), self._scope_leases(p.user), self.clock())
         denial = None if d.ok else {"state": "denied", "reason": d.reason, "retry_at": iso(d.retry_at),
                                     "notes": d.notes, "retryable": d.retryable, "budgets": self.budgets(p)}
+        if denial and d.retryable and ("held or queued" in d.reason or "queued request" in d.reason):
+            # an agent's own work in flight: say what it is and how to queue the next job behind it
+            mine = [l for l in self.store.leases("user=? AND agent=? AND state IN ('queued','granted')",
+                                                 p.user, p.agent)]
+            what = ", ".join((f"J{l['autorun_job']}" if l.get("autorun_job") else f"L{l['id']}") + f" ({l['state']})"
+                             for l in mine)
+            denial["hint"] = (f"In flight: {what or 'nothing (it just ended: try again)'}. Wait for it "
+                              f"(`gpurun job last --wait 600`), or add `--retry-denied -w 1800` to this submit so it is "
+                              f"queued as soon as your limit allows, and keep working meanwhile.")
         return d, denial
 
     def _insert_lease(self, p: Principal, gpus: int, d, purpose: str, autorun_job: int | None = None,
@@ -377,6 +404,65 @@ class Coordinator:
             return False
         return self._type_ok(self.gpus.get(uuid), want_type) if want_type else True
 
+    def _wanted_by_queue(self, l: dict) -> bool:
+        """Could a queued request (of another agent) use one of this lease's GPUs?"""
+        return any(q["id"] != l["id"] and (q["user"], q["agent"]) != (l["user"], l["agent"]) and
+                   any(self._lease_gpu_ok(q, u) for u in l["gpu_uuids"]) for q in self._queue())
+
+    def _idle_limit(self, l: dict) -> float:
+        if self.policy.idle_reclaim_contended < self.policy.idle_reclaim and self._wanted_by_queue(l):
+            return self.policy.idle_reclaim_contended
+        return self.policy.idle_reclaim
+
+    def _gpu_label(self, uuid: str) -> str:
+        g = self.gpus.get(uuid)
+        if self._group(uuid) == "local":
+            return f"GPU {getattr(g, 'index', '?')}"
+        return uuid   # e.g. runpod:0
+
+    def _why_waiting(self, l: dict) -> list[str]:
+        """Why a queued lease has no GPUs yet, in the agent's terms: what each GPU it could get is doing."""
+        now = self.clock()
+        held, lingering = self._held(), self._lingering()
+        granted = {x["id"]: x for x in self.store.leases("state='granted'")}
+        q = [x["id"] for x in self._queue()]
+        out = []
+        ahead = q.index(l["id"]) if l["id"] in q else 0
+        if ahead:
+            out.append(f"{ahead} request(s) ahead of yours in the queue (served in order; short requests may "
+                       f"start earlier when they fit in a gap)")
+        reasons: dict[str, list[str]] = {}
+        for r in self.pool():
+            u = r["uuid"]
+            if r["state"] != "active" or not self._lease_gpu_ok(l, u):
+                continue
+            g = self.gpus.get(u)
+            if u in held:
+                h = granted.get(held[u])
+                mine = h and h["user"] == l["user"] and h["agent"] == l["agent"]
+                why = (f"in use by your own L{h['id']}" if mine else "in use by another agent's lease") + \
+                      (f" until {iso(h['expires'])[11:16]} at the latest" if h and h.get("expires") else "")
+            elif u in lingering:
+                why = "freed; a job of the previous lease is still stopping"
+            elif hasattr(self.runner, "allocatable") and not self.runner.allocatable(u):
+                why = "its backend is not renting machines right now (spend limit reached, or a machine just " \
+                      "failed to start: retried after a cool-down)"
+            elif self.respect_foreign and self._busy(u):
+                mem = getattr(g, "mem_used_mib", 0) or 0
+                why = (f"busy with work outside this coordinator (another user or service; {mem / 1024:.0f} GB "
+                       f"in use): it is not taken from them, and is used once they finish")
+            elif self.respect_foreign and now - self.foreign_at.get(u, -1e18) < self.settle:
+                why = (f"just freed by work outside this coordinator; usable from "
+                       f"{iso(self.foreign_at[u] + self.settle)[11:19]} (settle period)")
+            else:
+                why = "free, but reserved for a request ahead of yours" if ahead else "free (being assigned now)"
+            reasons.setdefault(why, []).append(self._gpu_label(u))
+        if not reasons:
+            out.append("no GPU in the pool matches this request right now")
+        for why, labels in reasons.items():
+            out.append(f"{', '.join(labels)}: {why}")
+        return out
+
     def _lease_gpu_ok(self, l: dict, uuid: str) -> bool:
         wb = json.loads(l["want_backends"]) if l.get("want_backends") else None
         return self._gpu_ok(uuid, l["user"], l["agent"], wb, l.get("want_gpu_type"))
@@ -425,6 +511,7 @@ class Coordinator:
         return self.lease_view(l)
 
     def extend(self, p: Principal, lid, hours: float) -> dict:
+        hours = as_hours(hours)
         l = self.own_lease(p, lid)
         if l["state"] != "granted":
             raise ApiError(409, f"L{l['id']} is {l['state']}, not granted")
@@ -469,6 +556,34 @@ class Coordinator:
             self.runner.lease_ended(l)   # e.g. a rented machine starts its keep-warm period
         log.info("L%d %s: %s", l["id"], state, reason)
         self.notify()
+        if l["gpu_uuids"]:
+            self._regrant_soon(l["gpu_uuids"])
+
+    def _regrant_soon(self, uuids):
+        """Hand released GPUs to queued work as soon as they are clear, not on the next tick: an exiting CUDA
+        process stays visible to NVML for a moment, so the release-time view still shows the GPU busy (measured:
+        0.38 s mean idle per hand-off with a 1 s tick). Re-read just those GPUs every 100 ms for up to 3 s."""
+        self._regrant.update(uuids)
+        if self._regrant_task is not None and not self._regrant_task.done():
+            return
+        try:
+            self._regrant_task = self.spawn(self._regrant_loop())
+        except RuntimeError:   # no event loop (direct calls in tests): the next tick does it
+            self._regrant.clear()
+
+    async def _regrant_loop(self):
+        deadline = time.monotonic() + 3.0
+        while self._regrant and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+            if not self._queue():
+                break
+            self.refresh_inventory()
+            lingering = self._lingering()
+            clear = {u for u in self._regrant if u not in lingering and not self._busy(u)}
+            if clear:
+                self._regrant -= clear
+                self.schedule()
+        self._regrant.clear()
 
     # ================================================================ scheduling
     def schedule(self):
@@ -598,11 +713,13 @@ class Coordinator:
             if running_by_lease.get(l["id"]) or l["id"] in self._own_active:
                 self.store.update_lease(l["id"], last_active=now)
                 l["last_active"] = now
+            limit = self._idle_limit(l)
             if now >= l["expires"] + self.policy.expiry_grace:
                 self.end_lease(l, "expired", "lease time (plus grace) ran out")
-            elif now - (l["last_active"] or l["granted"]) >= self.policy.idle_reclaim:
-                self.end_lease(l, "reclaimed", f"idle (no jobs, no GPU activity) for "
-                                               f"{self.policy.idle_reclaim/60:.0f} min")
+            elif now - (l["last_active"] or l["granted"]) >= limit:
+                self.end_lease(l, "reclaimed", f"idle (no jobs, no GPU activity) for {limit/60:.0f} min"
+                               + (" while others were waiting for its GPUs" if limit < self.policy.idle_reclaim
+                                  else ""))
         self._sample(now, running_by_lease)
         held = self._held()
         for r in self.pool():
@@ -870,7 +987,11 @@ class Coordinator:
                                                                    l["id"], jid):
                 self.store.update_lease(l["id"], granted=cur["granted"] + wait, expires=cur["expires"] + wait)
                 log.info("L%d: clock starts %.0fs later (its machine was starting)", l["id"], wait)
-        self.store.update_job(jid, state="running", container=name,
+        j0 = self.store.job(jid)
+        t_run = self.clock()
+        setup = max(0.0, t_run - j0["started"]) if j0 and j0["started"] is not None else None
+        # run_s counts from here: a rented machine's boot and the copy are setup_s, not the job's run time
+        self.store.update_job(jid, state="running", container=name, started=t_run, setup_s=setup,
                               snapshot_s=getattr(self.runner, "snapshot_s", {}).get(jid))
         self.detached_at[jid] = self.clock()
         if self.store.lease(l["id"])["state"] != "granted":  # lease ended while starting
@@ -879,6 +1000,31 @@ class Coordinator:
         return True
 
     # ---------------------------------------------------------------- submitted jobs
+    INTERPRETERS = {"python", "python3", "bash", "sh", "zsh", "node", "ruby", "perl", "torchrun", "accelerate"}
+    SCRIPT_EXT = (".py", ".sh", ".js", ".rb", ".pl")
+
+    async def _missing_files(self, sb: Sandbox, cwd: str, argv: list[str]) -> list[str]:
+        """Files the command names that do not exist in the sandbox: the program itself when given as a path
+        (./run, build/bench), or the script an interpreter is to run (python bench.py). Only definite cases."""
+        paths = []
+        if "/" in argv[0]:
+            paths.append(argv[0])
+        elif os.path.basename(argv[0]) in self.INTERPRETERS or argv[0].startswith("python3."):
+            for x in argv[1:]:
+                if x.startswith("-"):
+                    if x in ("-c", "-m"):
+                        return []   # inline code or a module: nothing to check
+                    continue
+                if x.endswith(self.SCRIPT_EXT):
+                    paths.append(x)
+                break
+        if not paths or not hasattr(self.runner, "exists_in"):
+            return []
+        try:
+            return await self.runner.exists_in(sb, cwd, paths)
+        except Exception:
+            return []   # never block a submit on the check itself
+
     async def submit(self, p: Principal, gpus: int, hours: float, argv: list[str], purpose: str = "",
                      cwd: str | None = None, env: dict | None = None, user: str | None = None,
                      snapshot: bool | None = None, backend=None, gpu_type=None) -> dict:
@@ -897,10 +1043,15 @@ class Coordinator:
         unfit = self._unfit(p, int(gpus), want)
         if unfit:
             return unfit
+        cwd = cwd or sb.workdir
+        missing = await self._missing_files(sb, cwd, argv)
+        if missing:   # fail now, not after waiting in the queue (and, on a rented GPU, after its machine boots)
+            return {"state": "denied", "retryable": False,
+                    "reason": f"{', '.join(missing)} not found in your sandbox (relative to {cwd}): build or create it "
+                              f"before submitting (the job runs exactly this command, from this directory)"}
         d, denial = self._admit(p, gpus, hours)
         if denial:
             return denial
-        cwd = cwd or sb.workdir
         snapshot = self._snapshot_choice(snapshot, env, sb)
         warnings = self._cwd_warnings(cwd, sb, snapshot)
         if not snapshot and sb.shared_path(cwd):
@@ -1014,6 +1165,8 @@ class Coordinator:
         if not j:
             return
         now = self.clock()
+        if error is None and hasattr(self.runner, "exit_note"):
+            error = self.runner.exit_note(jid, j["argv"], code)   # e.g. a tool missing on a rented machine
         self.store.update_job(jid, state="exited" if code is not None else "lost", exit_code=code,
                               ended=now, error=error)
         l = self.store.lease(j["lease_id"])
@@ -1032,9 +1185,19 @@ class Coordinator:
         self.schedule()
 
     def own_job(self, p: Principal, jid) -> dict:
+        """A job of this agent by id, or "last" for its newest one."""
+        mine = lambda n: self.store.jobs("id IN (SELECT id FROM jobs WHERE user=? AND agent=? ORDER BY id DESC "
+                                         "LIMIT ?)", p.user, p.agent, n)[::-1]
+        if str(jid).strip().lower() in ("last", "latest"):
+            js = mine(1)
+            if not js:
+                raise ApiError(404, "you have no jobs yet")
+            return js[0]
         j = self.store.job(parse_id(jid, "J"))
         if not j or j["user"] != p.user or j["agent"] != p.agent:
-            raise ApiError(404, f"no job {jid} for this agent")
+            recent = ", ".join(f"J{x['id']} ({x['state']})" for x in mine(4))
+            raise ApiError(404, f"no job {jid} for this agent (job ids are shared by all agents, so yours are not "
+                                f"consecutive). Yours, newest first: {recent or 'none yet'}; `last` means your newest")
         return j
 
     async def stop_job(self, p: Principal, jid) -> dict:
@@ -1115,6 +1278,14 @@ class Coordinator:
             if l["foreign_since"] is not None:
                 v["foreign"] = [dict(f, since=iso(l["foreign_since"])) for f in json.loads(l["foreign_json"] or "[]")]
                 v["warnings"].append(self._foreign_text(l))
+            if not l.get("autorun_job") and self._wanted_by_queue(l):
+                lim = self._idle_limit(l)
+                idle = now - (l["last_active"] or l["granted"])
+                v["others_waiting"] = True
+                v["warnings"].append(
+                    f"other agents are waiting for these GPUs: this lease is reclaimed after {lim/60:.0f} min with no "
+                    f"job running (idle {idle/60:.0f} min now). Release it while you think or edit, and use "
+                    f"`gpurun submit` for each run instead of holding a lease.")
             v["hint"] = (f"Run GPU commands with `gpurun L{l['id']} -- <cmd>` (or the gpu_run tool). "
                          f"Release with `gpurun release L{l['id']}` as soon as you are done.")
             if l.get("autorun_job"):
@@ -1125,6 +1296,7 @@ class Coordinator:
             q = self._queue()
             v["queue_position"] = 1 + [x["id"] for x in q].index(l["id"])
             v["eta"] = iso(self.eta.get(l["id"]))
+            v["waiting_for"] = self._why_waiting(l)
             v["hint"] = f"Queued. Wait with `gpurun wait L{l['id']}` (or gpu_wait)."
             if l.get("autorun_job"):
                 v["hint"] = f"Queued; the submitted job J{l['autorun_job']} starts by itself when it is granted."
@@ -1207,7 +1379,7 @@ class Coordinator:
             v["submitted_at"] = iso(j["created"])
             v["gpus"], v["hours"] = l["gpus"], round(l["hours"], 3)
             if started is not None:
-                v["queued_s"] = round(started - j["created"], 1)
+                v["queued_s"] = round(max(0.0, started - (j.get("setup_s") or 0) - j["created"]), 1)
             if j["state"] == "queued" and l["state"] == "queued":
                 q = self._queue()
                 ids = [x["id"] for x in q]
@@ -1216,13 +1388,22 @@ class Coordinator:
                     v["eta"] = iso(self.eta.get(l["id"]))
                 v["hint"] = (f"Queued; it starts by itself. Keep working, then `gpurun job J{j['id']} --wait 600` "
                              f"(exits with the job's exit code) and `gpurun logs J{j['id']}`.")
+        if j["state"] == "queued" and l and l["state"] == "queued":
+            v["waiting_for"] = self._why_waiting(l)
+        if j["state"] == "starting":
+            note = self.runner.start_note(j["id"]) if hasattr(self.runner, "start_note") else None
+            if note:
+                v["waiting_for"] = [note]
         if l and l["gpu_uuids"] and j["state"] != "queued":
             v["gpu_indices"] = [getattr(self.gpus.get(u), "index", None) for u in l["gpu_uuids"]]
+            v["gpus_on"] = [self._gpu_label(u) for u in l["gpu_uuids"]]
         if started is not None:
             v["started_at"] = iso(started)
             end = j["ended"] if j["ended"] is not None else (self.clock() if j["state"] == "running" else None)
-            if end is not None:
+            if end is not None and j["state"] != "starting":
                 v["run_s"] = round(end - started, 1)
+        if j.get("setup_s"):
+            v["setup_s"] = round(j["setup_s"], 1)   # before it ran: machine boot, copying the working directory
         if j["exit_code"] is not None:
             v["exit_code"] = j["exit_code"]
         if j["ended"] is not None:
@@ -1270,7 +1451,11 @@ class Coordinator:
                 continue
             m = groups.setdefault((g.name, g.compute_cap, g.mem_total_mib, backend), {
                 "backend": backend, "name": g.name, "count": 0, "compute_capability": g.compute_cap or None,
-                "memory_gib": round(g.mem_total_mib / 1024, 1) or None, "max_sm_clock_mhz": g.max_sm_clock_mhz or None})
+                "memory_gib": round(g.mem_total_mib / 1024, 1) or None, "max_sm_clock_mhz": g.max_sm_clock_mhz or None,
+                "sm_count": getattr(g, "sm_count", 0) or None, "peak_mem_bw_gbps": getattr(g, "mem_bw_gbps", 0) or None})
+            if backend != "local" and hasattr(self.runner, "tools_of"):
+                tools = self.runner.tools_of(backend)
+                m["tools"] = tools if tools is not None else "known once a machine has started"
             if backend != "local":
                 img = self.runner.image_of(backend)
                 m["where"] = (f"rented on demand ({backend}): a job there runs in "

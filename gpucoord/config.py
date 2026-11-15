@@ -57,6 +57,9 @@ DEFAULTS: dict = {
     },
     "policy": {
         "idle_reclaim": "15m",
+        # ... and this soon while a queued request could use the lease's GPUs (others are waiting): measured
+        # with real agents, held leases sat idle 57% of the time while other agents queued up to 73 min
+        "idle_reclaim_contended": "5m",
         # A grant made while the request was queued must be claimed (the agent is told about it by any
         # call) within this long, or it goes back to the end of the queue; a second miss cancels it.
         # The lease clock and charging start at the claim. 0 disables (clock starts at the grant).

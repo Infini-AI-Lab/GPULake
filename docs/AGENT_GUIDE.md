@@ -75,8 +75,8 @@ You have two interfaces. Use whichever your harness gives you; both talk to the 
 | `gpurun gpus` | The GPUs you may use: backend (`local`, or a rented-machine backend such as `runpod`), name, compute capability, memory, and the `nvcc_arch` / `TORCH_CUDA_ARCH_LIST` to compile for in your sandbox. Needs no GPU. |
 | `--backend NAME[,NAME]`, `--gpu-type MODEL\|CC` (on `request`, `batch`, `submit`; MCP `backend`, `gpu_type`) | Choose where to run (e.g. `--backend local`) or what (e.g. `--gpu-type 4090`, `--gpu-type 8.9`). Omitted: the scheduler picks, local GPUs first. A choice nothing here can match is denied at once, with the options. |
 | `gpurun batch -g GPUS -t HOURS -p "purpose" [-w SECS] [--retry-denied] -- CMD...` | Request + wait + run + release in one command, blocking. |
-| `gpurun submit -g GPUS -t HOURS -p "purpose" [--snapshot] -- CMD...` | Queue CMD as a job and return at once with its `job_id`. It starts by itself when GPUs are free and releases them when it exits. `-t` is its time limit. With `--snapshot` it runs your sandbox as it was at submit time. Exit 0 accepted, 4 denied. |
-| `gpurun job JOB [--wait SECS]` | A job's state (`queued`, `running`, `exited`, ...), `queue_position`, `queued_s`, `run_s`. With `--wait` it blocks until the job ends and exits with the job's exit code (**124** if it is still going). |
+| `gpurun submit -g GPUS -t TIME -p "purpose" [--snapshot] [-q] [--wait-end SECS] -- CMD...` | Queue CMD as a job and return at once with its `job_id` (`-q`: print only the id, for `J=$(...)`). It starts by itself when GPUs are free and releases them when it exits. `-t` is its time limit (`3m`, `90s`, `1h`; a bare number is hours). With `--wait-end` it also waits for the job, prints the end of its output and exits with its exit code. With `--snapshot` it runs your sandbox as it was at submit time. A program or script that does not exist in your sandbox is refused at once. Exit 0 accepted, 4 denied. |
+| `gpurun job JOB [--wait SECS]` | A job's state (`queued`, `starting`, `running`, `exited`, ...), `queue_position` and `waiting_for` (why it waits), `queued_s`, `setup_s` (a rented machine's boot and copy), `run_s`. With `--wait` it blocks until the job ends and exits with the job's exit code (**124** if it is still going). `JOB` may be `last`: your newest job. |
 | `gpurun jobs` | Your recent jobs. |
 | `gpurun mcp` | A stdio MCP server with the tools of §4 (for harnesses that start MCP servers as commands). |
 
@@ -136,15 +136,18 @@ gpurun gpus                     # once: e.g. "NVIDIA H200 NVL", compute capabili
 mkdir -p runs/v3 && cp solution.cu runs/v3/
 nvcc -O3 -arch=sm_90 -Xptxas -v -o runs/v3/bench harness.cu runs/v3/solution.cu   # -Xptxas -v: regs/spills
 # GPU: one short job with everything you want to measure for this candidate
-gpurun submit -g 1 -t 0.05 -p "v3: correctness + benchmark" -- sh -c 'cd runs/v3 && ./bench > out.txt 2>&1'
+J=$(gpurun submit -q -g 1 -t 3m -p "v3: correctness + benchmark" -- sh -c 'cd runs/v3 && ./bench > out.txt 2>&1')
 # CPU, while v3 is queued or running: write v4 (do not edit runs/v3)
 ...
-gpurun job J17 --wait 600; cat runs/v3/out.txt            # result of v3, then decide what v5 tries
+gpurun job $J --wait 600; cat runs/v3/out.txt             # result of v3, then decide what v5 tries
 ```
 - One job per candidate with all its checks beats many tiny jobs: each job costs about a second to
   start, plus any wait in the queue.
-- Keep at most one or two jobs in flight, and ask for honest times: short requests start sooner because
-  they fit into gaps the scheduler can see, and a job is stopped when it exceeds its time.
+- Keep few jobs in flight (your limit is in `gpurun status`; `--retry-denied -w 1800` queues a submit as
+  soon as it allows), and ask for honest times: short requests start sooner because they fit into gaps the
+  scheduler can see, and a job is stopped when it exceeds its time.
+- Wait with one `gpurun job $J --wait 600`, not a loop of sleeps and status checks; `waiting_for` in the
+  job's view says what it waits for.
 
 #### Getting the most out of each GPU job
 

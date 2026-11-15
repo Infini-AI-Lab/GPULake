@@ -48,7 +48,7 @@ TOOLS = [
                     "or denied (see reason and retry_at). Usage is charged in GPU-hours against your budget.",
      "inputSchema": {"type": "object", "properties": {
          "gpus": {"type": "integer", "minimum": 1, "description": "Number of GPUs"},
-         "hours": {"type": "number", "exclusiveMinimum": 0, "description": "How long you need them, e.g. 0.5"},
+         "hours": {"type": ["number", "string"], "description": "How long you need them: hours (0.5) or a duration ('30m')"},
          "purpose": {"type": "string", "description": "One line: what the GPUs are for"},
          "backend": {"type": "string", "description": "Optional: where to run, e.g. local, runpod, vast "
                                                         "(comma-separated for several). Omit to let the scheduler "
@@ -110,7 +110,7 @@ TOOLS = [
                     "stopped if it runs past it. Put several measurements in one job rather than many tiny ones.",
      "inputSchema": {"type": "object", "properties": {
          "gpus": {"type": "integer", "minimum": 1},
-         "hours": {"type": "number", "exclusiveMinimum": 0, "description": "Time limit for the job, e.g. 0.05"},
+         "hours": {"type": ["number", "string"], "description": "Time limit for the job: hours (0.05) or a duration ('3m', '90s')"},
          "command": {"type": "string", "description": "Shell command, run with sh -c"},
          "purpose": {"type": "string"},
          "backend": {"type": "string", "description": "Optional: where to run, e.g. local, runpod, vast "
