@@ -241,7 +241,7 @@ lease nears expiry, `warnings` say so.
 * **Restart-safe:** leases and jobs live in SQLite. Running job containers are
   re-attached when the daemon starts again.
 
-## GPU backends: local GPUs, RunPod, Vast.ai
+## GPU backends: local GPUs, RunPod, Vast.ai, Modal, Daytona
 
 Every pool GPU belongs to a backend, and the coordinator talks to all of them through one interface
 (`gpucoord/backends.py`): an inventory of GPUs, and a runner that starts, follows, signals and stops jobs.
@@ -250,8 +250,10 @@ Every pool GPU belongs to a backend, and the coordinator talks to all of them th
   volumes and localhost (above).
 * **remote** (`backends:` in the config, `gpucoord/remote.py`): machines rented on demand. A backend has
   `slots` pool GPUs, named `<backend>:0`, `<backend>:1`, ...; add them to the pool like local GPUs.
-  Providers: `runpod`, `vast`, and `docker` (a container on this host stands in for the rented machine:
-  the whole remote path, for free, for tests and demos).
+  Providers: `runpod` and `vast` (machines reached over SSH), `modal` and `daytona` (sandbox platforms driven
+  through their Python SDKs: `pip install 'gpucoord[modal]'` / `'gpucoord[daytona]'`; no SSH), and `docker`
+  (a container on this host stands in for the rented machine: the whole remote path, for free, for tests and
+  demos).
 
 ```yaml
 pool:
@@ -269,8 +271,26 @@ backends:
   # vast:   {provider: vast, api_key_file: ~/.gpucoord/vast_key, gpu_type: "RTX 3090", slots: 1,
   #          image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-runtime, max_price_per_hour: 3,
   #          min_reliability: 0.97, min_inet_down_mbps: 200}   # picks the cheapest offer that qualifies
+  # modal:  {provider: modal, token_file: ~/.gpucoord/modal, gpu_type: [L4, A10G, T4], create_wait: 2m,
+  #          slots: 1, image: nvidia/cuda:12.8.1-devel-ubuntu24.04}
+  # daytona: {provider: daytona, api_key_file: ~/.gpucoord/daytona, gpu_type: RTX-4090, usd_per_hour: 0.6,
+  #          slots: 1, image: nvidia/cuda:12.8.1-devel-ubuntu24.04}
   # sim:    {provider: docker, gpus: [3], image: my-cuda-image, slots: 1}
 ```
+
+Modal and Daytona notes:
+
+* **Modal**: `token_file` holds the `modal token set --token-id ... --token-secret ...` line (or the two values);
+  the credentials stay in memory, no Modal profile is written. Modal does not refuse a request for a GPU type
+  that is busy, it queues it silently, so each type in `gpu_type` gets `create_wait` before the next is tried
+  (seen live: no L4 for minutes, an A10G at once). The image is built on Modal before that wait starts (the
+  13 GB task image: 125 s the first time). Logs stream; spend uses Modal's list prices (`usd_per_hour` to
+  override). `image: sandbox` works: the read-only pull token goes to Modal as an ephemeral secret.
+* **Daytona**: `gpu_type` is one of its types (`H100`, `H200`, `B200`, `L40S`, `RTX-4090`, `RTX-5090`, ...);
+  GPU sandboxes are ephemeral (deleted when stopped). Its SDK runs a command to completion without stdin, so
+  data moves through files and a job's log is fetched every few seconds instead of followed. Private images
+  come from registries set up in the Daytona dashboard, so `image: sandbox` is not supported there. GPUs need
+  GPU credits on the Daytona organization. Set `usd_per_hour` for spend accounting.
 
 How a lease on remote GPUs works:
 

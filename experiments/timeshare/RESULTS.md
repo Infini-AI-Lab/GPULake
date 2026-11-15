@@ -270,3 +270,20 @@ RunPod's hourly REST limit (now: GraphQL fallback; one pod was terminated throug
 Vast.ai offers on a busy market (now: up to 10 offers, then a second search), and local snapshot images left
 behind by remote `--snapshot` jobs (now dropped). Cloud spend since the $5 cap, all testing: RunPod $1.44,
 Vast.ai $0.84.
+
+### E5c: Modal and Daytona backends
+
+Same smoke job as E5 (nvcc build + run on the GPU, env filtering, files copied back, a live log, a signal,
+stop), from a local sandbox, through `PodBackend`:
+
+| | result |
+|---|---|
+| Modal, `gpu_type: [L4, A10G, T4]` | no L4 within 90 s, then an A10G in 0.4 s; ready 2 s later; every check passed; $0.007 |
+| Modal, `image: sandbox` (the 13 GB private ghcr task image, read-only token) | image built on Modal in 125 s, A10G; the task's `build.sh` compiled and ran with the image's CUTLASS / flashinfer |
+| Daytona, RTX-4090 | refused: "Organization doesn't have GPU credits" (account setting) |
+| Daytona, same path on a CPU-only sandbox | every check passed except the GPU ones (exit code, env filtering, copy back, polled log, signal, stop, cleanup) |
+
+Found on the way: Modal's `Sandbox.create` waits silently while no GPU of the type is free (three 7- to
+15-minute hangs on L4 before this was understood; an abandoned request leaves no sandbox, checked); Daytona
+GPU sandboxes must be ephemeral; Daytona deletes asynchronously (the listing now skips sandboxes being
+destroyed).

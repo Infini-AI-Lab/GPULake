@@ -193,8 +193,11 @@ needs_docker = pytest.mark.skipif(
 
 
 @needs_docker
-async def test_remote_job_end_to_end(tmp_path):
+@pytest.mark.parametrize("streams", [True, False], ids=["followed-log", "polled-log"])
+async def test_remote_job_end_to_end(tmp_path, monkeypatch, streams):
+    """polled-log: a transport that cannot follow a growing log (Daytona's SDK) gets it in polled pieces."""
     from gpucoord.runner import DockerRunner
+    monkeypatch.setattr(remote.DockerExec, "streams", streams)
     name = f"gctest-sb-{os.getpid()}"
     subprocess.run(["docker", "run", "-d", "--name", name, "--entrypoint", "sleep", IMG, "infinity"], check=True,
                    capture_output=True)
@@ -485,3 +488,80 @@ async def test_runpod_falls_back_to_graphql_when_rest_is_rate_limited():
     assert [c[1] for c in calls] == ["abc", "graphql", "abc", "graphql"]
     assert 'podTerminate(input: {podId: "abc"})' in calls[1][2]["query"]
     assert s["state"] == "running" and (s["transport"].host, s["transport"].port) == ("1.2.3.4", 4022)
+
+
+
+class _LocalDaytonaSandbox:
+    """Daytona's SDK surface used by DaytonaTransport, run on this host: exec without stdin, files up / down."""
+    id = "local"
+
+    class process:
+        @staticmethod
+        async def exec(command, timeout=None, cwd=None, env=None):
+            p = await asyncio.create_subprocess_shell(command, stdout=asyncio.subprocess.PIPE,
+                                                      stderr=asyncio.subprocess.STDOUT)
+            out, _ = await p.communicate()
+            return type("R", (), {"exit_code": p.returncode, "result": out.decode()})()
+
+    class fs:
+        @staticmethod
+        async def upload_file(src, dst, timeout=1800):
+            data = open(src, "rb").read() if isinstance(src, str) else src
+            open(dst, "wb").write(data)
+
+        @staticmethod
+        async def download_file(path):
+            return open(path, "rb").read()
+
+
+async def test_daytona_transport_moves_stdin_and_stdout_through_files(tmp_path):
+    t = remote.DaytonaTransport(_LocalDaytonaSandbox())
+    assert not t.streams
+    big = tmp_path / "in.bin"
+    big.write_bytes(os.urandom(300_000))
+    out = tmp_path / "out.bin"
+    rc, _, _ = await t.run("cat", stdin_file=str(big), stdout_file=str(out))
+    assert rc == 0 and out.read_bytes() == big.read_bytes()   # binary-safe both ways
+    rc, o, _ = await t.run("read x; echo got-$x; exit 4", stdin="abc\n")
+    assert (rc, o.strip()) == (4, "got-abc")
+    assert not [f for f in os.listdir("/tmp") if f.startswith(".gpucoord-in-") or f.startswith(".gpucoord-out-")]
+
+
+async def test_modal_waits_a_bounded_time_per_gpu_type_then_falls_back():
+    """Modal queues a request for a busy GPU type silently: the provider moves on to the next type."""
+    made = []
+
+    class Image:
+        @staticmethod
+        def from_registry(ref, secret=None, add_python=None):
+            return Image()
+
+        class build:
+            @staticmethod
+            async def aio(app):
+                return Image()
+
+    class Sandbox:
+        class create:
+            @staticmethod
+            async def aio(*cmd, gpu=None, **kw):
+                if gpu.startswith("L4"):
+                    await asyncio.sleep(3600)   # no L4 free: Modal never answers
+                made.append((gpu, kw["tags"]))
+                return type("SB", (), {"object_id": "sb-1"})()
+
+    fake = type("modal", (), {"Image": Image, "Sandbox": Sandbox,
+                              "Secret": type("Secret", (), {"from_dict": staticmethod(lambda d: d)})})
+    p = remote.Modal.__new__(remote.Modal)
+    p.cfg = {"gpu_type": ["L4", "A10G"], "create_wait": "0.2s", "_name": "modal"}
+
+    async def _c():
+        return fake, None, None
+    p._c = _c
+    t0 = time.monotonic()
+    mid, cost = await p.create("gc-modal-L1", 1, "img", "", None)
+    assert (mid, made) == ("sb-1", [("A10G", {"gpucoord": "gc-modal-L1"})]) and time.monotonic() - t0 < 5
+    assert cost == remote.MODAL_PRICES["A10G"]
+    p.cfg["gpu_type"] = ["L4"]
+    with pytest.raises(RunnerError, match="no free L4"):
+        await p.create("gc-modal-L2", 1, "img", "", None)

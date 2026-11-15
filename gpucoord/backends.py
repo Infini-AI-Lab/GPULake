@@ -5,7 +5,7 @@ implements both and routes each call to the backend that owns the GPU or the job
 
   local            this host's GPUs (NVML) and Docker job containers next to the sandbox (gpucoord.runner)
   <name>           a remote backend from `backends:` in the config (gpucoord.remote): machines rented from
-                   RunPod or Vast.ai, or local containers standing in for them (provider: docker)
+                   RunPod or Vast.ai, sandboxes on Modal or Daytona, or local containers standing in (docker)
 
 A pool GPU belongs to exactly one backend: local GPUs by their NVML UUID, remote ones by slot name
 ("runpod:0"). Job names say where a job runs: "<instance>-j12" locally, "runpod/j12" remotely. Sandboxes are

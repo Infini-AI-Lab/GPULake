@@ -1,5 +1,5 @@
-"""Remote GPU machines (RunPod, Vast.ai, or a local Docker container standing in for one) behind the runner
-interface the coordinator uses for local GPUs.
+"""Remote GPU machines (RunPod, Vast.ai; Modal and Daytona sandboxes; or a local Docker container standing in
+for one) behind the runner interface the coordinator uses for local GPUs.
 
 A remote backend owns `slots` pool GPUs, named "<backend>:0", "<backend>:1", ... A lease granted on k of them
 gets one machine with k GPUs: created when the lease is granted, kept warm for `keep_warm` after it ends (only
@@ -11,9 +11,11 @@ the files it creates or changes there are copied back when it exits. Other paths
 are not shared. Output streams back into the same per-job log file as a local job.
 
 Providers differ only in how a machine is created, looked up, terminated and listed:
-  create(name, gpus, image, pubkey) -> (machine id, $/hour)
+  create(name, gpus, image, pubkey, pull_auth) -> (machine id, $/hour)
   status(id) -> {"state": "booting" | "running" | "gone", "transport": Transport | None, "detail": str}
   terminate(id); list(prefix) -> [machine id]
+The transport runs shell commands there: SSH (RunPod, Vast.ai), docker exec (docker), or the platform's SDK
+(Modal, Daytona). A transport that cannot follow a growing file (Daytona) has the job's log polled instead.
 """
 from __future__ import annotations
 
@@ -66,6 +68,7 @@ class _Later(Exception):
 
 class Transport:
     """Runs shell commands on a machine."""
+    streams = True   # can follow a growing log live (else the backend polls it)
 
     def argv(self, cmd: str) -> list[str]:
         raise NotImplementedError
@@ -395,7 +398,239 @@ class DockerMachines:
         return [n for n in out.split() if n.startswith(prefix)]
 
 
-PROVIDERS = {"runpod": RunPod, "vast": Vast, "docker": DockerMachines}
+# ---------------------------------------------------------------------------- sandbox platforms (SDK, no SSH)
+class ModalTransport(Transport):
+    """Commands in a Modal Sandbox through the SDK: binary-safe stdin/stdout streams."""
+
+    def __init__(self, sb):
+        self.sb = sb
+
+    def __repr__(self):
+        return f"modal sandbox {self.sb.object_id}"
+
+    async def run(self, cmd, stdin=None, stdin_file=None, stdout_file=None, timeout=120):
+        try:
+            return await asyncio.wait_for(self._run(cmd, stdin, stdin_file, stdout_file), timeout)
+        except asyncio.TimeoutError:
+            return -1, "", f"timeout after {timeout:.0f}s"
+
+    async def _run(self, cmd, stdin, stdin_file, stdout_file):
+        p = await self.sb.exec.aio("sh", "-c", cmd, text=False)
+        data = stdin.encode() if isinstance(stdin, str) else stdin
+        if stdin_file:
+            with open(stdin_file, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    p.stdin.write(chunk)
+                    await p.stdin.drain.aio()
+        elif data:
+            p.stdin.write(data)
+            await p.stdin.drain.aio()
+        p.stdin.write_eof()
+        await p.stdin.drain.aio()
+        out, err = bytearray(), bytearray()
+        f = open(stdout_file, "ab") if stdout_file else None
+        try:
+            async def pump(stream, sink):
+                async for chunk in stream:
+                    if sink is None:
+                        f.write(chunk)
+                        f.flush()
+                    else:
+                        sink.extend(chunk)
+            await asyncio.gather(pump(p.stdout, None if f else out), pump(p.stderr, err))
+        finally:
+            if f:
+                f.close()
+        rc = await p.wait.aio()
+        return rc, out.decode(errors="replace"), err.decode(errors="replace")
+
+
+class DaytonaTransport(Transport):
+    """Commands in a Daytona sandbox through the SDK. Its exec returns when the command ends and has no stdin,
+    so data goes through files (upload / download) and logs are polled, not followed."""
+    streams = False
+
+    def __init__(self, sb):
+        self.sb = sb
+
+    def __repr__(self):
+        return f"daytona sandbox {self.sb.id}"
+
+    async def run(self, cmd, stdin=None, stdin_file=None, stdout_file=None, timeout=120):
+        import secrets as _s
+        tag = _s.token_hex(6)
+        fin, fout = f"/tmp/.gpucoord-in-{tag}", f"/tmp/.gpucoord-out-{tag}"
+        try:
+            if stdin_file is not None or stdin is not None:
+                await self.sb.fs.upload_file(stdin_file if stdin_file else
+                                             (stdin.encode() if isinstance(stdin, str) else stdin), fin)
+                cmd = f"({cmd}) < {fin}"
+            if stdout_file:
+                cmd = f"({cmd}) > {fout}"
+            r = await self.sb.process.exec(f"sh -c {shlex.quote(cmd + f'; rc=$?; rm -f {fin}; exit $rc')}",
+                                           timeout=int(timeout))
+            if stdout_file:
+                data = await self.sb.fs.download_file(fout)
+                with open(stdout_file, "ab") as f:
+                    f.write(data or b"")
+                await self.sb.process.exec(f"rm -f {fout}", timeout=30)
+            return int(r.exit_code), r.result or "", ""
+        except asyncio.TimeoutError:
+            return -1, "", f"timeout after {timeout:.0f}s"
+        except Exception as e:   # the SDK raises on transport errors: report like a failed command
+            return 255, "", f"{type(e).__name__}: {e}"
+
+
+# list prices, $/GPU-hour, for spend accounting where the platform does not say (override with usd_per_hour)
+MODAL_PRICES = {"T4": 0.59, "L4": 0.80, "A10G": 1.10, "A10": 1.10, "L40S": 1.95, "A100": 2.10, "A100-40GB": 2.10,
+                "A100-80GB": 2.50, "H100": 3.95, "H200": 4.54, "B200": 6.25}
+
+
+class Modal:
+    """Modal Sandboxes. token_file: the `modal token set --token-id ... --token-secret ...` line, or
+    "TOKEN_ID TOKEN_SECRET"; the credentials stay in memory (no profile is written)."""
+
+    def __init__(self, cfg):
+        import re as _re
+        self.cfg = cfg
+        text = open(os.path.expanduser(cfg.get("token_file", "~/.gpucoord/modal"))).read()
+        tid, ts = _re.search(r"--token-id\s+(\S+)", text), _re.search(r"--token-secret\s+(\S+)", text)
+        parts = text.split()
+        self.tid, self.ts = (tid.group(1), ts.group(1)) if tid and ts else (parts[0], parts[1])
+        self._client = self._app = None
+        self._lock = asyncio.Lock()
+
+    async def _c(self):
+        import modal
+        async with self._lock:
+            if self._client is None:
+                self._client = await modal.Client.from_credentials.aio(self.tid, self.ts)
+                self._app = await modal.App.lookup.aio(self.cfg.get("app", "gpucoord"), create_if_missing=True,
+                                                       client=self._client)
+        return modal, self._client, self._app
+
+    def price(self, gpu_type, gpus):
+        if self.cfg.get("usd_per_hour"):
+            return float(self.cfg["usd_per_hour"])
+        return MODAL_PRICES.get(str(gpu_type).split(":")[0].upper(), 0) * gpus
+
+    async def create(self, name, gpus, image, pubkey, pull_auth=None):
+        """Modal queues a sandbox while no GPU of the type is free, without saying so: wait `create_wait` per
+        type in `gpu_type` (a list: fallbacks, like RunPod's), then try the next. An abandoned request leaves
+        no sandbox behind (checked live)."""
+        modal, client, app = await self._c()
+        secret = modal.Secret.from_dict({"REGISTRY_USERNAME": pull_auth[0], "REGISTRY_PASSWORD": pull_auth[1]}) \
+            if pull_auth else None
+        img = modal.Image.from_registry(image, secret=secret, add_python=self.cfg.get("add_python"))
+        t0 = time.monotonic()
+        try:   # build (pull) first, so a large image's build time is not mistaken for waiting for a GPU
+            img = await img.build.aio(app)
+        except Exception as e:
+            raise RunnerError(f"Modal could not build the image {image}: {str(e)[-300:]}") from None
+        log.info("%s: image %s ready on Modal in %.0fs", self.cfg.get("_name", "modal"), image, time.monotonic() - t0)
+        wait = parse_duration(self.cfg.get("create_wait", "2m"))
+        kw = {k: v for k, v in (("cpu", self.cfg.get("cpu")), ("memory", self.cfg.get("memory_mb"))) if v}
+        tried = []
+        for t in _as_list(self.cfg["gpu_type"]):
+            try:
+                sb = await asyncio.wait_for(modal.Sandbox.create.aio(
+                    "sleep", "infinity", app=app, image=img, gpu=str(t) + (f":{gpus}" if gpus > 1 else ""),
+                    client=client, timeout=int(parse_duration(self.cfg.get("max_lifetime", "24h"))),
+                    tags={"gpucoord": name}, **kw), wait)
+            except asyncio.TimeoutError:
+                tried.append(str(t))
+                log.info("%s: no %s free on Modal within %.0fs", self.cfg.get("_name", "modal"), t, wait)
+                continue
+            return sb.object_id, self.price(t, gpus)
+        raise RunnerError(f"Modal had no free {' / '.join(tried)} GPU within {wait:.0f}s each")
+
+    async def status(self, mid):
+        modal, client, _ = await self._c()
+        try:
+            sb = await modal.Sandbox.from_id.aio(mid, client=client)
+            rc = await sb.poll.aio()
+        except Exception as e:
+            if "not found" in str(e).lower():
+                return {"state": "gone", "transport": None, "detail": str(e)[:200]}
+            raise RunnerError(f"Modal: {e}")
+        if rc is not None:
+            return {"state": "gone", "transport": None, "detail": f"sandbox exited ({rc})"}
+        return {"state": "running", "transport": ModalTransport(sb), "detail": ""}
+
+    async def terminate(self, mid):
+        modal, client, _ = await self._c()
+        sb = await modal.Sandbox.from_id.aio(mid, client=client)
+        await sb.terminate.aio()
+
+    async def list(self, prefix):
+        modal, client, app = await self._c()
+        out = []
+        async for sb in modal.Sandbox.list.aio(app_id=app.app_id, client=client):
+            if str((await sb.get_tags.aio()).get("gpucoord", "")).startswith(prefix):
+                out.append(sb.object_id)
+        return out
+
+
+class Daytona:
+    """Daytona sandboxes with GPUs (gpu_type: one of the SDK's GpuType values, e.g. RTX-4090, L40S, H100).
+    Only sandboxes labelled by this backend are ever listed or touched."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.key = open(os.path.expanduser(cfg.get("api_key_file", "~/.gpucoord/daytona"))).read().strip()
+        self._c = None
+
+    async def client(self):
+        import daytona
+        if self._c is None:
+            self._c = daytona.AsyncDaytona(daytona.DaytonaConfig(api_key=self.key))
+        return daytona, self._c
+
+    async def create(self, name, gpus, image, pubkey, pull_auth=None):
+        d, c = await self.client()
+        if pull_auth:
+            raise RunnerError("Daytona pulls private images through registries configured in its dashboard; "
+                              "pull credentials are not passed per sandbox")
+        res = d.Resources(gpu=gpus, gpu_type=d.GpuType(str(_as_list(self.cfg["gpu_type"])[0])),
+                          cpu=self.cfg.get("cpu"), memory=self.cfg.get("memory_gb"), disk=self.cfg.get("disk_gb"))
+        # GPU sandboxes must be ephemeral (deleted when stopped); no auto-stop: the backend gives it back itself
+        params = d.CreateSandboxFromImageParams(image=image, resources=res, labels={"gpucoord": name},
+                                                os_user=self.cfg.get("os_user", "root"), auto_stop_interval=0,
+                                                auto_delete_interval=0, ephemeral=True)
+        sb = await c.create(params, timeout=parse_duration(self.cfg.get("boot_timeout", "15m")))
+        return sb.id, float(self.cfg.get("usd_per_hour", 0)) * gpus
+
+    async def status(self, mid):
+        d, c = await self.client()
+        try:
+            sb = await c.get(mid)
+        except Exception as e:
+            if "not found" in str(e).lower() or "404" in str(e):
+                return {"state": "gone", "transport": None, "detail": str(e)[:200]}
+            raise RunnerError(f"Daytona: {e}")
+        st = str(getattr(sb.state, "value", sb.state)).lower()
+        if st == "started":
+            return {"state": "running", "transport": DaytonaTransport(sb), "detail": ""}
+        if st in ("destroyed", "destroying", "error", "build_failed", "stopped", "archived"):
+            return {"state": "gone", "transport": None, "detail": st}
+        return {"state": "booting", "transport": None, "detail": st}
+
+    async def terminate(self, mid):
+        d, c = await self.client()
+        await c.delete(await c.get(mid))
+
+    async def list(self, prefix):
+        d, c = await self.client()
+        out = []
+        async for sb in c.list():
+            st = str(getattr(sb.state, "value", sb.state)).lower()
+            if st not in ("destroyed", "destroying") and \
+                    str((getattr(sb, "labels", None) or {}).get("gpucoord", "")).startswith(prefix):
+                out.append(sb.id)
+        return out
+
+
+PROVIDERS = {"runpod": RunPod, "vast": Vast, "docker": DockerMachines, "modal": Modal, "daytona": Daytona}
 
 
 # Rented machines are reached over SSH, so the image needs sshd. Images often lack it, and task images may strip
@@ -680,7 +915,8 @@ class PodBackend:
                 pull_auth = self.registry.pull_auth() if self.registry else None
             if self._terminating:   # machines being given up first (their GPUs may be the ones we get)
                 await asyncio.gather(*self._terminating, return_exceptions=True)
-            mid, cost = await self.provider.create(name, len(m.slots), m.image, self.pubkey, pull_auth)
+            mid, cost = await asyncio.wait_for(self.provider.create(name, len(m.slots), m.image, self.pubkey, pull_auth),
+                                               self.boot_timeout)
             if self.machines.get(m.id) is not m:   # dropped while it was being created
                 log.info("%s: machine %s no longer needed; terminating", self.name, mid)
                 await self._terminate_retry(mid)
@@ -953,9 +1189,21 @@ class PodBackend:
                     error = str(e)
                     break
                 off = os.path.getsize(lp) if os.path.exists(lp) else 0
-                await t.run(f"tail -c +{off + 1} -F {j}.log 2>/dev/null & T=$!; "
-                            f"while [ ! -f {j}.rc ]; do sleep 1; done; sleep 1; kill $T",
-                            stdout_file=lp, timeout=7 * 86400)
+                if t.streams:
+                    await t.run(f"tail -c +{off + 1} -F {j}.log 2>/dev/null & T=$!; "
+                                f"while [ ! -f {j}.rc ]; do sleep 1; done; sleep 1; kill $T",
+                                stdout_file=lp, timeout=7 * 86400)
+                else:   # no streaming: fetch what is new every few seconds until the job has ended
+                    done = False
+                    while not done:
+                        rc0, o0, _ = await t.run(f"[ -f {j}.rc ] && echo done", timeout=60)
+                        done = rc0 == 0 and "done" in o0
+                        off = os.path.getsize(lp) if os.path.exists(lp) else 0
+                        await t.run(f"tail -c +{off + 1} {j}.log 2>/dev/null", stdout_file=lp, timeout=300)
+                        if rc0 == 255:
+                            break
+                        if not done:
+                            await asyncio.sleep(3)
                 rc, out, _ = await t.run(f"cat {j}.rc 2>/dev/null", timeout=30)
                 if rc == 0 and out.strip().lstrip("-").isdigit():
                     code = int(out.strip())
