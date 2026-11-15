@@ -26,6 +26,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import time
 from dataclasses import asdict, dataclass, field
 
@@ -765,6 +766,7 @@ class RJob:
     sandbox: str
     user: str
     pid: int = 0
+    sync: list = field(default_factory=list)   # extra directories copied up and back, besides cwd
 
 
 class PodBackend:
@@ -816,10 +818,18 @@ class PodBackend:
         self._load()
 
     # ------------------------------------------------------------------ state
+    NO_SSH = ("modal", "daytona", "docker")   # providers reached through their SDK or docker exec
+
     def _ensure_key(self, state_dir) -> str:
+        if self.cfg.get("provider", self.name) in self.NO_SSH and not self.cfg.get("ssh_key"):
+            self.pubkey = ""
+            return ""
         key = os.path.expanduser(self.cfg.get("ssh_key") or os.path.join(state_dir, "keys", f"{self.name}_ed25519"))
         if not os.path.exists(key):
             os.makedirs(os.path.dirname(key), mode=0o700, exist_ok=True)
+            if shutil.which("ssh-keygen") is None:
+                raise SystemExit(f"backend {self.name!r}: machines are reached over SSH, but ssh-keygen is not "
+                                 f"installed here (install openssh-client, or set ssh_key to an ed25519 key file)")
             os.system(f"ssh-keygen -q -t ed25519 -N '' -C gpucoord-{self.name} -f {shlex.quote(key)}")
         self.pubkey = open(key + ".pub").read().strip()
         return key
@@ -1209,7 +1219,7 @@ class PodBackend:
         return path, h.hexdigest()
 
     async def start(self, job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=False,
-                    pretaken=False) -> str:
+                    pretaken=False, sync=()) -> str:
         m = next((x for x in self.machines.values() if x.lease == lease_id), None)
         if m is None:
             raise RunnerError(f"no {self.name} machine for L{lease_id}")
@@ -1244,11 +1254,16 @@ class PodBackend:
                 m.synced[cwd] = digest
         finally:
             os.unlink(tar)
+        extra = [x for x in sync if x != cwd and not x.startswith(cwd.rstrip("/") + "/")]
+        for d in extra:   # e.g. a grader's /tests (up) and /logs/verifier (back): copied as they are now
+            await self._upload_dir(job_id, sb, t, d)
         self.snapshot_s[job_id] = time.monotonic() - t0
         envs = "".join(f"export {k}={shlex.quote(v)}\n"
                        for k, v in remote_env(env, self.cfg.get("pass_env") or ()).items())
         j = f"{WORK}/j{job_id}"
-        script = (IMAGE_ENV + f"cd {shlex.quote(cwd)} || exit 97\n. {j}.env\nrm -f {j}.env\n"
+        # umask 022 as for a job on this host (the launcher's 077 protects the env file only): files the job writes
+        # are copied back with their modes, and e.g. a Harbor grader's reward must be readable by Harbor
+        script = (IMAGE_ENV + f"umask 022\ncd {shlex.quote(cwd)} || exit 97\n. {j}.env\nrm -f {j}.env\n"
                   f"export CUDA_DEVICE_ORDER=PCI_BUS_ID\n"
                   f"exec {' '.join(shlex.quote(a) for a in argv)}\n")
         launch = (f"umask 077; mkdir -p {WORK}; cat > {j}.env; printf %s {shlex.quote(script)} > {j}.sh; touch {j}.start; "
@@ -1259,7 +1274,7 @@ class PodBackend:
         if rc != 0 or not out.strip().isdigit():
             raise RunnerError(f"starting the job on {m.id} failed: {(err or out).strip()[-300:]}")
         self._phase.pop(job_id, None)
-        self.jobs[job_id] = RJob(job_id, m.id, lease_id, cwd, sb.id, user or "", int(out.strip()))
+        self.jobs[job_id] = RJob(job_id, m.id, lease_id, cwd, sb.id, user or "", int(out.strip()), extra)
         self.ran.add(job_id)
         self._save()
         open(self.log_path(job_id), "wb").close()
@@ -1320,12 +1335,36 @@ class PodBackend:
             self._save()
             self.on_exit(job_id, code, error)
 
+    async def _upload_dir(self, job_id: int, sb: Sandbox, t: Transport, d: str):
+        q = shlex.quote(d)
+        rc, _, _ = await sh("docker", "exec", sb.id, "test", "-d", d, timeout=20)
+        if rc != 0:   # not in the sandbox (yet): an empty directory on the machine, for the job to write into
+            await t.run(f"mkdir -p {q}", timeout=60)
+            return
+        tmp = os.path.join(self.log_dir, f"j{job_id}.up-extra.tar")
+        try:
+            await self.tar_cwd(sb, d, tmp)
+            if os.path.getsize(tmp) > self.sync_max:
+                raise RunnerError(f"{d} is over the {self.sync_max >> 20} MiB a job may copy to {self.name}")
+            rc, _, err = await t.run(f"mkdir -p {q} && tar --no-same-owner -C {q} -xf -", stdin_file=tmp, timeout=1800)
+            if rc != 0:
+                raise RunnerError(f"copying {d} to the machine failed: {err.strip()[-300:]}")
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
     async def _copy_back(self, job_id: int, m: Machine, t: Transport):
         rj = self.jobs[job_id]
+        for d in [rj.cwd] + list(rj.sync or []):
+            await self._copy_back_dir(job_id, m, t, rj, d)
+
+    async def _copy_back_dir(self, job_id: int, m: Machine, t: Transport, rj, d: str):
         j = f"{WORK}/j{job_id}"
         path = os.path.join(self.log_dir, f"j{job_id}.down.tar")
         ex = " ".join(f"! -path {shlex.quote('*/' + e + '/*')} ! -name {shlex.quote(e)}" for e in self.excludes)
-        rc, _, err = await t.run(f"cd {shlex.quote(rj.cwd)} && find . -type f -newer {j}.start {ex} -print0 | "
+        rc, _, err = await t.run(f"cd {shlex.quote(d)} && find . -type f -newer {j}.start {ex} -print0 | "
                                  f"tar --null -T - -cf -", stdout_file=path, timeout=1800)
         try:
             size = os.path.getsize(path)
@@ -1335,14 +1374,14 @@ class PodBackend:
                             f"{'%d MiB, over the limit' % (size >> 20) if rc == 0 else err.strip()[-200:]}\n")
                 return
             cmd = ["docker", "exec", "-i"] + (["-u", rj.user] if rj.user else []) + \
-                  [rj.sandbox, "tar", "--no-same-owner", "-C", rj.cwd, "-xf", "-"]
+                  [rj.sandbox, "sh", "-c", 'mkdir -p "$1" && tar --no-same-owner -C "$1" -xf -', "sh", d]
             with open(path, "rb") as f:
                 p = await asyncio.create_subprocess_exec(*cmd, stdin=f, stdout=asyncio.subprocess.PIPE,
                                                          stderr=asyncio.subprocess.PIPE)
                 _, e = await p.communicate()
             if p.returncode != 0:
                 log.warning("J%d: copying files back failed: %s", job_id, e.decode(errors="replace")[-300:])
-            m.synced.pop(rj.cwd, None)   # the machine's copy now differs from what we sent
+            m.synced.pop(d, None)   # the machine's copy now differs from what we sent
         finally:
             try:
                 os.unlink(path)

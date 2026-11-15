@@ -28,6 +28,29 @@ def sm_count(cuda_cores: int, cc: str) -> int:
     return cuda_cores // per if cuda_cores else 0
 
 
+class NoGpuInventory:
+    """A host without (usable) NVIDIA GPUs: the coordinator only schedules rented GPUs (`backends:`)."""
+    cuda_driver = ""
+
+    def gpus(self) -> list[GpuInfo]:
+        return []
+
+
+def local_inventory(setting="auto", log=None):
+    """NVML on this host. setting: "auto" (no NVML/driver: no local GPUs, with a warning), True (must work),
+    False (never look: a laptop or CPU server that only rents GPUs)."""
+    if setting is False or str(setting).lower() in ("false", "no", "off", "0"):
+        return NoGpuInventory()
+    try:
+        return NvmlInventory()
+    except Exception as e:
+        if setting is True or str(setting).lower() in ("true", "yes", "on", "1"):
+            raise SystemExit(f"local_gpus is on, but NVML is not usable here: {e}")
+        if log:
+            log.warning("no local GPUs (NVML: %s): only rented GPUs (`backends:`) are scheduled", e)
+        return NoGpuInventory()
+
+
 class NvmlInventory:
     def __init__(self):
         import pynvml

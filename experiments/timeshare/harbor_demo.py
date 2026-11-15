@@ -53,11 +53,16 @@ def coord_config(out, gpus, agent_gpu_hours=100, max_lease_hours=2, port=PORT, b
     if backends:   # rented GPUs (gpucoord.remote): every backend's slots join the pool after the local GPUs
         cfg["backends"] = backends
         cfg["pool"]["initial"] += [f"{name}:{i}" for name, b in backends.items() for i in range(int(b.get("slots", 1)))]
-    if backends:   # graders always stay on this host's GPUs (they write their reward under /logs)
+    if not gpus:   # no local GPUs: don't even look (NVML), every GPU is rented; graders go there too (--sync)
+        cfg["server"]["local_gpus"] = False
+        if not backends:
+            raise SystemExit("--gpu none needs --backends (rented GPUs)")
+    if backends and gpus:   # graders stay on this host's GPUs when it has some
         cfg["policy"]["agents"]["*/*.verify"]["backends"] = ["local"]
     if agent_backends:   # which backends the coding agents may use
         cfg["policy"]["agents"] = {"*/*": {"backends": agent_backends},
-                                   "*/*.verify": dict(cfg["policy"]["agents"]["*/*.verify"], backends=["local"])}
+                                   "*/*.verify": dict(cfg["policy"]["agents"]["*/*.verify"],
+                                                      **({"backends": ["local"]} if gpus else {}))}
     path = os.path.join(out, "coord.yaml")
     json.dump(cfg, open(path, "w"), indent=1)
     return path, sock
@@ -119,8 +124,10 @@ def login_env(llm=True):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--gpu", required=True, type=lambda v: [int(x) for x in v.split(",")],
-                    help="GPU index, or a comma-separated list (e.g. 6,7): the pool the agents share")
+    ap.add_argument("--gpu", required=True,
+                    type=lambda v: [] if v.lower() in ("none", "") else [int(x) for x in v.split(",")],
+                    help="GPU index, or a comma-separated list (e.g. 6,7): the pool the agents share; "
+                         "`none`: no local GPUs (as on a laptop or CPU server): only --backends")
     ap.add_argument("--out", required=True)
     ap.add_argument("--claude-tasks", default="")
     ap.add_argument("--codex-tasks", default="")
@@ -192,7 +199,7 @@ def main():
     # which agent held the GPU when: OUT/timeline.html (also: python -m gpucoord.timeline OUT/coord.db ...)
     tl = subprocess.run([sys.executable, "-m", "gpucoord.timeline", os.path.join(out, "coord.db"),
                          "-o", os.path.join(out, "timeline.html"), "--harbor-jobs", os.path.join(out, "jobs"),
-                         "--title", f"GPU sharing: {', '.join(dict.fromkeys(k.split('--')[0] for k in jobs))} on GPU{'s' if len(a.gpu) > 1 else ''} {', '.join(map(str, a.gpu))}"],
+                         "--title", f"GPU sharing: {', '.join(dict.fromkeys(k.split('--')[0] for k in jobs))} on GPU{'s' if len(a.gpu) > 1 else ''} {', '.join(map(str, a.gpu)) or '(none local: rented only)'}"],
                         cwd=ROOT, capture_output=True, text=True)
     print(tl.stdout.strip() or tl.stderr.strip()[-500:])
 

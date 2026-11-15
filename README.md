@@ -32,6 +32,31 @@ cp examples/config.yaml ~/.gpucoord.yaml      # set pool.initial to the GPUs age
 .venv/bin/gpuctl -c ~/.gpucoord.yaml status
 ```
 
+### No GPUs of your own (a laptop, a CPU server)
+
+The coordinator does not need local GPUs. On a machine without NVIDIA drivers it starts with an empty local
+inventory (`server.local_gpus: auto`, the default, logs `no local GPUs`; `false` skips NVML), and the pool is
+made of rented GPUs only: RunPod, Vast.ai, Modal (see GPU backends). It needs Docker for the agents'
+sandboxes, and `ssh-keygen` only for RunPod / Vast.ai.
+
+```yaml
+server: {local_gpus: false}
+pool:
+  initial: ["modal:0", "runpod:0", "vast:0"]      # every GPU is rented when a lease is granted
+backends:
+  modal:  {provider: modal, token_file: ~/.gpucoord/modal, gpu_type: [L4, L40S], slots: 1,
+           image: nvidia/cuda:12.8.1-devel-ubuntu24.04, spend_limit_usd: 5}
+  runpod: {provider: runpod, api_key_file: ~/.gpucoord/runpod_key, gpu_type: "NVIDIA GeForce RTX 4090", slots: 1,
+           image: nvidia/cuda:12.8.1-devel-ubuntu24.04, spend_limit_usd: 5}
+```
+
+What changes for agents: every job runs on a rented machine, with its working directory copied there and
+back (`--sync DIR` for another directory); `gpurun gpus` says the server has no GPUs of its own and
+`--backend local` is refused with that reason. A Harbor grader (`gpucoord_verifier_backend: auto`) then
+also runs on a rented GPU, with `/tests` copied up and `/logs/verifier` (its reward) copied back.
+Validated: the coordinator in a container without NVIDIA devices or NVML (Modal T4 jobs through `gpurun`),
+and real agents with `harbor_demo.py --gpu none` (experiments/timeshare/RESULTS.md, E7).
+
 ### Deploy as a service (systemd user unit)
 
 ```bash

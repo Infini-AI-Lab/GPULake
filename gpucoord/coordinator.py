@@ -406,6 +406,31 @@ class Coordinator:
             return False
         return self._type_ok(self.gpus.get(uuid), want_type) if want_type else True
 
+    async def _regrant_elsewhere(self, l: dict, why: str, wait_s: float = 900) -> dict | None:
+        """A granted lease whose rented machine could not be had goes back to the front of the queue, under the
+        same id, for other GPUs (not the ones it had); waits up to wait_s for them. The new lease, or None."""
+        old = list(l["gpu_uuids"])
+        if hasattr(self.runner, "lease_ended"):
+            self.runner.lease_ended(l)
+        self.store.update_lease(l["id"], state="queued", gpu_uuids=[], assigned=None, granted=None, claimed=None,
+                                expires=None, queued_at=0)
+        self._avoid[l["id"]] = set(old)
+        log.info("L%d: %s; back at the front of the queue for other GPUs", l["id"], why)
+        self.notify()
+        self.schedule()
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            cur = self.store.lease(l["id"])
+            if cur["state"] == "granted":
+                self._avoid.pop(l["id"], None)
+                return self._claim(cur)
+            if cur["state"] != "queued":
+                return None
+            await self.wait_change(min(5.0, deadline - time.monotonic()))
+        self.end_lease(self.store.lease(l["id"]), "cancelled", f"{why}, and no other GPUs were free within "
+                                                               f"{wait_s / 60:.0f} min")
+        return None
+
     MOVE_AFTER_S = 20.0
 
     def _move_off_booting(self):
@@ -449,6 +474,10 @@ class Coordinator:
         if self.policy.idle_reclaim_contended < self.policy.idle_reclaim and self._wanted_by_queue(l):
             return self.policy.idle_reclaim_contended
         return self.policy.idle_reclaim
+
+    def has_local_gpus(self) -> bool:
+        """Does the pool have GPUs on this host (not just rented ones)?"""
+        return any(r["state"] == "active" and self._group(r["uuid"]) == "local" for r in self.pool())
 
     def _gpu_label(self, uuid: str) -> str:
         g = self.gpus.get(uuid)
@@ -515,6 +544,8 @@ class Coordinator:
             return None
         asked = " and ".join(x for x in (f"backend {', '.join(want[0])}" if want[0] else "",
                                          f"GPU type {want[1]!r}" if want[1] else "") if x) or "your allowed backends"
+        if want[0] and "local" in want[0] and not self.has_local_gpus():
+            asked += " (this server has no GPUs of its own: all its GPUs are rented)"
         return {"state": "denied", "retryable": False,
                 "reason": f"no machine here has {gpus} GPU(s) matching {asked}"
                           + (f" (most: {max(sizes.values())})" if sizes else ""),
@@ -952,7 +983,7 @@ class Coordinator:
     async def submit_job(self, p: Principal, lid, argv: list[str], cwd: str | None = None,
                          env: dict | None = None, user: str | None = None, detach: bool = False,
                          notify_signal: str | None = None, notify_before: float | None = None,
-                         snapshot: bool | None = None) -> dict:
+                         snapshot: bool | None = None, sync=None) -> dict:
         """notify_signal: opt-in signal (e.g. USR1) sent to the job's main process notify_before seconds
         before the lease expires, so it can checkpoint. Unhandled, most signals terminate a process.
         snapshot: start the job from a snapshot of the sandbox's filesystem (default: runner.snapshot)."""
@@ -993,7 +1024,28 @@ class Coordinator:
                            l["id"], p.user, p.agent, json.dumps(argv), cwd, int(bool(detach)), now, now,
                            notify_signal, notify_before, int(snapshot))
         self.store.update_lease(l["id"], last_active=now)
-        if not await self._start_job(l, jid, sb, argv, cwd, env, user, snapshot):
+        sync = self._sync_paths(sync)
+        for attempt in range(3):
+            only = not self.store.jobs("lease_id=? AND id<>? AND state IN ('starting','running')", l["id"], jid)
+            ok = await self._start_job(l, jid, sb, argv, cwd, env, user, snapshot, sync=sync, requeue=only)
+            if ok != "requeue":
+                break
+            # its rented machine could not be had: the same lease gets other GPUs, and the job starts there
+            nl = await self._regrant_elsewhere(self.store.lease(l["id"]), f"J{jid}: its machine is unavailable")
+            if nl is None:
+                self.store.update_job(jid, state="failed", ended=self.clock(),
+                                      error="the machine behind this lease's GPUs is unavailable, and no other GPUs "
+                                            "were free in time: request again")
+                ok = False
+                break
+            l = nl
+            self.store.update_job(jid, started=self.clock())
+            warnings.append(f"L{l['id']} moved to {', '.join(self._gpu_label(u) for u in l['gpu_uuids'])}: its first "
+                            f"machine could not be had")
+        if ok == "requeue":
+            self.store.update_job(jid, state="failed", ended=self.clock(), error="no machine could be had")
+            ok = False
+        if not ok:
             v = self.job_view(self.store.job(jid))
             v["warnings"] = warnings
             return v
@@ -1004,12 +1056,25 @@ class Coordinator:
             v["notes"] = [note]
         return v
 
+    @staticmethod
+    def _sync_paths(sync) -> list[str]:
+        """Extra sandbox directories a job on a rented machine copies up and back (e.g. a grader's /tests and
+        /logs/verifier); jobs on this host see the sandbox's files anyway."""
+        if not sync:
+            return []
+        if not isinstance(sync, list) or len(sync) > 8 or not all(isinstance(x, str) and x.startswith("/")
+                                                                  and ".." not in x.split("/") for x in sync):
+            raise ApiError(400, "sync must be a list of up to 8 absolute paths")
+        return [x.rstrip("/") or "/" for x in sync if x.rstrip("/")]
+
     async def _start_job(self, l: dict, jid: int, sb: Sandbox, argv, cwd, env, user, snapshot: bool,
-                         pretaken: bool = False, requeue: bool = False) -> bool | str:
+                         pretaken: bool = False, requeue: bool = False, sync=()) -> bool | str:
         """Start job jid (state 'starting') on lease l. False if the runner could not start it; "requeue" (only
         when requeue=True) if the machine behind the lease's GPUs could not be had, so the job can wait for others."""
         try:
             kw = {"pretaken": True} if pretaken else {}
+            if sync:
+                kw["sync"] = list(sync)
             name = await self.runner.start(jid, l["id"], l["gpu_uuids"], sb, argv, cwd, env, user,
                                            snapshot=snapshot, **kw)
         except MachineUnavailable as e:
@@ -1071,7 +1136,7 @@ class Coordinator:
 
     async def submit(self, p: Principal, gpus: int, hours: float, argv: list[str], purpose: str = "",
                      cwd: str | None = None, env: dict | None = None, user: str | None = None,
-                     snapshot: bool | None = None, backend=None, gpu_type=None) -> dict:
+                     snapshot: bool | None = None, backend=None, gpu_type=None, sync=None) -> dict:
         """Queue a job that starts by itself once `gpus` GPUs are free, and releases them when it exits.
         The caller does not wait: it gets the job id at once and polls (or is told on its next call).
         With snapshot, the sandbox is captured now, so the job runs what the agent had at submit time."""
@@ -1109,7 +1174,7 @@ class Coordinator:
                            "VALUES(0,?,?,?,?,1,'queued',?,?)", p.user, p.agent, json.dumps(argv), cwd, now,
                            int(snapshot))
         self.store.update_job(jid, error=None)
-        self._specs[jid] = {"env": env, "user": user}
+        self._specs[jid] = {"env": env, "user": user, "sync": self._sync_paths(sync)}
         if snapshot and hasattr(self.runner, "presnapshot"):
             try:
                 if "cwd" in inspect.signature(self.runner.presnapshot).parameters:
@@ -1160,7 +1225,7 @@ class Coordinator:
         self.store.update_lease(lid, last_active=now)
         ok = await self._start_job(self.store.lease(lid), jid, sb, j["argv"], j["cwd"], env, user,
                                    bool(j["snapshot"]), pretaken=bool(j["snapshot"]),
-                                   requeue=self._requeues.get(jid, 0) < 3)
+                                   requeue=self._requeues.get(jid, 0) < 3, sync=spec.get("sync") or ())
         if ok == "requeue":   # its machine could not be had: back in the queue, in its old place, for other GPUs
             moved = self._moving.pop(jid, None)
             if not moved:
@@ -1216,6 +1281,8 @@ class Coordinator:
         now = self.clock()
         if error is None and hasattr(self.runner, "exit_note"):
             error = self.runner.exit_note(jid, j["argv"], code)   # e.g. a tool missing on a rented machine
+            if error and not self.has_local_gpus():
+                error = error.replace(" `--backend local` runs on this host.", "")
         self.store.update_job(jid, state="exited" if code is not None else "lost", exit_code=code,
                               ended=now, error=error)
         l = self.store.lease(j["lease_id"])
@@ -1521,7 +1588,8 @@ class Coordinator:
                 img = self.runner.image_of(backend)
                 m["where"] = (f"rented on demand ({backend}): a job there runs in "
                               f"{img if img.startswith('your') else 'image ' + img}, with your working directory "
-                              f"copied over; --backend local keeps a job on this host")
+                              f"copied over (--sync DIR copies another directory too)"
+                              + ("; --backend local keeps a job on this host" if self.has_local_gpus() else ""))
             m["count"] += 1
             if g.compute_cap and "." in g.compute_cap:
                 major, minor = g.compute_cap.split(".", 1)
@@ -1538,7 +1606,9 @@ class Coordinator:
                "server": self.pool_summary(),
                "choose": "request / batch / submit take --backend (" + ", ".join(sorted({m["backend"] for m in models}))
                          + ") and --gpu-type (a model, e.g. a substring of a name above, or a compute capability); "
-                           "leave them out and the scheduler picks (local GPUs first)"}
+                           "leave them out and the scheduler picks"
+                         + (" (local GPUs first)" if self.has_local_gpus() else
+                            " (this server has no GPUs of its own: every GPU is rented when a lease is granted)")}
         archs = sorted({m["nvcc_arch"] for m in models if m.get("nvcc_arch")})
         if archs:
             tl = ";".join(sorted({m["torch_cuda_arch_list"] for m in models if m.get("torch_cuda_arch_list")}))

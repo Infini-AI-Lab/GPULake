@@ -142,7 +142,8 @@ async def post_job(request):
         return c.annotate(p, await c.submit_job(p, request.match_info["lid"], argv, cwd=b.get("cwd"), env=env,
                                                 user=b.get("user"), detach=bool(b.get("detach")),
                                                 notify_signal=b.get("notify_signal"),
-                                                notify_before=notify_before, snapshot=b.get("snapshot")))
+                                                notify_before=notify_before, snapshot=b.get("snapshot"),
+                                                sync=b.get("sync")))
     return await _slow(request, work())
 
 
@@ -160,7 +161,7 @@ async def submit_job(request):
         return c.annotate(p, await c.submit(p, gpus, hours, b["argv"], purpose=str(b.get("purpose", "")),
                                             cwd=b.get("cwd"), env=env, user=b.get("user"),
                                             snapshot=b.get("snapshot"), backend=b.get("backend"),
-                                            gpu_type=b.get("gpu_type")))
+                                            gpu_type=b.get("gpu_type"), sync=b.get("sync")))
     return await _slow(request, work())
 
 

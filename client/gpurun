@@ -282,11 +282,13 @@ def _follow(job, detach_on_exit=False):
     return api("GET", "/v1/jobs/%s" % job)
 
 
-def run(lease, argv, detach=False, cwd=None, notify_signal=None, notify_before=None, snapshot=None):
+def run(lease, argv, detach=False, cwd=None, notify_signal=None, notify_before=None, snapshot=None, sync=None):
     if not argv:
         die("no command given; usage: gpurun LEASE -- CMD...")
     body = {"argv": argv, "cwd": cwd or os.getcwd(), "env": dict(os.environ), "detach": detach,
             "user": "%d:%d" % (os.getuid(), os.getgid())}
+    if sync:
+        body["sync"] = [os.path.abspath(x) for x in sync]
     if notify_signal:
         body["notify_signal"] = notify_signal
         if notify_before:
@@ -442,6 +444,7 @@ def main(argv):
     p.add_argument("--notify-before", metavar="DUR", help="how long before expiry, e.g. 5m (default 5m)")
     p.add_argument("--snapshot", dest="snapshot", action="store_true", default=None, help="start the job from a snapshot of this sandbox's filesystem (sees patched libraries, pip installs)")
     p.add_argument("--no-snapshot", dest="snapshot", action="store_false")
+    p.add_argument("--sync", action="append", metavar="PATH", help="on a rented GPU, also copy this directory to the machine before the job and back after it (like the working directory); repeatable")
     p.add_argument("lease")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p = sub.add_parser("logs")
@@ -463,6 +466,7 @@ def main(argv):
     p.add_argument("--notify-before", metavar="DUR", help="how long before expiry, e.g. 5m (default 5m)")
     p.add_argument("--snapshot", dest="snapshot", action="store_true", default=None, help="start the job from a snapshot of this sandbox's filesystem (sees patched libraries, pip installs)")
     p.add_argument("--no-snapshot", dest="snapshot", action="store_false")
+    p.add_argument("--sync", action="append", metavar="PATH", help="on a rented GPU, also copy this directory to the machine before the job and back after it (like the working directory); repeatable")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p = sub.add_parser("submit")
     p.add_argument("-g", "--gpus", type=int, required=True)
@@ -480,6 +484,7 @@ def main(argv):
     p.add_argument("--cwd")
     p.add_argument("--snapshot", dest="snapshot", action="store_true", default=None)
     p.add_argument("--no-snapshot", dest="snapshot", action="store_false")
+    p.add_argument("--sync", action="append", metavar="PATH", help="on a rented GPU, also copy this directory to the machine before the job and back after it (like the working directory); repeatable")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p = sub.add_parser("job")
     p.add_argument("job")
@@ -523,7 +528,7 @@ def main(argv):
         return 0
     if a.cmd == "run":
         cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
-        return run(a.lease, cmd, a.detach, a.cwd, a.notify_signal, a.notify_before, a.snapshot)
+        return run(a.lease, cmd, a.detach, a.cwd, a.notify_signal, a.notify_before, a.snapshot, a.sync)
     if a.cmd == "logs":
         if a.follow:
             j = api("GET", "/v1/jobs/%s" % a.job)
@@ -558,7 +563,7 @@ def main(argv):
         lease = v["lease_id"]
         sys.stderr.write("gpurun: %s granted GPUs %s until %s\n" % (lease, v.get("gpu_indices"), v.get("expires_at")))
         try:
-            return run(lease, cmd, False, a.cwd, a.notify_signal, a.notify_before, a.snapshot)
+            return run(lease, cmd, False, a.cwd, a.notify_signal, a.notify_before, a.snapshot, a.sync)
         finally:
             r = api("POST", "/v1/leases/%s/release" % lease, {})
             sys.stderr.write("gpurun: released %s (%.3f GPU-h charged)\n" % (lease, r.get("charged_gpu_hours", 0)))
@@ -570,6 +575,8 @@ def main(argv):
                     env=dict(os.environ), user="%d:%d" % (os.getuid(), os.getgid()))
         if a.snapshot is not None:
             body["snapshot"] = a.snapshot
+        if a.sync:
+            body["sync"] = [os.path.abspath(x) for x in a.sync]
         t0 = time.time()
         while True:
             v = api("POST", "/v1/jobs", body, timeout=1500)

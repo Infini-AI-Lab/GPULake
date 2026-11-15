@@ -17,14 +17,14 @@ log = logging.getLogger("gpucoord")
 
 
 async def serve(cfg: dict, inventory=None, runner=None):
-    from .inventory import NvmlInventory
+    from .inventory import local_inventory
     from .runner import DockerRunner
 
     ensure_dirs(cfg)
     store = Store(cfg["server"]["db"])
     holder = {}
     on_exit = lambda *a: holder["c"].on_job_exit(*a)  # noqa: E731
-    inventory = inventory or NvmlInventory()
+    inventory = inventory or local_inventory(cfg["server"].get("local_gpus", "auto"), log)
     if runner is None:
         from .backends import build
         local = DockerRunner(cfg["runner"], cfg["server"]["log_dir"], on_exit=on_exit,

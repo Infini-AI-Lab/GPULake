@@ -170,10 +170,14 @@ class Backends:
                 return r.notes.pop(job_id)
         return None
 
-    async def start(self, job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=False, pretaken=False):
+    async def start(self, job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=False, pretaken=False,
+                    sync=()):
         r = self._by_gpu(gpu_uuids[0]) if gpu_uuids else None
-        return await (r or self.local).start(job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user,
-                                             snapshot=snapshot, pretaken=pretaken)
+        if r is None:   # a local job sees the sandbox's files: nothing to copy
+            return await self.local.start(job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user,
+                                          snapshot=snapshot, pretaken=pretaken)
+        return await r.start(job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=snapshot,
+                             pretaken=pretaken, sync=sync)
 
     async def signal(self, name, sig):
         await self._by_name(name).signal(name, sig)

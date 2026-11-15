@@ -628,3 +628,108 @@ async def test_stopping_a_job_while_its_machine_boots_cancels_it(tmp_path):
     v = await c.stop_job(a, f"J{jid}")
     assert v["state"] == "cancelled" and "stopped before it started" in v["error"]
     assert c.store.lease(c.store.job(jid)["lease_id"])["state"] == "released"
+
+
+# ---------------------------------------------------------------- no local GPUs (a laptop / CPU server)
+def cloud_only_coordinator(tmp_path, remotes):
+    from gpucoord.inventory import NoGpuInventory
+    cfg = deep_merge(DEFAULTS, {"pool": {"initial": ["cloud:0", "cloud:1"], "settle": "0s"},
+                                "server": {"db": str(tmp_path / "c.db"), "log_dir": str(tmp_path), "local_gpus": False},
+                                "policy": {"claim_deadline": 0}})
+
+    class Local:
+        attach_grace = 15
+
+        async def stop(self, name):
+            pass
+    be = Backends(NoGpuInventory(), Local(), remotes)
+    return Coordinator(cfg, Store(cfg["server"]["db"]), be, be)
+
+
+async def test_a_server_without_local_gpus_schedules_rented_ones(tmp_path):
+    from gpucoord.coordinator import Principal
+    a = Principal("u", "a", "t-a", None)
+    c = cloud_only_coordinator(tmp_path, [backend(tmp_path, FakeProvider())])
+    assert not c.has_local_gpus()
+    info = c.gpu_info(a)
+    assert [m["backend"] for m in info["gpus"]] == ["cloud"] and "no GPUs of its own" in info["choose"]
+    assert "--backend local" not in info["gpus"][0]["where"] and "--sync" in info["gpus"][0]["where"]
+    v = c.request(a, 1, 1)
+    assert v["state"] == "granted" and v["gpu_uuids"] == ["cloud:0"] and v["backend"] == "cloud"
+    d = c.request(Principal("u", "b", "t-b", None), 1, 1, backend="local")
+    assert d["state"] == "denied" and "no GPUs of its own" in d["reason"]
+
+
+def test_no_nvml_means_no_local_gpus(monkeypatch):
+    from gpucoord import inventory
+
+    def broken():
+        raise RuntimeError("NVML Shared Library Not Found")
+    monkeypatch.setattr(inventory, "NvmlInventory", broken)
+    assert inventory.local_inventory("auto").gpus() == []
+    assert isinstance(inventory.local_inventory(False), inventory.NoGpuInventory)
+    with pytest.raises(SystemExit):
+        inventory.local_inventory(True)
+
+
+async def test_remote_job_syncs_extra_directories_up_and_back(tmp_path):
+    """A grader on a rented machine: its /tests go up, the reward it writes under /logs/verifier comes back."""
+    from gpucoord.runner import DockerRunner
+    name = f"gctest-sync-{os.getpid()}"
+    subprocess.run(["docker", "run", "-d", "--name", name, "--entrypoint", "sleep", IMG, "infinity"], check=True,
+                   capture_output=True)
+    exits, b = {}, None
+    try:
+        subprocess.run(["docker", "exec", name, "sh", "-c", "mkdir -p /app /tests && echo 'echo 1 > /logs/verifier/"
+                        "reward.txt; echo graded' > /tests/test.sh && echo sol > /app/solution.cu"], check=True)
+        local = DockerRunner({}, str(tmp_path), on_exit=lambda *a: None, instance=f"gctest{os.getpid()}")
+        b = remote.PodBackend("sim", {"provider": "docker", "slots": 1, "image": IMG, "keep_warm": 0},
+                              1000, str(tmp_path), str(tmp_path), f"gctests{os.getpid()}",
+                              on_exit=lambda j, code, err: exits.__setitem__(j, (code, err)), local=local)
+        sb = await local.inspect(name)
+        b.lease_granted(lease(9, ["sim:0"]))
+        await b.start(1, 9, ["sim:0"], sb, ["sh", "-c", "cat solution.cu && sh /tests/test.sh"], "/app", {}, "",
+                      sync=["/tests", "/logs/verifier"])
+        for _ in range(150):
+            if 1 in exits:
+                break
+            await asyncio.sleep(0.2)
+        assert exits[1] == (0, None) and open(b.log_path(1)).read() == "sol\ngraded\n"
+        out = subprocess.run(["docker", "exec", name, "cat", "/logs/verifier/reward.txt"], capture_output=True,
+                             text=True)
+        assert out.stdout == "1\n"      # /logs/verifier did not exist in the sandbox: created, filled, copied back
+        mode = subprocess.run(["docker", "exec", name, "stat", "-c", "%a", "/logs/verifier/reward.txt"],
+                              capture_output=True, text=True).stdout.strip()
+        assert mode == "644"            # readable by the harness, as a job on this host would write it
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        if b:
+            await b.shutdown()
+            for m in list(b.machines):
+                subprocess.run(["docker", "rm", "-f", m], capture_output=True)
+
+
+async def test_job_on_a_lease_whose_machine_fails_runs_on_other_gpus_same_lease(tmp_path):
+    """Seen live: a grader's lease got RunPod, which had no instances; the job failed instead of moving on."""
+    from gpucoord.coordinator import Principal
+    from gpucoord.runner import FakeRunner
+    cloud = backend(tmp_path, FakeProvider(fail="There are no longer any instances available"))
+    c = coordinator(tmp_path, [cloud])
+    local = FakeRunner(on_exit=c.on_job_exit)
+    local.sandboxes["sb1"] = Sandbox("sb1id", "sb1", "img", "/app", "", [], mounts=["/app"])
+    local.prune_logs = lambda *a, **kw: None
+    c.runner.local = local
+    held, other = _two_locals_held(c)
+    a = Principal("u", "a", "t-a", "sb1")
+    v = c.request(a, 1, 0.5, "grader")
+    assert v["state"] == "granted" and v["gpu_uuids"][0].startswith("cloud:")
+    run = asyncio.ensure_future(c.submit_job(a, v["lease_id"], ["sh", "/tests/test.sh"], detach=True))
+    for _ in range(20):
+        await asyncio.sleep(0.02)
+    l = c.store.lease(int(v["lease_id"][1:]))
+    assert l["state"] == "queued" and not run.done()        # waiting, at the front, for other GPUs
+    c.release(other, held[0]["lease_id"])
+    j = await asyncio.wait_for(run, 10)
+    l = c.store.lease(int(v["lease_id"][1:]))
+    assert j["state"] == "running" and j["lease_id"] == v["lease_id"] and l["gpu_uuids"][0].startswith("GPU-")
+    assert any("moved to GPU" in w for w in j["warnings"])

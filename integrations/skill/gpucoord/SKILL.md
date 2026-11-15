@@ -72,7 +72,10 @@ over half of all GPU job time was in jobs that also ran `nvcc`). Guide §6.0 has
   `--backend local` (e.g. a server you query on localhost, files outside your working directory) or
   `--gpu-type H200` / `--gpu-type 8.9` to `request`, `batch` or `submit`. Compile for the GPU you will get.
   A job on a rented machine runs with your working directory copied there and back; its response says so.
-  Such a machine runs another image: `gpurun gpus` lists its `tools` (e.g. whether `nsys` is there).
+  Another directory it reads or writes: add `--sync DIR` (copied up before, back after). Such a machine runs
+  another image: `gpurun gpus` lists its `tools` (e.g. whether `nsys` is there). Some servers have no GPUs of
+  their own (`gpurun gpus` says so): then every job runs on a rented machine, and its first job may wait a
+  minute or two for the machine to boot (`waiting_for` says so; the time is not charged).
 - **Submit binaries, not builds:** compile into `runs/vN/` in the sandbox; the job only runs them. A
   task's `build.sh` that compiles *and* runs: do the compile part yourself, submit the run part.
 - **Check what you can on the CPU:** `nvcc -Xptxas -v` (registers, spills, shared memory per kernel),

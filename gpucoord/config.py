@@ -19,6 +19,9 @@ DEFAULTS: dict = {
         "admin_socket": "~/.gpucoord/admin.sock",
         "db": "~/.gpucoord/gpucoord.db",
         "log_dir": "~/.gpucoord/logs",
+        # This host's GPUs (NVML): "auto" uses them if there are any; false for a laptop or CPU server that
+        # only schedules rented GPUs (`backends:`); true to refuse to start without them.
+        "local_gpus": "auto",
         "tick": "2s",
         "sample_every": "5s",   # pool GPU utilization samples for `gpuctl report` (0 = off)
         "sample_keep": "3d",
