@@ -344,3 +344,30 @@ synced):
   the GPUs they run on.
 * Each machine's boot (38-113 s) moved its lease clock (`clock starts 53s later`), so agents were not charged
   for it. No machines left, no login tokens in the outputs.
+
+## E8: fault tolerance, with machines killed under real agents
+
+Same setup as E7 (no local GPUs; one slot each on RunPod, Vast.ai, Modal; four kernel tasks; agents and graders
+on rented GPUs) plus a chaos monkey that terminated a random running machine through its provider's API every
+2-2.5 min (4 kills: 2 under running jobs' leases, 2 idle). Done in 26 min, 29 jobs.
+
+| kill | machine | detected after | outcome |
+|---|---|---|---|
+| 1 | Vast.ai, idle (warm) | 21 s (health check) | given back, counted against Vast.ai |
+| 2 | RunPod, running J17 | 4 s | J17 rerun; it was pinned to `--backend runpod` (one slot) and the rerun could not run anywhere: the agent cancelled it after 7.5 min (fixed since, below) |
+| 3 | Modal, running J18 | 3 s | J18 rerun on another backend, exit 0 |
+| 4 | Vast.ai, running J19 | 29 s | J19 rerun, exit 0 |
+
+All four tasks graded, the same results as without chaos (linear-recurrence, relu2 solved; fp8 and warp-scan
+correct but under their H200-calibrated bars on the rented GPUs). Spend ~$0.64; no machines left, none unterminated.
+
+Found and fixed: (1) a rerun avoided the slot its machine was lost on even when that was the only slot it could
+use: now that is only a preference, and a machine lost while running costs a 1-min cool-down (`lost_cooldown`),
+not 5. Checked live: a `--backend modal` job whose sandbox was killed ran again on a new Modal machine a minute
+later, exit 0, in the agent's one `--wait-end` call. (2) A 1-min job's lease expired while Modal was still finding
+it a GPU: a lease no longer expires while its job waits for its machine.
+
+Earlier live checks (single faults): a Modal sandbox terminated under a running job (detected in 4 s, the job
+rerun on RunPod, exit 0); a RunPod pod deleted under an interactive lease (detected in 10 s, the same lease id got
+other GPUs); a Modal sandbox killed under a lease the agent kept using (its next command waited for the new GPUs
+and ran on RunPod). Unit tests: `tests/test_faults.py` (15 cases).

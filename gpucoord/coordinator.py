@@ -437,8 +437,8 @@ class Coordinator:
         why = error[len(LOST):]
         self.store.update_job(jid, state="starting", container=None, attempts=n, retry_reason=why[:500])
         if l["state"] == "granted":
-            self.end_lease(l, "released", f"J{jid}: {why}; rerun on other GPUs (attempt {n + 1} of "
-                                          f"{self.retry_lost + 1})")
+            self.end_lease(l, "released", f"J{jid}: {why}; rerun on a new machine or other GPUs (attempt {n + 1} "
+                                          f"of {self.retry_lost + 1})")
         self._specs[jid] = self._started_spec.pop(jid, {})
         self.store.update_job(jid, state="queued", started=None, setup_s=None)
         p = Principal(l["user"], l["agent"], "", l["sandbox"])
@@ -450,7 +450,8 @@ class Coordinator:
         self.store.update_job(jid, lease_id=nl)
         try:
             with open(self.runner.log_path(jid), "a") as f:
-                f.write(f"\n[gpucoord] {why}: J{jid} is rerun from the start on other GPUs (attempt {n + 1})\n")
+                f.write(f"\n[gpucoord] {why}: J{jid} is rerun from the start on a new machine or other GPUs "
+                        f"(attempt {n + 1})\n")
         except Exception:
             pass
         log.info("J%d: %s; rerun as L%d (attempt %d)", jid, why, nl, n + 1)
@@ -782,7 +783,10 @@ class Coordinator:
         agent first; one warm for another agent last, so it is not given up needlessly)."""
         if l:
             avoid = self._avoid.get(l["id"], ())
-            free = [u for u in free if self._lease_gpu_ok(l, u) and u not in avoid]
+            ok = [u for u in free if self._lease_gpu_ok(l, u)]
+            # GPUs it was just lost on: others first, but not at the price of waiting (on a rented backend the
+            # same slot means a new machine anyway)
+            free = sorted(ok, key=lambda u: u in avoid)
         if l and hasattr(self.runner, "preference"):
             free = sorted(free, key=lambda u: self.runner.preference(l, u))   # stable: pool order within a rank
         by: dict[str, list[str]] = {}
@@ -866,6 +870,9 @@ class Coordinator:
                 self.store.update_lease(l["id"], last_active=now)
                 l["last_active"] = now
             limit = self._idle_limit(l)
+            aj = l.get("autorun_job")
+            if aj and hasattr(self.runner, "booting_since") and self.runner.booting_since(aj) is not None:
+                continue   # its machine is still starting: that time is not the job's (the clock moves on start)
             if now >= l["expires"] + self.policy.expiry_grace:
                 self.end_lease(l, "expired", "lease time (plus grace) ran out")
             elif now - (l["last_active"] or l["granted"]) >= limit:

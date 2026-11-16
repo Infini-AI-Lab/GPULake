@@ -323,3 +323,45 @@ async def test_a_local_gpu_that_fails_to_start_a_job_sits_out_and_the_job_runs_e
     clock.advance(11 * 60)
     await c.tick()
     assert c.store.lease(int(b["lease_id"][1:]))["state"] == "granted"
+
+
+async def test_a_lost_machine_costs_a_short_cooldown_and_the_rerun_may_use_the_same_slot(tmp_path):
+    """Seen with the chaos monkey: a job pinned to --backend runpod (one slot) had nowhere to go after its pod
+    was killed. The slot gets a new machine after a short cool-down."""
+    p = Flaky()
+    b = backend(tmp_path, p, slots=1, fail_cooldown="5m", lost_cooldown="1m")
+    b.lease_granted(lease(1, ["cloud:0"]))
+    await settle(b)
+    b._machine_lost(next(iter(b.machines.values())), "preempted")
+    assert b.cooldown() == 60 and b.failures == 1
+    (tmp_path / "c").mkdir()
+    c = coordinator(tmp_path / "c", [backend(tmp_path / "c", Flaky())])
+    l = {"id": 99, "user": "u", "agent": "a", "want_backends": None, "want_gpu_type": None}
+    c._avoid[99] = {"GPU-fake-0"}
+    assert c._fit(["GPU-fake-0", "GPU-fake-1"], 1, l) == ["GPU-fake-1"]   # others first
+    assert c._fit(["GPU-fake-0"], 1, l) == ["GPU-fake-0"]                  # but not instead of running at all
+
+
+async def test_a_lease_does_not_expire_while_its_machine_is_still_starting(tmp_path):
+    """Seen: Modal took longer to find a GPU than a 1-minute job's limit; the job was cancelled unstarted."""
+    from test_backends import SlowBootProvider
+    cloud = backend(tmp_path, SlowBootProvider())
+    c = coordinator(tmp_path, [cloud])
+    local = FakeRunner(on_exit=c.on_job_exit)
+    local.sandboxes["sb1"] = Sandbox("sb1id", "sb1", "img", "/app", "", [], mounts=["/app"])
+    local.prune_logs = lambda *a, **kw: None
+
+    async def _noop(*a, **kw):
+        return None
+    local.prune_snapshots = _noop
+    c.runner.local = local
+    held, other = _two_locals_held(c)
+    a = Principal("u", "a", "t-a", "sb1")
+    v = await c.submit(a, 1, 0.02, ["true"])                   # 72 s limit
+    jid = int(v["job_id"][1:])
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+    l = c.store.lease(c.store.job(jid)["lease_id"])
+    c.store.update_lease(l["id"], expires=time.time() - 600)   # long past its limit, machine still booting
+    await c.tick()
+    assert c.store.lease(l["id"])["state"] == "granted" and c.store.job(jid)["state"] == "starting"

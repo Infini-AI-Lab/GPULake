@@ -829,6 +829,9 @@ class PodBackend:
         self._reconciled = False
         # fault tolerance: a backend whose machines keep failing sits out for longer and longer (circuit breaker)
         self.fail_cooldown = parse_duration(cfg.get("fail_cooldown", "5m"))
+        # a machine lost while running (preempted) says less about getting the next one than one that never started
+        self.lost_cooldown = parse_duration(cfg.get("lost_cooldown", "1m"))
+        self._last_kind = "start"
         self.max_fail_cooldown = parse_duration(cfg.get("max_fail_cooldown", "1h"))
         self._failed_at = 0.0   # last time a machine failed (to start, or while running)
         self.failures = 0       # consecutive failures (a machine coming up resets it)
@@ -986,10 +989,12 @@ class PodBackend:
     def cooldown(self) -> float:
         """How long the backend sits out after its latest failure: fail_cooldown, doubling with each consecutive
         failure, up to max_fail_cooldown. After it, one new machine is tried (and a success resets the count)."""
-        return min(self.fail_cooldown * 2 ** max(self.failures - 1, 0), self.max_fail_cooldown) if self.failures else 0
+        base = self.lost_cooldown if self._last_kind == "lost" else self.fail_cooldown
+        return min(base * 2 ** max(self.failures - 1, 0), self.max_fail_cooldown) if self.failures else 0
 
-    def record_failure(self, why: str):
+    def record_failure(self, why: str, kind: str = "start"):
         self.failures += 1
+        self._last_kind = kind
         self._failed_at, self.last_error = time.time(), why
         log.warning("%s: failure %d in a row (%s); no new machines for %.0f min", self.name, self.failures,
                     why[:200], self.cooldown() / 60)
@@ -1024,7 +1029,7 @@ class PodBackend:
             return
         lease = m.lease
         m.state, m.error = "failed", why
-        self.record_failure(f"machine {m.id} lost: {why}")
+        self.record_failure(f"machine {m.id} lost: {why}", kind="lost")
         self._terminate(m, f"lost: {why}")
         if lease is not None and self.on_lost:
             try:
