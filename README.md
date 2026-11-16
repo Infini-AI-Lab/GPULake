@@ -397,6 +397,29 @@ How a lease on remote GPUs works:
 * Each backend gets its own SSH key (`<db dir>/keys/<backend>_ed25519`, created on first start); RunPod
   receives it as `PUBLIC_KEY` (RunPod's images start sshd with it), Vast.ai attaches it to the instance.
 
+## Fault tolerance
+
+No backend is 100% reliable: rented machines fail to start, get preempted, hang, or vanish; provider APIs
+error and rate-limit; terminate calls fail; local GPUs fall off the bus. What the coordinator does:
+
+| failure | what happens |
+|---|---|
+| a provider API error (5xx, timeout, connection) while creating a machine | retried at once (twice, 10 s / 30 s apart); "no capacity" is not retried there, other backends are used |
+| a backend's machines keep failing | circuit breaker: it sits out `fail_cooldown` (5 min), doubling with each failure in a row up to `max_fail_cooldown` (1 h); then one machine is tried, and a success resets it. `gpurun gpus` (`unavailable`), `waiting_for` and `gpuctl status` (`health`) say so |
+| a machine never comes up (`boot_timeout`), or can't be had | a submitted job goes back to the queue (its place kept); a job run on a lease gets the same lease on other GPUs |
+| a machine is lost mid-job: gone at the provider, or unreachable for `lost_after` (3 min) | the machine is given back and counted against its backend; a **submitted job is rerun from the start on other GPUs** (`runner.retry_lost`, default 2; its view shows `attempts` and `rerun_because`); a **lease gets other GPUs under the same id**, and a command run on it meanwhile waits for them |
+| a machine vanishes while idle or between jobs | health checks (`health_every`, 60 s) notice; same as above |
+| a submitted job waits for a slow boot while another GPU is free | it moves there (see GPU backends) |
+| terminate fails | retried, then every minute (also after a restart; the state file keeps the list) until the provider confirms; `health.unterminated_machines` lists them |
+| a machine leaks (a create that timed out but happened) | the orphan sweep (`sweep_every`, 10 min) terminates machines with this backend's name prefix that it does not know |
+| a local GPU disappears from the driver, or fails to start a job container (`nvidia-container-cli`, NVML errors) | not scheduled while missing / for `runner.gpu_fault_cooldown` (10 min); the job is rerun on another GPU; `waiting_for` says why |
+| the coordinator restarts | leases, jobs and machines are in SQLite and the backends' state files; jobs are re-attached, failure counts and cool-downs kept |
+
+Tests: `tests/test_faults.py` injects each of these. Live: a Modal sandbox terminated under a running job (detected
+in 4 s, the job rerun on RunPod, the agent's one `--wait-end` call returned exit 0 with `attempts: 2`), a RunPod pod
+deleted under an interactive lease (detected in 10 s), and a Modal sandbox killed under another lease (the agent's
+next command on the same lease waited and ran on RunPod).
+
 ## Admin
 
 ```bash

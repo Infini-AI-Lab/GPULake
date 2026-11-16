@@ -65,6 +65,9 @@ class Store:
         self._add_column("leases", "want_gpu_type", "TEXT")
         # seconds between 'starting' and 'running' (a rented machine's boot, copying the working directory)
         self._add_column("jobs", "setup_s", "REAL")
+        # fault tolerance: how often a submitted job was rerun after its machine was lost, and why (last time)
+        self._add_column("jobs", "attempts", "INTEGER NOT NULL DEFAULT 0")
+        self._add_column("jobs", "retry_reason", "TEXT")
 
     def _add_column(self, table: str, col: str, decl: str, backfill: str | None = None):
         if col not in {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}:

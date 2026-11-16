@@ -131,6 +131,14 @@ class Backends:
         for r in self.remotes:
             await r.shutdown()
 
+    def set_on_lost(self, cb):
+        for r in self.remotes:
+            r.set_on_lost(cb)
+
+    def health_of(self, backend: str) -> dict | None:
+        r = next((r for r in self.remotes if r.name == backend), None)
+        return r.health() if r else None
+
     def tools_of(self, backend: str):
         r = next((r for r in self.remotes if r.name == backend), None)
         return r.tools_of() if r else None
@@ -217,6 +225,7 @@ class Backends:
         for r in self.remotes:
             out.append({"backend": r.name, "provider": r.cfg.get("provider", r.name), "slots": r.slots,
                         "spent_usd": round(r.spend(), 2), "spend_limit_usd": r.spend_limit or None,
+                        "health": r.health(),
                         "machines": [{"id": m.id, "gpus": m.slots, "state": m.state, "lease": m.lease,
                                       "owner": m.owner, "usd_per_hour": m.cost_per_hr, "error": m.error or None}
                                      for m in r.machines.values()]})

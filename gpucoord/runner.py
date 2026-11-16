@@ -47,9 +47,22 @@ class RunnerError(Exception):
     pass
 
 
+# docker run errors that mean the GPU (or its driver) is in a bad state, not that the job is wrong
+GPU_START_ERRORS = ("nvidia-container-cli", "unknown device", "device error", "gpu is lost", "no cuda-capable",
+                    "driver/library version mismatch", "failed to initialize nvml")
+
+
 class MachineUnavailable(RunnerError):
     """The GPUs exist, but the machine behind them could not be had (a rented machine failed to start or is gone).
     A submitted job goes back to the queue rather than failing."""
+
+
+class GpuFault(MachineUnavailable):
+    """A local GPU could not be given to a job container (driver / device error): that GPU sits out for a while."""
+
+    def __init__(self, gpu_uuids, msg):
+        super().__init__(f"the GPU could not be used: {msg[-300:]}")
+        self.gpu_uuids = list(gpu_uuids)
 
 
 @dataclass
@@ -276,7 +289,10 @@ class DockerRunner:
             await sh("docker", "rm", "-f", name)
             if snapshot:
                 await self._drop_snapshot(job_id)
-            raise RunnerError(err.strip() or out.strip() or f"docker run failed ({rc})")
+            msg = err.strip() or out.strip() or f"docker run failed ({rc})"
+            if any(x in msg.lower() for x in GPU_START_ERRORS):   # the GPU, not the job: try other GPUs
+                raise GpuFault(gpu_uuids, msg)
+            raise RunnerError(msg)
         self._watch(job_id, name, fresh=True)
         return name
 
@@ -374,6 +390,7 @@ class FakeRunner:
         self.dropped: list[int] = []          # snapshots dropped without a job start
         self.started: list[dict] = []         # every start() call
         self.fail_start: str | None = None    # tests: make start() fail with this message
+        self.fail_once = False                 # tests: ... only the next start
 
     async def inspect(self, ref):
         return self.sandboxes.get(ref)
@@ -401,7 +418,12 @@ class FakeRunner:
         self.started.append({"job": job_id, "lease": lease_id, "gpus": list(gpu_uuids), "argv": argv, "cwd": cwd,
                              "env": env, "user": user, "snapshot": snapshot, "pretaken": pretaken})
         if self.fail_start:
-            raise RunnerError(self.fail_start)
+            msg = self.fail_start
+            if self.fail_once:
+                self.fail_start = None
+            if any(x in msg.lower() for x in GPU_START_ERRORS):
+                raise GpuFault(gpu_uuids, msg)
+            raise RunnerError(msg)
         if snapshot:
             self.snapshots.append(job_id)
         self.running[job_id] = name

@@ -414,6 +414,10 @@ class ModalTransport(Transport):
             return await asyncio.wait_for(self._run(cmd, stdin, stdin_file, stdout_file), timeout)
         except asyncio.TimeoutError:
             return -1, "", f"timeout after {timeout:.0f}s"
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:   # the SDK raises when the sandbox goes away: report it like a dropped connection
+            return 255, "", f"{type(e).__name__}: {e}"
 
     async def _run(self, cmd, stdin, stdin_file, stdout_file):
         p = await self.sb.exec.aio("sh", "-c", cmd, text=False)
@@ -654,6 +658,23 @@ RUN set -e; if ! command -v sshd >/dev/null 2>&1 && ! [ -x /usr/sbin/sshd ]; the
 USER {user}
 '''
 
+LOST = "machine lost: "   # job errors that mean the machine failed, not the job (the coordinator may rerun it)
+RETRY_DELAYS = (10, 30)    # seconds between attempts to create a machine after a transient API error
+CAPACITY = ("no longer any instances", "no rentable offer", "none of the", "no free", "not available",
+            "no instances", "out of capacity", "insufficient capacity", "doesn't have gpu credits")
+
+
+def transient(e: BaseException) -> bool:
+    """Is this provider error worth retrying at once (API hiccup), rather than a lack of capacity or a refusal?"""
+    if isinstance(e, (asyncio.TimeoutError, OSError)):
+        return True
+    t = str(e).lower()
+    if any(c in t for c in CAPACITY):
+        return False
+    return any(x in t for x in ("http 500", "http 502", "http 503", "http 504", "timeout", "timed out",
+                                "connection", "temporarily", "try again"))
+
+
 # tools agents commonly run in GPU jobs: probed on each machine (shown by `gpurun gpus`)
 TOOLS = ("python3", "python", "pip", "nvcc", "ncu", "nsys", "nvidia-smi", "gcc", "g++", "make", "cmake", "ninja",
          "git", "uv", "torchrun")
@@ -806,8 +827,19 @@ class PodBackend:
         self._tasks: dict[int, asyncio.Task] = {}
         self._last_tick = 0.0
         self._reconciled = False
+        # fault tolerance: a backend whose machines keep failing sits out for longer and longer (circuit breaker)
         self.fail_cooldown = parse_duration(cfg.get("fail_cooldown", "5m"))
-        self._failed_at = 0.0   # last time a machine failed to start
+        self.max_fail_cooldown = parse_duration(cfg.get("max_fail_cooldown", "1h"))
+        self._failed_at = 0.0   # last time a machine failed (to start, or while running)
+        self.failures = 0       # consecutive failures (a machine coming up resets it)
+        self.last_error = ""
+        self.lost_after = parse_duration(cfg.get("lost_after", "3m"))       # unreachable this long: lost
+        self.health_every = parse_duration(cfg.get("health_every", "60s"))  # provider status of each machine
+        self.sweep_every = parse_duration(cfg.get("sweep_every", "10m"))    # orphan sweep (leaked machines)
+        self.zombies: set[str] = set()    # machines a terminate has not been confirmed for: retried until it is
+        self.on_lost = None               # coordinator callback (lease id, why) when a leased machine is lost
+        self._last_health = 0.0
+        self._next_sweep = 0.0
         self.snapshot_s: dict[int, float] = {}
         self.notes: dict[int, str] = {}
         self.boot_wait: dict[int, float] = {}   # job id -> seconds its start waited for the machine to come up
@@ -840,6 +872,9 @@ class PodBackend:
         except (OSError, ValueError):
             return
         self.spent = d.get("spent", 0.0)
+        self.zombies = set(d.get("zombies", []))
+        self.failures, self._failed_at = int(d.get("failures", 0)), float(d.get("failed_at", 0.0))
+        self.last_error = d.get("last_error", "")
         self.machines = {m["id"]: Machine(**m) for m in d.get("machines", [])}
         self.jobs = {int(j["id"]): RJob(**j) for j in d.get("jobs", [])}
 
@@ -847,7 +882,9 @@ class PodBackend:
         tmp = self.state_path + ".tmp"
         with open(tmp, "w") as f:
             json.dump({"spent": self.spent, "machines": [asdict(m) for m in self.machines.values()],
-                       "jobs": [asdict(j) for j in self.jobs.values()]}, f, indent=1)
+                       "jobs": [asdict(j) for j in self.jobs.values()], "zombies": sorted(self.zombies),
+                       "failures": self.failures, "failed_at": self._failed_at, "last_error": self.last_error},
+                      f, indent=1)
         os.replace(tmp, self.state_path)
 
     def spend(self, now=None) -> float:
@@ -946,11 +983,54 @@ class PodBackend:
                 return 0 if m.owner == owner else 2
         return 1
 
+    def cooldown(self) -> float:
+        """How long the backend sits out after its latest failure: fail_cooldown, doubling with each consecutive
+        failure, up to max_fail_cooldown. After it, one new machine is tried (and a success resets the count)."""
+        return min(self.fail_cooldown * 2 ** max(self.failures - 1, 0), self.max_fail_cooldown) if self.failures else 0
+
+    def record_failure(self, why: str):
+        self.failures += 1
+        self._failed_at, self.last_error = time.time(), why
+        log.warning("%s: failure %d in a row (%s); no new machines for %.0f min", self.name, self.failures,
+                    why[:200], self.cooldown() / 60)
+        self._save()
+
+    def record_success(self):
+        if self.failures:
+            log.info("%s: healthy again after %d failure(s)", self.name, self.failures)
+        self.failures = 0
+
+    def health(self) -> dict:
+        until = self._failed_at + self.cooldown()
+        over = bool(self.spend_limit and self.spend() >= self.spend_limit)
+        return {"ok": not over and time.time() >= until, "failures": self.failures,
+                "last_error": self.last_error or None, "spend_limit_reached": over,
+                "unavailable_until": until if self.failures and time.time() < until else None,
+                "unterminated_machines": sorted(self.zombies)}
+
     def allocatable(self) -> bool:
-        """False while no new machine can be had: spend limit reached, or one just failed to start."""
+        """False while no new machine can be had: spend limit reached, or cooling down after failures."""
         if self.spend_limit and self.spend() >= self.spend_limit:
             return False
-        return time.time() - self._failed_at >= self.fail_cooldown
+        return time.time() - self._failed_at >= self.cooldown()
+
+    def set_on_lost(self, cb):
+        self.on_lost = cb
+
+    def _machine_lost(self, m: Machine, why: str):
+        """A machine that was up is gone or unreachable (preempted, host failure): count it against the backend,
+        give it back (it may still bill), and tell the coordinator so the lease gets other GPUs."""
+        if self.machines.get(m.id) is not m:
+            return
+        lease = m.lease
+        m.state, m.error = "failed", why
+        self.record_failure(f"machine {m.id} lost: {why}")
+        self._terminate(m, f"lost: {why}")
+        if lease is not None and self.on_lost:
+            try:
+                self.on_lost(lease, f"its {self.name} machine was lost ({why})")
+            except Exception:
+                log.exception("on_lost callback failed")
 
     # ------------------------------------------------------------------ machines
     def lease_granted(self, l: dict):
@@ -995,8 +1075,16 @@ class PodBackend:
                 pull_auth = self.registry.pull_auth() if self.registry else None
             if self._terminating:   # machines being given up first (their GPUs may be the ones we get)
                 await asyncio.gather(*self._terminating, return_exceptions=True)
-            mid, cost = await asyncio.wait_for(self.provider.create(name, len(m.slots), m.image, self.pubkey, pull_auth),
-                                               self.boot_timeout)
+            for attempt in range(3):   # a transient API error (5xx, timeout) is retried; no capacity is not
+                try:
+                    mid, cost = await asyncio.wait_for(
+                        self.provider.create(name, len(m.slots), m.image, self.pubkey, pull_auth), self.boot_timeout)
+                    break
+                except (RunnerError, OSError, asyncio.TimeoutError) as e:
+                    if attempt == 2 or not transient(e):
+                        raise
+                    log.info("%s: creating a machine failed (%s); retrying", self.name, str(e)[:200])
+                    await asyncio.sleep(RETRY_DELAYS[attempt])
             if self.machines.get(m.id) is not m:   # dropped while it was being created
                 log.info("%s: machine %s no longer needed; terminating", self.name, mid)
                 await self._terminate_retry(mid)
@@ -1010,12 +1098,14 @@ class PodBackend:
             t = await self._wait_running(m)
             await self._setup(m, t)
             m.state, m.ready_at = "ready" if m.lease else "warm", time.time()
+            self.record_success()
             self._save()
             log.info("%s: machine %s ready after %.0fs", self.name, m.id, m.ready_at - m.created)
             return t
         except Exception as e:
             m.state, m.error = "failed", str(e) or type(e).__name__
-            self._failed_at = time.time()
+            if not isinstance(e, asyncio.CancelledError) and "lease ended before" not in m.error:
+                self.record_failure(m.error)
             log.warning("%s: machine for L%d failed: %s", self.name, l["id"], m.error)
             if not m.id.startswith("pending-") and m.id in self.machines:
                 self._terminate(m, "failed to start")
@@ -1107,15 +1197,28 @@ class PodBackend:
             self._terminating.add(t)
             t.add_done_callback(self._terminating.discard)
 
-    async def _terminate_retry(self, mid: str):
-        for k in range(5):
+    async def _terminate_retry(self, mid: str, tries: int = 5) -> bool:
+        for k in range(tries):
             try:
                 await self.provider.terminate(mid)
-                return
+                if mid in self.zombies:
+                    self.zombies.discard(mid)
+                    self._save()
+                    log.info("%s: machine %s finally terminated", self.name, mid)
+                return True
             except Exception as e:
+                if "404" in str(e) or "not found" in str(e).lower():   # already gone
+                    self.zombies.discard(mid)
+                    return True
                 log.warning("%s: terminate %s failed (%s); retrying", self.name, mid, e)
-                await asyncio.sleep(10 * (k + 1))
-        log.error("%s: could not terminate machine %s; it may still be billing", self.name, mid)
+                if k + 1 < tries:
+                    await asyncio.sleep(10 * (k + 1))
+        if mid not in self.zombies:   # keep trying from tick() (and after a restart): it may still be billing
+            self.zombies.add(mid)
+            self._save()
+            log.error("%s: could not terminate machine %s yet; it may still be billing: retrying every minute",
+                      self.name, mid)
+        return False
 
     async def shutdown(self):
         """The coordinator is stopping: give back every machine not running a job (a warm machine is only a cache;
@@ -1132,7 +1235,10 @@ class PodBackend:
         if now - self._last_tick < 10:
             return
         self._last_tick = now
+        if self._reconciled and now >= self._next_sweep:
+            self._reconciled = False   # periodically: a machine can leak (a create that timed out but happened)
         if not self._reconciled:
+            self._next_sweep = now + self.sweep_every
             try:
                 if any(mid.startswith("pending-") for mid in self.machines):
                     raise _Later()   # one being created now would look like an orphan: sweep later
@@ -1153,6 +1259,19 @@ class PodBackend:
             if m.lease is None and m.state in ("warm", "failed", "ready") and \
                     now - (m.idle_since or now) >= self.keep_warm:
                 self._terminate(m, f"idle for {self.keep_warm / 60:.0f} min")
+        for mid in list(self.zombies):
+            await self._terminate_retry(mid, tries=1)
+        if now - self._last_health >= self.health_every:
+            self._last_health = now
+            for m in list(self.machines.values()):   # a machine can vanish (preempted, host failure)
+                if m.state not in ("ready", "warm") or m.id.startswith("pending-"):
+                    continue
+                try:
+                    s = await self.provider.status(m.id)
+                except Exception:
+                    continue                          # the provider's API, not the machine: ask again later
+                if s["state"] == "gone":
+                    self._machine_lost(m, s.get("detail") or "the provider no longer has it")
         for m in list(self.machines.values()):
             if m.lease and m.state == "ready":
                 try:
@@ -1249,6 +1368,9 @@ class PodBackend:
             if m.synced.get(cwd) != digest:
                 rc, _, err = await t.run(f"mkdir -p {shlex.quote(cwd)} && tar --no-same-owner -C {shlex.quote(cwd)} -xf -",
                                          stdin_file=tar, timeout=1800)
+                if rc in (255, -1):   # the connection, not tar: the machine may be gone (lets the job be requeued)
+                    self._machine_lost(m, f"unreachable while copying the working directory ({err.strip()[-120:]})")
+                    raise MachineUnavailable(f"{self.name} machine {m.id} became unreachable while copying {cwd}")
                 if rc != 0:
                     raise RunnerError(f"copying {cwd} to the machine failed: {err.strip()[-300:]}")
                 m.synced[cwd] = digest
@@ -1271,6 +1393,9 @@ class PodBackend:
                   f"wait $!; echo $? > {j}.rc' > /dev/null 2>&1 < /dev/null & "
                   f"for i in 1 2 3 4 5 6 7 8 9 10; do [ -s {j}.pid ] && break; sleep 0.2; done; cat {j}.pid")
         rc, out, err = await t.run(launch, stdin=envs)
+        if rc in (255, -1):
+            self._machine_lost(m, f"unreachable while starting a job ({err.strip()[-120:]})")
+            raise MachineUnavailable(f"{self.name} machine {m.id} became unreachable while starting the job")
         if rc != 0 or not out.strip().isdigit():
             raise RunnerError(f"starting the job on {m.id} failed: {(err or out).strip()[-300:]}")
         self._phase.pop(job_id, None)
@@ -1291,15 +1416,25 @@ class PodBackend:
             m = self.machines.get(rj.machine)
             j = f"{WORK}/j{job_id}"
             lp = self.log_path(job_id)
+            last_ok = time.monotonic()
             while True:
                 if m is None or rj.machine not in self.machines:
-                    error = f"the {self.name} machine running the job is gone"
+                    error = LOST + (m.error if m is not None and m.error else
+                                    f"the {self.name} machine running the job is gone")
+                    break
+                if time.monotonic() - last_ok > self.lost_after:
+                    error = LOST + f"the {self.name} machine {m.id} was unreachable for {self.lost_after / 60:.0f} min"
+                    self._machine_lost(m, f"unreachable for {self.lost_after / 60:.0f} min")
                     break
                 try:
                     t = await self.transport(m)
                 except RunnerError as e:
-                    error = str(e)
-                    break
+                    if isinstance(e, MachineUnavailable) or "gone" in str(e):
+                        error = LOST + str(e)
+                        self._machine_lost(m, str(e))
+                        break
+                    await asyncio.sleep(5)            # the provider's API failed, not necessarily the machine
+                    continue
                 off = os.path.getsize(lp) if os.path.exists(lp) else 0
                 if t.streams:
                     await t.run(f"tail -c +{off + 1} -F {j}.log 2>/dev/null & T=$!; "
@@ -1317,6 +1452,8 @@ class PodBackend:
                         if not done:
                             await asyncio.sleep(3)
                 rc, out, _ = await t.run(f"cat {j}.rc 2>/dev/null", timeout=30)
+                if rc not in (255, -1):
+                    last_ok = time.monotonic()        # the machine answered
                 if rc == 0 and out.strip().lstrip("-").isdigit():
                     code = int(out.strip())
                     break
@@ -1329,6 +1466,15 @@ class PodBackend:
         except Exception as e:  # pragma: no cover - defensive
             log.exception("%s job %s watcher failed", self.name, job_id)
             error = str(e)
+            m = self.machines.get(rj.machine) if rj else None
+            try:   # was it the machine? then the job is not at fault and may be rerun
+                gone = m is None or (await self.provider.status(m.id))["state"] != "running"
+            except Exception:
+                gone = False
+            if gone:
+                error = LOST + error
+                if m is not None:
+                    self._machine_lost(m, str(e)[:200])
         finally:
             self._tasks.pop(job_id, None)
             self.jobs.pop(job_id, None)

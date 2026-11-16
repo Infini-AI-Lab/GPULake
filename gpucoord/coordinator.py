@@ -16,7 +16,9 @@ from dataclasses import dataclass
 from .config import parse_duration
 from .inventory import resolve
 from .policy import Decision, Policy, usage
-from .runner import MachineUnavailable, GONE, RunnerError, Sandbox
+from .runner import GpuFault, MachineUnavailable, GONE, RunnerError, Sandbox
+
+LOST = "machine lost: "   # (gpucoord.remote.LOST) a job error meaning the machine failed, not the job
 
 log = logging.getLogger("gpucoord")
 
@@ -108,6 +110,15 @@ class Coordinator:
         self.respect_foreign = bool(cfg["pool"].get("respect_foreign", True))
         self.tick_s = parse_duration(cfg["server"]["tick"])
         self._regrant: set[str] = set()
+        self.retry_lost = int(cfg["runner"].get("retry_lost", 2))
+        self._started_spec: dict[int, dict] = {}   # submitted job -> its spec, kept to rerun it if its machine is lost
+        self._lease_notes: dict[int, str] = {}     # lease -> what happened to it (shown in its view)
+        self._missing: set[str] = set()            # local GPUs the driver no longer shows
+        self._regranting: set[int] = set()          # leases being moved off a lost machine
+        self._bad_until: dict[str, float] = {}      # local GPU -> not scheduled before (it failed to start a job)
+        self.gpu_fault_cooldown = parse_duration(cfg["runner"].get("gpu_fault_cooldown", "10m"))
+        if hasattr(runner, "set_on_lost"):
+            runner.set_on_lost(self._on_machine_lost)
         self._moving: dict[int, str] = {}       # job -> why it is being moved off a booting machine
         self._avoid: dict[int, set] = {}        # requeued lease -> GPUs it must not get (the ones it left)
         self._regrant_task = None
@@ -241,13 +252,27 @@ class Coordinator:
     def refresh_inventory(self):
         now = self.clock()
         held = self._held()
+        seen = set()
         for g in self.inv.gpus():
+            seen.add(g.uuid)
             self.gpus[g.uuid] = g
+        for r in self.pool():   # a local GPU that fell off the bus (Xid 79, driver reset) is unhealthy until back
+            u = r["uuid"]
+            if u.startswith("GPU-") and u in self.gpus and u not in seen and self._group(u) == "local":
+                if u not in self._missing:
+                    log.warning("GPU %s is no longer visible to the driver: not scheduled until it is back", u)
+                    self._missing.add(u)
+            elif u in self._missing and u in seen:
+                log.info("GPU %s is visible again", u)
+                self._missing.discard(u)
+        for g in self.inv.gpus():
             busy = bool(g.pids) or g.mem_used_mib >= self.busy_mem
             if busy and g.uuid not in held and now - self.released_at.get(g.uuid, -1e18) > self.own_leftover:
                 self.foreign_at[g.uuid] = now
 
     def _busy(self, uuid) -> bool:
+        if uuid in self._missing or self._bad_until.get(uuid, 0) > self.clock():
+            return True
         g = self.gpus.get(uuid)
         return g is None or bool(g.pids) or g.mem_used_mib >= self.busy_mem
 
@@ -406,29 +431,71 @@ class Coordinator:
             return False
         return self._type_ok(self.gpus.get(uuid), want_type) if want_type else True
 
+    def _rerun_lost(self, j: dict, l: dict, error: str):
+        """A submitted job whose machine was lost (not the job's fault) runs again, on other GPUs, from the start."""
+        jid, n = j["id"], j["attempts"] + 1
+        why = error[len(LOST):]
+        self.store.update_job(jid, state="starting", container=None, attempts=n, retry_reason=why[:500])
+        if l["state"] == "granted":
+            self.end_lease(l, "released", f"J{jid}: {why}; rerun on other GPUs (attempt {n + 1} of "
+                                          f"{self.retry_lost + 1})")
+        self._specs[jid] = self._started_spec.pop(jid, {})
+        self.store.update_job(jid, state="queued", started=None, setup_s=None)
+        p = Principal(l["user"], l["agent"], "", l["sandbox"])
+        nl = self._insert_lease(p, l["gpus"], Decision(True, hours=l["hours"]), l["purpose"], autorun_job=jid,
+                                want=(json.loads(l["want_backends"]) if l["want_backends"] else None,
+                                      l["want_gpu_type"]))
+        self.store.update_lease(nl, queued_at=0)          # first in line: it already waited once
+        self._avoid[nl] = set(l["gpu_uuids"])
+        self.store.update_job(jid, lease_id=nl)
+        try:
+            with open(self.runner.log_path(jid), "a") as f:
+                f.write(f"\n[gpucoord] {why}: J{jid} is rerun from the start on other GPUs (attempt {n + 1})\n")
+        except Exception:
+            pass
+        log.info("J%d: %s; rerun as L%d (attempt %d)", jid, why, nl, n + 1)
+        self.notify()
+        self.schedule()
+
+    def _on_machine_lost(self, lease_id: int, why: str):
+        """A backend lost the machine behind a granted lease. Submitted jobs are rerun when their watcher reports
+        the loss; an interactive lease gets other GPUs under the same id (what ran on the machine is gone)."""
+        l = self.store.lease(lease_id)
+        if not l or l["state"] != "granted" or l.get("autorun_job"):
+            return
+        self._lease_notes[lease_id] = (f"{why[:160]}: L{lease_id} gets other GPUs (same lease id); jobs and files "
+                                       f"that were only on that machine are gone")
+        self.spawn(self._regrant_elsewhere(l, why))
+
     async def _regrant_elsewhere(self, l: dict, why: str, wait_s: float = 900) -> dict | None:
         """A granted lease whose rented machine could not be had goes back to the front of the queue, under the
         same id, for other GPUs (not the ones it had); waits up to wait_s for them. The new lease, or None."""
-        old = list(l["gpu_uuids"])
-        if hasattr(self.runner, "lease_ended"):
-            self.runner.lease_ended(l)
-        self.store.update_lease(l["id"], state="queued", gpu_uuids=[], assigned=None, granted=None, claimed=None,
-                                expires=None, queued_at=0)
-        self._avoid[l["id"]] = set(old)
-        log.info("L%d: %s; back at the front of the queue for other GPUs", l["id"], why)
-        self.notify()
-        self.schedule()
         deadline = time.monotonic() + wait_s
+        if l["id"] not in self._regranting:   # (once: the job's start and the backend may both report the loss)
+            self._regranting.add(l["id"])
+            old = list(l["gpu_uuids"])
+            if hasattr(self.runner, "lease_ended"):
+                self.runner.lease_ended(l)
+            self.store.update_lease(l["id"], state="queued", gpu_uuids=[], assigned=None, granted=None,
+                                    claimed=None, expires=None, queued_at=0)
+            self._avoid[l["id"]] = set(old)
+            log.info("L%d: %s; back at the front of the queue for other GPUs", l["id"], why)
+            self.notify()
+            self.schedule()
         while time.monotonic() < deadline:
             cur = self.store.lease(l["id"])
             if cur["state"] == "granted":
                 self._avoid.pop(l["id"], None)
+                self._regranting.discard(l["id"])
                 return self._claim(cur)
             if cur["state"] != "queued":
+                self._regranting.discard(l["id"])
                 return None
             await self.wait_change(min(5.0, deadline - time.monotonic()))
-        self.end_lease(self.store.lease(l["id"]), "cancelled", f"{why}, and no other GPUs were free within "
-                                                               f"{wait_s / 60:.0f} min")
+        self._regranting.discard(l["id"])
+        cur = self.store.lease(l["id"])
+        if cur["state"] == "queued":
+            self.end_lease(cur, "cancelled", f"{why}, and no other GPUs were free within {wait_s / 60:.0f} min")
         return None
 
     MOVE_AFTER_S = 20.0
@@ -509,9 +576,20 @@ class Coordinator:
                       (f" until {iso(h['expires'])[11:16]} at the latest" if h and h.get("expires") else "")
             elif u in lingering:
                 why = "freed; a job of the previous lease is still stopping"
+            elif u in self._missing:
+                why = "not visible to the GPU driver (failed or reset); not used until it is back"
+            elif self._bad_until.get(u, 0) > now:
+                why = (f"failed to start a job (driver / device error); not used until "
+                       f"{iso(self._bad_until[u])[11:16]}")
             elif hasattr(self.runner, "allocatable") and not self.runner.allocatable(u):
-                why = "its backend is not renting machines right now (spend limit reached, or a machine just " \
-                      "failed to start: retried after a cool-down)"
+                h = self.runner.health_of(self._group(u)) if hasattr(self.runner, "health_of") else None
+                if h and h.get("spend_limit_reached"):
+                    why = "its backend reached its spend limit"
+                elif h and h.get("unavailable_until"):
+                    why = (f"its backend is sitting out after {h['failures']} failure(s) in a row (last: "
+                           f"{(h.get('last_error') or '')[:100]}); tried again from {iso(h['unavailable_until'])[11:16]}")
+                else:
+                    why = "its backend is not renting machines right now"
             elif self.respect_foreign and self._busy(u):
                 mem = getattr(g, "mem_used_mib", 0) or 0
                 why = (f"busy with work outside this coordinator (another user or service; {mem / 1024:.0f} GB "
@@ -610,6 +688,7 @@ class Coordinator:
             state = "cancelled" if state == "released" else state
         self.store.update_lease(l["id"], state=state, ended=now, end_reason=reason)
         self._avoid.pop(l["id"], None)
+        self._lease_notes.pop(l["id"], None)
         for u in l["gpu_uuids"]:
             self.released_at[u] = now
         for j in self.store.jobs("lease_id=? AND state IN ('starting','running')", l["id"]):
@@ -988,8 +1067,18 @@ class Coordinator:
         before the lease expires, so it can checkpoint. Unhandled, most signals terminate a process.
         snapshot: start the job from a snapshot of the sandbox's filesystem (default: runner.snapshot)."""
         l = self.own_lease(p, lid)
+        if l["state"] == "queued" and l["id"] in self._lease_notes:
+            # the coordinator moved this lease (its machine was lost): wait for its new GPUs, then run there
+            deadline = time.monotonic() + 900
+            while l["state"] == "queued" and time.monotonic() < deadline:
+                await self.wait_change(min(5.0, deadline - time.monotonic()))
+                l = self.store.lease(l["id"])
+            if l["state"] == "granted":
+                l = self._claim(l)
         if l["state"] != "granted":
-            raise ApiError(409, f"L{l['id']} is {l['state']}; request GPUs first")
+            raise ApiError(409, f"L{l['id']} is {l['state']}"
+                           + (f" ({self._lease_notes[l['id']]})" if l["id"] in self._lease_notes else "")
+                           + "; request GPUs first")
         if l["autorun_job"]:
             raise ApiError(409, f"L{l['id']} only runs the submitted job J{l['autorun_job']} and ends with it; "
                                 "submit another job, or request a lease")
@@ -1078,6 +1167,11 @@ class Coordinator:
             name = await self.runner.start(jid, l["id"], l["gpu_uuids"], sb, argv, cwd, env, user,
                                            snapshot=snapshot, **kw)
         except MachineUnavailable as e:
+            if isinstance(e, GpuFault):   # a local GPU in a bad state: not scheduled for a while
+                for u in e.gpu_uuids:
+                    self._bad_until[u] = self.clock() + self.gpu_fault_cooldown
+                    log.warning("GPU %s failed to start a job (%s); not scheduled for %.0f min", u, str(e)[:200],
+                                self.gpu_fault_cooldown / 60)
             if requeue:
                 return "requeue"
             self.store.update_job(jid, state="failed", ended=self.clock(),
@@ -1210,6 +1304,7 @@ class Coordinator:
             return
         jid = j["id"]
         spec = self._specs.pop(jid, {})
+        self._started_spec[jid] = spec
         sb = await self.sandbox(l["sandbox"], max_age=0) if l["sandbox"] else None
         if sb is None or not sb.running:
             self.store.update_job(jid, state="failed", ended=self.clock(), error="sandbox is not running")
@@ -1279,6 +1374,12 @@ class Coordinator:
         if not j:
             return
         now = self.clock()
+        l0 = self.store.lease(j["lease_id"])
+        if code is None and error and error.startswith(LOST) and l0 and l0.get("autorun_job") == jid \
+                and j["attempts"] < self.retry_lost:
+            self._rerun_lost(j, l0, error)
+            return
+        self._started_spec.pop(jid, None)
         if error is None and hasattr(self.runner, "exit_note"):
             error = self.runner.exit_note(jid, j["argv"], code)   # e.g. a tool missing on a rented machine
             if error and not self.has_local_gpus():
@@ -1406,6 +1507,11 @@ class Coordinator:
             if l["foreign_since"] is not None:
                 v["foreign"] = [dict(f, since=iso(l["foreign_since"])) for f in json.loads(l["foreign_json"] or "[]")]
                 v["warnings"].append(self._foreign_text(l))
+            if l["id"] in self._lease_notes:
+                v["warnings"].append(self._lease_notes[l["id"]])
+            if any(u in self._missing for u in l["gpu_uuids"]):
+                v["warnings"].append("a GPU of this lease is no longer visible to the driver (failed or reset): "
+                                     "release this lease and request again")
             if not l.get("autorun_job") and self._wanted_by_queue(l):
                 lim = self._idle_limit(l)
                 idle = now - (l["last_active"] or l["granted"])
@@ -1531,7 +1637,10 @@ class Coordinator:
             if end is not None and j["state"] != "starting":
                 v["run_s"] = round(end - started, 1)
         if j.get("setup_s"):
-            v["setup_s"] = round(j["setup_s"], 1)   # before it ran: machine boot, copying the working directory
+            v["setup_s"] = round(j["setup_s"], 1)
+        if j.get("attempts"):
+            v["attempts"] = j["attempts"] + 1   # this run included
+            v["rerun_because"] = j.get("retry_reason")   # before it ran: machine boot, copying the working directory
         if j["exit_code"] is not None:
             v["exit_code"] = j["exit_code"]
         if j["ended"] is not None:
@@ -1581,6 +1690,13 @@ class Coordinator:
                 "backend": backend, "name": g.name, "count": 0, "compute_capability": g.compute_cap or None,
                 "memory_gib": round(g.mem_total_mib / 1024, 1) or None, "max_sm_clock_mhz": g.max_sm_clock_mhz or None,
                 "sm_count": getattr(g, "sm_count", 0) or None, "peak_mem_bw_gbps": getattr(g, "mem_bw_gbps", 0) or None})
+            if backend != "local" and hasattr(self.runner, "health_of"):
+                h = self.runner.health_of(backend) or {}
+                if not h.get("ok", True):
+                    m["unavailable"] = ("spend limit reached" if h.get("spend_limit_reached") else
+                                        f"sitting out after {h.get('failures')} failure(s) in a row until "
+                                        f"{iso(h['unavailable_until'])[11:16] if h.get('unavailable_until') else '?'}"
+                                        f" (last: {(h.get('last_error') or '')[:120]}); other backends are used")
             if backend != "local" and hasattr(self.runner, "tools_of"):
                 tools = self.runner.tools_of(backend)
                 m["tools"] = tools if tools is not None else "known once a machine has started"
