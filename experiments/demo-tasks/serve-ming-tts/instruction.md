@@ -22,9 +22,8 @@ pipeline's. **You are graded on throughput**, provided your server passes the qu
   baseline engine would take about 25 minutes (it synthesizes ~1.1 seconds of audio per second; you don't
   need to run it: its numbers are in `/app/bench/data/baseline.json`). Scoring with Whisper and CAM++ adds
   about a minute.
-  **Run `timeleft`** to see how much time you have left. When time runs out you are stopped and `/app` is
-  graded as it is, so keep `/app/serve.sh` starting a working engine at all times (switch it to a new engine
-  only after the engine passes the self-benchmark) and start no new GPU work in the last ~20 minutes.
+  **Run `timeleft`** to see how much time you have left. When time runs out you are stopped and the last
+  version you published is graded (see *Versions* and *There is no finish line* below).
   `gpurun status` shows your GPU budget (`used_gpu_hours`, `available_gpu_hours`; 30 minutes = 0.5).
 - No internet. Installed: CUDA 12.4 toolkit (nvcc), Python 3.10, torch 2.6.0, torchaudio 2.6.0,
   transformers 4.46.3, flash-attn 2.7.4, diffusers 0.33, triton, onnxruntime, fastapi, uvicorn, aiohttp.
@@ -32,7 +31,7 @@ pipeline's. **You are graded on throughput**, provided your server passes the qu
 
 ## The contract
 
-**Start.** The grader starts your server with exactly `bash /app/serve.sh`, in `/app`, on one H200 with
+**Start.** The grader puts the files of your last published version into `/app` (see *Versions*), then starts your server with exactly `bash /app/serve.sh`, in `/app`, on one H200 with
 `MODEL_PATH=/models/Ming-3.0-tts-0.5B` and `PORT=8000` set and no network. It must listen on
 `0.0.0.0:8000` and answer `GET /health` with HTTP 200 once it is ready to serve, within 10 minutes.
 Startup time (loading, compiling, warming up, capturing CUDA graphs) is not part of the throughput score.
@@ -101,7 +100,7 @@ requests are all fine: that is the point.
 
 ## Measure yourself
 
-`/app/bench/bench.py` runs the grader's own client and quality checks on your sentences: it starts
+`/app/bench/bench.py` measures your working tree with the grader's own client and quality checks on your sentences: it starts
 `bash /app/serve.sh` the same way, sends 50 dev sentences (`/app/bench/data/dev.json`) and then 200
 throughput sentences (`/app/bench/data/bench.json`), stops the server, and scores both sets with Whisper
 large-v3 and CAM++ against the baseline's numbers on the same sentences. Run it as one GPU job:
@@ -118,4 +117,35 @@ compare it with the baseline (fewer sentences). The baseline's numbers, voice re
 per-sentence durations are in `/app/bench/data/baseline.json`; `/app/bench/tts_client.py` is the grader's
 client.
 
-When you are done (and whenever you might be stopped), `/app/serve.sh` must start your best working engine.
+## Versions: what gets graded
+
+`version "why"` freezes `/app` as an immutable version (v1, v2, ...) and returns at once; the grader measures
+**the last version you published**, when time runs out, not your working tree. So experiment freely in
+`/app`, and publish an engine only after it passed the full self-benchmark (`bench.py` without `--quick`):
+publishing measures nothing. Publish your first engine that beats the baseline as soon as it is measured,
+then again after every measured improvement, saying what changed and what it measured
+(`version "CUDA-graph decode: 24.1x, dev 33/50"`). `version list` shows them, `version show vN` what changed,
+`version restore vN` puts a version's files back in `/app` (to undo a bad turn). A version is a full copy of
+`/app` without `/app/.cache` and `/app/bench/results`; keep large files out of `/app`. If you never publish,
+`/app` is graded as it is.
+
+## There is no finish line
+
+Your reward is your speedup over the baseline, and it is uncapped: every further measured improvement counts,
+until the time is up. Agents before you on this task stopped after 51 to 105 minutes of the 5 hours, with most of their
+GPU budget unused, saying that the remaining ideas "would add roughly 5-10% each". Those are the gains that
+are left to win, and they compound: five 8% improvements are +47%. So keep the loop going:
+
+1. Keep notes in `/app/NOTES.md`: what you tried, what it measured, what you would try next.
+2. Find the current bottleneck by measuring it (a profile or a timing breakdown in a GPU job), not by guessing.
+3. Implement the most promising change, measure it with `bench.py`, and publish it only if it is correct and
+   faster; otherwise `version restore` and try the next idea.
+4. Go back to 2.
+
+Plan your GPU budget over the whole 5 hours (`gpurun status`); `--quick` runs are cheap screens, the full run
+decides. If the budget runs out, do not publish what you could not measure. Start no new GPU work in the last
+~20 minutes, and make sure the last version you published is your best measured one.
+
+Nothing wakes you between turns: there is no timer, notification or callback. Wait for GPU jobs inside your
+turn (`gpurun job last --wait 600`). If your session ends while time is left, the harness resumes it with the
+time that is left; ending early only wastes that time.

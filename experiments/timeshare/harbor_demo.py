@@ -93,7 +93,8 @@ def job_config(out, cfg, agent, tasks, a, key=None):
             "kwargs": dict({"gpucoord_config": cfg, "gpucoord_user": "demo", "gpucoord_agent_clis": True,
                             "gpucoord_snapshot": True, "gpucoord_verifier_wait_s": 14400,
                             "gpucoord_verifier_hours": 1.5}, **playbook_kwargs(a))},
-        "agents": [{"name": agent, "model_name": MODELS[agent], "override_timeout_sec": a.agent_timeout or None,
+        "agents": [{**agent_ref(agent, a), "model_name": MODELS[agent],
+                    "override_timeout_sec": a.agent_timeout or None,
                     "mcp_servers": [] if agent == "oracle" else
                     [{"name": "gpu", "transport": "stdio", "command": "gpurun", "args": ["mcp"]}]}],
         "datasets": [{"path": d, "task_names": ts} for d, ts in by_dir.items()],
@@ -101,6 +102,22 @@ def job_config(out, cfg, agent, tasks, a, key=None):
     path = os.path.join(out, f"job-{key}.yaml")
     json.dump(job, open(path, "w"), indent=1)
     return path
+
+
+KEEP_GOING = {"claude-code": "gpucoord_harbor.agents:KeepGoingClaudeCode", "codex": "gpucoord_harbor.agents:KeepGoingCodex"}
+
+
+def agent_ref(agent, a):
+    """The agent, resumed while the task has time left (--keep-going, the default), or Harbor's own (it ends when
+    the model gives its final answer: on the demo tasks after 13-113 of 300 minutes)."""
+    if not a.keep_going or agent not in KEEP_GOING:
+        return {"name": agent}
+    budget = a.agent_timeout or 18000
+    ref = {"import_path": KEEP_GOING[agent],
+           "kwargs": {"budget_s": budget - 120, "min_left_s": min(1200, budget / 6)}}
+    if a.agent_timeout:   # a shorter run than the task's own: `timeleft` (agent and harness) counts that
+        ref["env"] = {"TASK_TIME_LIMIT_S": str(int(a.agent_timeout))}
+    return ref
 
 
 def playbook_kwargs(a):
@@ -150,6 +167,8 @@ def main():
                     help="drop the tasks' iptables egress firewall (default; testing only)")
     ap.add_argument("--playbook", default="share", help="share (default) or a directory name under playbooks/, "
                                                            "e.g. hold: one lease for the whole session")
+    ap.add_argument("--keep-going", action=argparse.BooleanOptionalAction, default=True,
+                    help="resume an agent that ends its session early, while the task has time left (default)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     out = os.path.abspath(a.out)

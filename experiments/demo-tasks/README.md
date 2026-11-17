@@ -5,8 +5,26 @@ and gets its GPU time from gpucoord. Graded on throughput, gated by correctness.
 
 Agents see their clock with `timeleft` (in both images). It counts from the sandbox's start (Harbor's
 `sleep infinity` PID 1) against `TASK_TIME_LIMIT_S` = 5 h, and saves the start time to `/app/.cache` so it also
-works inside GPU jobs. The instructions say that `/app` is graded as it is when time runs out, and that
-`gpurun status` shows the GPU budget.
+works inside GPU jobs (`timeleft --seconds` prints the seconds left, for the harness). `gpurun status` shows the
+GPU budget.
+
+**Keeping agents going (after [ServerBench](https://github.com/Infini-AI-Lab/Server-Bench)).** In the first runs
+every agent stopped long before its 5 hours: after 13-113 minutes, with most of its GPU budget unused, saying
+things like "I stopped because the remaining ideas would add roughly 5-10% each" or worrying about the accuracy
+margin. Three changes:
+
+- **Versions.** `version "why"` (in both images, `tools/version`) freezes `/app` as an immutable version; the
+  grader (`tests/test.sh`) restores the last published version into `/app` and measures that, not the working
+  tree (it falls back to `/app` as it is when nothing was published, and writes `graded_version.txt`). Agents
+  can experiment until the end without risking the graded engine. `version list | show vN | restore vN`.
+- **No finish line.** The briefs say the reward is uncapped, quote the early stops, and give the loop (notes in
+  `/app/NOTES.md`, profile, change, measure, publish or restore), how to spend the GPU budget over the whole run,
+  and that nothing wakes the agent between turns. The Qwen brief also states the dev-accuracy noise (31-35/50
+  for engines built here, baseline 33) that made agents nervous.
+- **Continuation.** `harbor_demo.py` runs the agents as `gpucoord_harbor.agents:KeepGoingClaudeCode` /
+  `KeepGoingCodex` (`--no-keep-going` for Harbor's own): when a session ends with time left, the harness resumes
+  the same session (`claude --continue`, `codex exec resume --last`) with a message stating the time left, until
+  less than 20 minutes remain (see `integrations/harbor/README.md`).
 
 **Who used the GPU when:** after each run, `harbor_demo.py` writes `OUT/timeline.html`. The page has one lane
 per GPU (which trial's lease held it, when its jobs ran, verifier leases hatched, NVML utilization underneath),

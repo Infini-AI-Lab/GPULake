@@ -113,6 +113,28 @@ either.
 
 Example tasks: `examples/tasks/gpu-smoke` and `examples/tasks/gpu-offline` (with `allow_internet = false`).
 
+## Agents that use all their time
+
+Headless Claude Code and Codex sessions end when the model gives a final answer. On open-ended tasks (make it
+faster, uncapped reward) that is usually far too early. `gpucoord_harbor.agents` has both agents with a
+keep-going loop (after [ServerBench](https://github.com/Infini-AI-Lab/Server-Bench)): when a session ends,
+the same session is resumed in the same sandbox (Harbor's `resume`: `claude --continue`,
+`codex exec resume --last`) with a continuation message that states the time left and that there is no finish
+line, until less than `min_left_s` is left.
+
+```yaml
+agents:
+  - import_path: gpucoord_harbor.agents:KeepGoingClaudeCode    # or gpucoord_harbor.agents:KeepGoingCodex
+    model_name: anthropic/claude-sonnet-5-5
+    kwargs: {budget_s: 18000, min_left_s: 1200, max_rounds: 50}
+    env: {TASK_TIME_LIMIT_S: "18000"}    # optional: what the task's `timeleft` counts against
+```
+
+Time left = the smaller of `timeleft --seconds` in the sandbox (if the task has it) and `budget_s` since the agent
+started. A round that errors (API error, crashed CLI) is resumed too; three rounds in a row that error or end
+within a minute stop the loop. Each round's console log is kept as `claude-code.round<N>.txt` /
+`codex.round<N>.txt`. Set the trial's agent timeout a little above `budget_s`.
+
 ## Agent installation on locked-down task images (e.g. MLE-Bench)
 
 **How Harbor installs installed agents (`claude-code`, `codex`, …):** in every trial, after the

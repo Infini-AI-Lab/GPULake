@@ -54,11 +54,14 @@ def main():
             return 1
     now = time.time()
     left = start + LIMIT_S - now
+    if "--seconds" in sys.argv[1:]:   # for the harness (it resumes the agent while time is left)
+        print(int(left))
+        return 0
     end = time.strftime("%H:%M:%S %Z", time.localtime(start + LIMIT_S))
     print(f"elapsed {hm(now - start)} of {hm(LIMIT_S)}; left {hm(left)} (until {end}, now "
           f"{time.strftime('%H:%M:%S %Z', time.localtime(now))})")
     if left < 1200:
-        print("less than 20 minutes left: make sure /app/serve.sh starts a working engine; start no new GPU work")
+        print("less than 20 minutes left: start no new GPU work; make sure the last version you published (`version list`) is your best measured engine")
     return 0
 
 
