@@ -36,6 +36,7 @@ configured one.
 |---|---|---|
 | [`serve-qwen35-2b`](serve-qwen35-2b/) | Qwen/Qwen3.5-2B (hybrid Gated DeltaNet + attention), text | built; baseline reference measured; oracle passes end to end; not yet run with real agents |
 | [`serve-ming-tts`](serve-ming-tts/) | inclusionAI/Ming-3.0-tts-0.5B, text-to-speech | built; baseline reference measured; oracle passes end to end; not yet run with real agents |
+| [`serverbench-qwen38-27b-int4`](serverbench-qwen38-27b-int4/) | RedHatAI/Qwen3.8-27B-INT4 (ServerBench `qwen3_8_27b_int4_standard_1xH200`) | imported from ServerBench; bars, SGLang reference point and accuracy gate measured on H200; grader run end to end (1800 s) on ServerBench's starter: MISSES, as in ServerBench (it fails the 1M-token context probe and 20 of 42 replay requests; answers 20/20); not yet run with real agents |
 
 ## serve-qwen35-2b
 
@@ -205,3 +206,74 @@ python3 experiments/timeshare/harbor_demo.py --gpu 7 --out /tmp/ming --agent-tim
 ```
 
 The verifier needs ~25 min on the baseline engine and less on a faster one, inside its 1 h timeout.
+
+## serverbench-qwen38-27b-int4
+
+[ServerBench](https://github.com/Infini-AI-Lab/Server-Bench)'s `qwen3_8_27b_int4_standard` task, imported as it is
+and re-targeted from 2x L40 to **1x H200**, with the agent in a GPU-less sandbox that gets its GPU time from
+gpucoord. The agent builds a serving system for RedHatAI/Qwen3.8-27B-INT4 (compressed-tensors W4A16, hybrid Gated
+DeltaNet + attention, 1M-token context) from ServerBench's correctness-first starter; the objective is ServerBench's
+**dollars_per_dollar**: the token value ($0.0898/M input, $2.657/M output) of the requests in an 1800 s AgentX
+`inferencex-agentx-mvp` replay of real coding-agent sessions that meet both p90 bars, over the window's GPU cost
+($4.54/GPU-hour, Modal's H200 list price). Replay fidelity, the EOS rule and held-out answer accuracy are hard gates.
+
+**What is ServerBench's, unchanged** (copied by `tools/import_serverbench.py`, which `--check`s it is in step): the
+starter (`environment/app/`), the packaged evaluator (`final_verdict/`, `replay-verify`; in the image under
+`/app/tests` and with the grader under `tests/sb`), the task data (`task_context/`: `contract.yaml`, and
+`reference.yaml` without its private `correctness` block), the private correctness stage
+(`tests/final_validate/`), the AgentX pin, the corpus, the package set of its agent image, and most of the brief.
+The task itself was created and is maintained with ServerBench's own `taskctl` (`taskctl new
+qwen3_8_27b_int4_standard_1xH200 --from-demo qwen3_8_27b_int4_standard_2xL40 ...`, then `taskctl set`), in a
+ServerBench checkout on branch `h200-27b-int4`.
+
+**What is gpucoord's:** the sandbox has no GPU, so ServerBench's in-container `./full-test` becomes `full-test`
+run as a GPU job (`gpurun submit -g 1 -t 75m -- full-test --duration 900`; `environment/sbrun.py`, the same stages
+and pass rule as ServerBench's `lifecycle/full_test.py`), the verdict runs in the verifier's GPU job
+(`tests/grade.py`, on the same `sbrun.py`, with the workload seed drawn from the verdict's odd space), versions are
+the shared `version` tool, and the keep-going harness resumes the agent (8 h; give it `--agent-gpu-hours 4`).
+
+**Measured on one H200 NVL (2026-11-18), the way ServerBench measures a new task's hardware:**
+
+- **SGLang operating point** (`lmsysorg/sglang:v0.5.19`, the task's launch line; one 1800 s window per load; rule:
+  max gross dollars_per_dollar / p90 end-to-end latency, ServerBench's gate-free rule): **16 sessions**.
+
+  | offered | p90 TTFT | p90 TPOT | out tok/s | requests | p90 e2e | gross $/$ |
+  |---:|---:|---:|---:|---:|---:|---:|
+  | 2 | 6.4 s | 17.1 ms | 80 | 107 | 42 s | 0.63 |
+  | 4 | 3.2 s | 15.5 ms | 73 | 140 | 46 s | 0.88 |
+  | 8 | 5.2 s | 25.0 ms | 110 | 135 | 74 s | 1.28 |
+  | **16** | 5.2 s | 23.4 ms | 136 | 258 | 46 s | **1.41** |
+  | 32 | 774 s | 2471 ms | 8.5 | 32 | 1062 s | 0.24 |
+
+- **The SLO (p90 bars): TTFT <= 13,680.3 ms, TPOT <= 52.7699 ms.** ServerBench's rule: the worst p90 TTFT and the
+  worst p90 TPOT of five more 1800 s SGLang runs at 16 sessions, each on a fresh seed (TTFT 13.0 / 7.5 / 13.7 / 8.4 /
+  5.1 s, TPOT 34.8 / 52.8 / 37.8 / 43.7 / 45.6 ms), multiplier 1.0, rounded up to 6 significant figures (recorded
+  in `reference.yaml` under `concurrency_search.slo_derivation`). The 2x L40 task's were 10,298.8 ms / 48.38 ms.
+  Under them **SGLang scores 1.047 dollars_per_dollar** (0.85-1.29 over the five seeds); the grader reports a
+  candidate's `x_sglang` against it (`tests/heldout/reference.json`).
+- **The accuracy gate.** ServerBench's: a fresh draw of 20 of the 1,319 GSM8K test questions per verdict, greedy,
+  thinking off, <= 1024 tokens; the candidate may answer at most 4 fewer correctly than the plain checkpoint. The
+  plain checkpoint (the SGLang arm in ServerBench's plain form: Triton attention, deterministic inference, no radix
+  cache) answers **1,252/1,319 (94.9%)**; its replies are stored (`tests/heldout/plain_reference.json`) instead of
+  re-run each verdict, since the verifier cannot start SGLang. Over 20,000 draws the reference gets 19-20 right in
+  73% of them; a candidate as accurate as the plain checkpoint, with independent errors, fails the gate in ~0.1% of
+  verdicts. (Measured batched, 64 at a time: SGLang's deterministic mode is not batch-invariant for this model, 2 of 8
+  replies matched a one-at-a-time run word for word, all 8 answers agreed.)
+
+**Differences from ServerBench's verdict:** the plain reference's answers are stored rather than re-run; the EOS
+padding audit lists suspect replies for the manual audit instead of teacher-forcing up to 16 of them on a plain
+SGLang (native ids must still decode to the streamed text, and the stop probe must pass); no egress broker or
+model-API audit; no `nsys`/`ncu` in the image; no offline wheelhouse (`.venv` rules dropped: GPU jobs see `/app` as
+it is, so compiled extensions may stay in it).
+
+**Costs to know:** every 1800 s AgentX measurement takes about an hour of GPU time: the server's cold start (SGLang:
+5 min), AgentX loading the corpus (3 min), its warmup (each live session's previous turn replayed with its whole
+context before the window opens: 18 min at 16 sessions, 25 min at 32), then the window. AgentX memory-maps 6-7 GB of
+dataset per run; the image's `aiperf` wrapper puts it in `/dev/shm` (32 GB in gpucoord job containers) rather than
+the container's disk. The image is ~40 GB (the checkpoint and the corpus are baked in).
+
+```bash
+python3 experiments/demo-tasks/tools/import_serverbench.py --serverbench ~/server-bench-h200   # re-import, render
+python3 experiments/timeshare/harbor_demo.py --gpu 5 --out /tmp/sb27 --agent-timeout 0 --agent-gpu-hours 4 \
+    --claude-tasks serverbench-qwen38-27b-int4 --codex-tasks serverbench-qwen38-27b-int4
+```

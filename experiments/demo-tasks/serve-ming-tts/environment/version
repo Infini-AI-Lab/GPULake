@@ -7,8 +7,9 @@
     version restore vN       put vN's files back in /app (your working tree), e.g. to undo a bad change;
                              publishing again makes it graded again
 
-A version is a full copy of /app, without /app/.cache (compiler caches), /app/.versions, /app/bench/results and
-__pycache__. Publishing runs no evaluation: measure first (`/app/bench/bench.py` in a GPU job), then publish.
+A version is a full copy of /app, without /app/.cache (compiler caches), /app/.versions, /app/agentx (measurement
+evidence), /app/bench/results and __pycache__. Publishing runs no evaluation: measure first (in a GPU job), then
+publish.
 If no version was ever published, the grader measures /app as it is when time runs out.
 
 Ships twice, identical: in the image (/usr/local/bin/version) and with the grader (/tests/version).
@@ -22,7 +23,7 @@ import time
 APP = os.environ.get("VERSION_APP", "/app")
 VDIR = os.path.join(APP, ".versions")
 HEAD = os.path.join(VDIR, "HEAD")
-SKIP_TOP = {".cache", ".versions"}
+SKIP_TOP = {".cache", ".versions", "agentx"}
 SKIP_REL = {os.path.join("bench", "results")}
 WARN_BYTES, MAX_BYTES = 1 << 30, 8 << 30
 
@@ -96,7 +97,7 @@ def publish(why):
     os.replace(HEAD + ".tmp", HEAD)
     print(f"published {v} ({len(files)} files, {n / 2**20:.0f} MB): {why}")
     print(f"The grader measures {v} unless you publish another version. Publishing measured nothing: "
-          f"make sure it was measured (bench.py) before.")
+          f"make sure it was measured before.")
     if n > WARN_BYTES:
         print(f"note: {v} is {n / 2**30:.1f} GB; keep large files out of /app (each version is a full copy)")
     return 0

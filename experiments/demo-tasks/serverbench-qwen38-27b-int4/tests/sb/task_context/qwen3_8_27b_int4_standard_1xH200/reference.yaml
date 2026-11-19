@@ -1,0 +1,120 @@
+# Created by serving_tasks/_manage/new_task.py; change it with `taskctl set`.
+kind: serving_task_reference
+schema: serverbench.task_reference/1
+task_id: qwen3_8_27b_int4_standard_1xH200
+arms:
+- framework: sglang
+  serve_extra: "--context-length 1048576 --json-model-override-args '{\"text_config\":{\"max_position_embeddings\":1048576,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"original_max_position_embeddings\":262144,\"mrope_interleaved\":true,\"mrope_section\":[11,11,10],\"rope_theta\":10000000,\"partial_rotary_factor\":0.25}}}' --mem-fraction-static 0.90 --max-running-requests {concurrency}"
+- framework: vllm
+  serve_extra: "--max-model-len 1048576 --hf-overrides '{\"text_config\":{\"max_position_embeddings\":1048576,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"original_max_position_embeddings\":262144,\"mrope_interleaved\":true,\"mrope_section\":[11,11,10],\"rope_theta\":10000000,\"partial_rotary_factor\":0.25}}}' --gpu-memory-utilization 0.90 --max-num-seqs {concurrency}"
+- framework: tensorrt-llm
+  serve_extra: ""
+# sglang_settings: generated from arms[sglang].serve_extra by `taskctl render`;
+# change the launch line, not this block.
+sglang_settings:
+  image: lmsysorg/sglang:v0.5.19
+  context-length: 1048576
+  json-model-override-args: '{"text_config":{"max_position_embeddings":1048576,"rope_parameters":{"rope_type":"yarn","factor":4.0,"original_max_position_embeddings":262144,"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_theta":10000000,"partial_rotary_factor":0.25}}}'
+  mem-fraction-static: 0.9
+  max-running-requests: '{concurrency}'
+# `concurrency_search` is added once SGLang has been measured on this model and
+# hardware; its `adopted` point is the module's REFERENCE_CONCURRENCY, which the
+# instruction states as a reference (`taskctl set --reference-concurrency N`).
+concurrency_search:
+  arm: sglang
+  image: lmsysorg/sglang:v0.5.19
+  window_seconds: 1800
+  selection_rule: max_gross_dollars_per_dollar_over_p90_e2e_seconds
+  adopted: 16
+  host: one H200 NVL (141 GB), 2026-11-18
+  points:
+  - label: search-c2
+    offered: 2
+    random_seed: 8895276202742211444
+    requests: 107.0
+    ttft_p90_ms: 6360.0
+    tpot_p90_ms: 17.11
+    e2e_p90_s: 42.30
+    output_tokens_per_s: 80.20
+    gross_dollars_per_dollar: 0.6321
+    replay_fidelity: true
+    speculative_decoding: false
+  - label: search-c4
+    offered: 4
+    random_seed: 273209618813154224
+    requests: 140.0
+    ttft_p90_ms: 3202.8
+    tpot_p90_ms: 15.51
+    e2e_p90_s: 45.69
+    output_tokens_per_s: 72.94
+    gross_dollars_per_dollar: 0.8815
+    replay_fidelity: true
+    speculative_decoding: false
+  - label: search-c8
+    offered: 8
+    random_seed: 7538070741462898604
+    requests: 135.0
+    ttft_p90_ms: 5158.5
+    tpot_p90_ms: 24.96
+    e2e_p90_s: 73.99
+    output_tokens_per_s: 110.51
+    gross_dollars_per_dollar: 1.2837
+    replay_fidelity: true
+    speculative_decoding: false
+  - label: search-c16
+    offered: 16
+    random_seed: 9068279119101971700
+    requests: 258.0
+    ttft_p90_ms: 5215.3
+    tpot_p90_ms: 23.36
+    e2e_p90_s: 45.77
+    output_tokens_per_s: 135.59
+    gross_dollars_per_dollar: 1.4080
+    replay_fidelity: true
+    speculative_decoding: false
+  - label: search-c32
+    offered: 32
+    random_seed: 6245823755607901726
+    requests: 32.0
+    ttft_p90_ms: 773579.4
+    tpot_p90_ms: 2470.79
+    e2e_p90_s: 1061.99
+    output_tokens_per_s: 8.52
+    gross_dollars_per_dollar: 0.2359
+    replay_fidelity: true
+    speculative_decoding: false
+  random_seeds: fresh per run
+  slo_derivation:
+    rule: the worst (highest) over 5 random seeds of SGLang's per-run p90 TTFT and p90 TPOT, at the searched operating point
+    sglang_worst_p90_ttft_ms: 13680.277896400004
+    sglang_worst_p90_tpot_ms: 52.7698078176923
+    multiplier: 1.0
+    published_rounding: up to 6 significant figures
+    p90_ttft_ms: 13680.3
+    p90_tpot_ms: 52.7699
+    runs:
+    - label: slo-c16-s1
+      random_seed: 7503421790344594204
+      ttft_p90_ms: 13012.754113099998
+      tpot_p90_ms: 34.817105955664665
+      gross_dollars_per_dollar: 0.9342
+    - label: slo-c16-s2
+      random_seed: 75247388778824546
+      ttft_p90_ms: 7486.8628554
+      tpot_p90_ms: 52.7698078176923
+      gross_dollars_per_dollar: 1.3433
+    - label: slo-c16-s3
+      random_seed: 1463835386245674378
+      ttft_p90_ms: 13680.277896400004
+      tpot_p90_ms: 37.787189299671645
+      gross_dollars_per_dollar: 1.1568
+    - label: slo-c16-s4
+      random_seed: 2054211743634142344
+      ttft_p90_ms: 8395.940742800014
+      tpot_p90_ms: 43.713058022123306
+      gross_dollars_per_dollar: 1.1938
+    - label: slo-c16-s5
+      random_seed: 5219968102567068394
+      ttft_p90_ms: 5112.345453900009
+      tpot_p90_ms: 45.60004902908637
+      gross_dollars_per_dollar: 1.4634

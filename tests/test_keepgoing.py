@@ -79,7 +79,7 @@ async def test_without_timeleft_the_own_budget_counts(monkeypatch):
 def test_the_version_tool_ships_identically_in_image_and_grader():
     d = os.path.join(ROOT, "experiments", "demo-tasks")
     src = open(os.path.join(d, "tools", "version")).read()
-    for t in ("serve-qwen35-2b", "serve-ming-tts"):
+    for t in ("serve-qwen35-2b", "serve-ming-tts", "serverbench-qwen38-27b-int4"):
         for where in ("environment", "tests"):
             assert open(os.path.join(d, t, where, "version")).read() == src, (t, where)
 

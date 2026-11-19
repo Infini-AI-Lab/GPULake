@@ -1,0 +1,71 @@
+{
+ "plain_reference": {
+  "what": "the plain checkpoint's replies to every question of the GSM8K test pool, which grade.py compares a candidate with (ServerBench's private correctness stage asks a live plain reference instead)",
+  "how": "lmsysorg/sglang:v0.5.19 with the task's SGLang arm in ServerBench's plain form (private_correctness.plain_reference_serve_extra: Triton attention, --enable-deterministic-inference, no radix cache), on one H200 NVL, 2026-11-18; batched (--max-running-requests 64) instead of one request at a time. Not batch-invariant here: 2 of 8 replies are identical to a one-at-a-time run's, all 8 answers agree",
+  "serve_extra": "--context-length 1048576 --json-model-override-args '{\"text_config\":{\"max_position_embeddings\":1048576,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"original_max_position_embeddings\":262144,\"mrope_interleaved\":true,\"mrope_section\":[11,11,10],\"rope_theta\":10000000,\"partial_rotary_factor\":0.25}}}' --mem-fraction-static 0.90 --attention-backend triton --max-running-requests 64 --enable-deterministic-inference --disable-radix-cache",
+  "prompt": "Solve the following problem. Reason step by step, then give the final answer as a number on its own last line, in the form '#### <number>'.\n\n{question}",
+  "max_tokens": 1024,
+  "n": 1319,
+  "correct": 1252,
+  "accuracy": 0.9492,
+  "truncated": 45,
+  "gate": "a fresh draw of 20 questions per verdict; the candidate may answer at most floor(0.2 * 20) = 4 fewer correctly than these replies do on the same 20",
+  "gate_noise": "over 20,000 draws the reference answers 14-20 correctly (19-20 in 73%); a candidate exactly as accurate but with independent errors fails the gate in ~0.1% of verdicts"
+ },
+ "sglang": {
+  "what": "SGLang's own dollars_per_dollar at its reference operating point under this task's bars: the five 1800 s seed runs the bars come from, each re-scored with the verdict's code (scenario.score)",
+  "image": "lmsysorg/sglang:v0.5.19",
+  "concurrency": 16,
+  "runs": 5,
+  "dollars_per_dollar": 1.047,
+  "min": 0.8519,
+  "max": 1.2924,
+  "per_run": [
+   {
+    "label": "slo-c16-s1",
+    "random_seed": 7503421790344594204,
+    "ttft_p90_ms": 13012.8,
+    "tpot_p90_ms": 34.82,
+    "requests": 118.0,
+    "gross_dollars_per_dollar": 0.9342,
+    "dollars_per_dollar": 0.8519
+   },
+   {
+    "label": "slo-c16-s2",
+    "random_seed": 75247388778824546,
+    "ttft_p90_ms": 7486.9,
+    "tpot_p90_ms": 52.77,
+    "requests": 225.0,
+    "gross_dollars_per_dollar": 1.3433,
+    "dollars_per_dollar": 1.1231
+   },
+   {
+    "label": "slo-c16-s3",
+    "random_seed": 1463835386245674378,
+    "ttft_p90_ms": 13680.3,
+    "tpot_p90_ms": 37.79,
+    "requests": 207.0,
+    "gross_dollars_per_dollar": 1.1568,
+    "dollars_per_dollar": 0.9872
+   },
+   {
+    "label": "slo-c16-s4",
+    "random_seed": 2054211743634142344,
+    "ttft_p90_ms": 8395.9,
+    "tpot_p90_ms": 43.71,
+    "requests": 199.0,
+    "gross_dollars_per_dollar": 1.1938,
+    "dollars_per_dollar": 0.9806
+   },
+   {
+    "label": "slo-c16-s5",
+    "random_seed": 5219968102567068394,
+    "ttft_p90_ms": 5112.3,
+    "tpot_p90_ms": 45.6,
+    "requests": 284.0,
+    "gross_dollars_per_dollar": 1.4634,
+    "dollars_per_dollar": 1.2924
+   }
+  ]
+ }
+}
