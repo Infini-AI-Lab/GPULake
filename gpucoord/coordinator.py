@@ -42,6 +42,8 @@ class Principal:
 
 
 def _proc_info(pid: int) -> str:
+    if pid >= 1 << 32:   # a process on an owned server (gpucoord.remote PodBackend.ns_pid)
+        return f"pid {pid & 0xffffffff} on a remote server"
     def rd(name):
         try:
             with open(f"/proc/{pid}/{name}", "rb") as f:
@@ -624,7 +626,7 @@ class Coordinator:
         asked = " and ".join(x for x in (f"backend {', '.join(want[0])}" if want[0] else "",
                                          f"GPU type {want[1]!r}" if want[1] else "") if x) or "your allowed backends"
         if want[0] and "local" in want[0] and not self.has_local_gpus():
-            asked += " (this server has no GPUs of its own: all its GPUs are rented)"
+            asked += " (this server has no GPUs of its own: all its GPUs are on other machines)"
         return {"state": "denied", "retryable": False,
                 "reason": f"no machine here has {gpus} GPU(s) matching {asked}"
                           + (f" (most: {max(sizes.values())})" if sizes else ""),
@@ -1709,7 +1711,10 @@ class Coordinator:
                 m["tools"] = tools if tools is not None else "known once a machine has started"
             if backend != "local":
                 img = self.runner.image_of(backend)
-                m["where"] = (f"rented on demand ({backend}): a job there runs in "
+                owned = getattr(self.runner, "host_of", lambda b: None)(backend)
+                m["where"] = ((f"on the server {owned} (backend {backend}): a job there "
+                               f"runs in a container with only its leased GPUs, in ") if owned else
+                              f"rented on demand ({backend}): a job there runs in ") + (
                               f"{img if img.startswith('your') else 'image ' + img}, with your working directory "
                               f"copied over (--sync DIR copies another directory too)"
                               + ("; --backend local keeps a job on this host" if self.has_local_gpus() else ""))
@@ -1731,7 +1736,8 @@ class Coordinator:
                          + ") and --gpu-type (a model, e.g. a substring of a name above, or a compute capability); "
                            "leave them out and the scheduler picks"
                          + (" (local GPUs first)" if self.has_local_gpus() else
-                            " (this server has no GPUs of its own: every GPU is rented when a lease is granted)")}
+                            " (this server has no GPUs of its own: every GPU is on another machine, a server reached "
+                            "over SSH or one rented when a lease is granted)")}
         archs = sorted({m["nvcc_arch"] for m in models if m.get("nvcc_arch")})
         if archs:
             tl = ";".join(sorted({m["torch_cuda_arch_list"] for m in models if m.get("torch_cuda_arch_list")}))

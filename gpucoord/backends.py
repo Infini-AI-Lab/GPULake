@@ -5,7 +5,8 @@ implements both and routes each call to the backend that owns the GPU or the job
 
   local            this host's GPUs (NVML) and Docker job containers next to the sandbox (gpucoord.runner)
   <name>           a remote backend from `backends:` in the config (gpucoord.remote): machines rented from
-                   RunPod or Vast.ai, sandboxes on Modal or Daytona, or local containers standing in (docker)
+                   RunPod or Vast.ai, sandboxes on Modal or Daytona, GPU servers you own reached over SSH (ssh),
+                   or local containers standing in (docker)
 
 A pool GPU belongs to exactly one backend: local GPUs by their NVML UUID, remote ones by slot name
 ("runpod:0"). Job names say where a job runs: "<instance>-j12" locally, "runpod/j12" remotely. Sandboxes are
@@ -15,6 +16,7 @@ GPUs of two backends (group()).
 from __future__ import annotations
 
 import os
+import time
 
 from .remote import PodBackend
 
@@ -57,6 +59,11 @@ class Backends:
         r = next((r for r in self.remotes if r.name == backend), None)
         return "" if r is None else ("your sandbox's own image" if r.sandbox_image else r.image)
 
+    def host_of(self, backend: str) -> str | None:
+        """The SSH target of an owned server's backend (provider ssh); None for rented ones."""
+        r = next((r for r in self.remotes if r.name == backend), None)
+        return r.provider.conn.target if r is not None and r.owned else None
+
     def allocatable(self, uuid: str) -> bool:
         r = self._by_gpu(uuid)
         return r.allocatable() if r else True
@@ -87,7 +94,14 @@ class Backends:
         return await self.local.container_by_ip(ip)
 
     async def attribute(self, pids):
-        return await self.local.attribute(pids)
+        """pid -> lease id. An owned server's pids are namespaced by its backend (PodBackend.ns_pid)."""
+        mine = {r: [p for p in pids if r.owns_pid(p)] for r in self.remotes}
+        local = [p for p in pids if not any(r.owns_pid(p) for r in self.remotes)]
+        out = await self.local.attribute(local) if local else {}
+        for r, ps in mine.items():
+            if ps:
+                out.update(r.attribute(ps))
+        return out
 
     async def presnapshot(self, job_id, sb, cwd=None):
         """Submit-time snapshot. Where the job will run is not known yet: take the local snapshot, and, with remote
@@ -95,6 +109,10 @@ class Backends:
         await self.local.presnapshot(job_id, sb)
         if self.remotes and cwd:
             await self.remotes[0].tar_cwd(sb, cwd, self.remotes[0].snap_path(job_id))
+            # machines on the sandbox's own image also get its filesystem changes, as they were now
+            r = next((r for r in self.remotes if r.sandbox_image), None)
+            if r is not None:
+                await r.capture_rootfs(job_id, sb, cwd)
 
     async def drop_snapshot(self, job_id):
         await self.local.drop_snapshot(job_id)
@@ -103,6 +121,8 @@ class Backends:
                 os.unlink(r.snap_path(job_id))
             except OSError:
                 pass
+        for r in self.remotes:
+            r.drop_rootfs(job_id)
 
     async def prune_snapshots(self, keep=()):
         await self.local.prune_snapshots(keep)
@@ -224,11 +244,16 @@ class Backends:
         out = []
         for r in self.remotes:
             out.append({"backend": r.name, "provider": r.cfg.get("provider", r.name), "slots": r.slots,
+                        **({"host": r.provider.conn.target} if r.owned else {}),
                         "spent_usd": round(r.spend(), 2), "spend_limit_usd": r.spend_limit or None,
                         "health": r.health(),
                         "machines": [{"id": m.id, "gpus": m.slots, "state": m.state, "lease": m.lease,
-                                      "owner": m.owner, "usd_per_hour": m.cost_per_hr, "error": m.error or None}
-                                     for m in r.machines.values()]})
+                                      "owner": m.owner, "usd_per_hour": m.cost_per_hr, "error": m.error or None,
+                                      **({"from_env": m.env} if m.env else {})}
+                                     for m in r.machines.values()],
+                        "saved_envs": [{"owner": o, "ref": e.get("ref"), "kind": e.get("kind"),
+                                        "age_min": round((time.time() - e.get("created", 0)) / 60)}
+                                       for o, e in r.envs.items()]})
         return out
 
 

@@ -285,7 +285,7 @@ lease nears expiry, `warnings` say so.
 * **Restart-safe:** leases and jobs live in SQLite. Running job containers are
   re-attached when the daemon starts again.
 
-## GPU backends: local GPUs, RunPod, Vast.ai, Modal, Daytona
+## GPU backends: local GPUs, your other servers (SSH), RunPod, Vast.ai, Modal, Daytona
 
 Every pool GPU belongs to a backend, and the coordinator talks to all of them through one interface
 (`gpucoord/backends.py`): an inventory of GPUs, and a runner that starts, follows, signals and stops jobs.
@@ -295,9 +295,9 @@ Every pool GPU belongs to a backend, and the coordinator talks to all of them th
 * **remote** (`backends:` in the config, `gpucoord/remote.py`): machines rented on demand. A backend has
   `slots` pool GPUs, named `<backend>:0`, `<backend>:1`, ...; add them to the pool like local GPUs.
   Providers: `runpod` and `vast` (machines reached over SSH), `modal` and `daytona` (sandbox platforms driven
-  through their Python SDKs: `pip install 'gpucoord[modal]'` / `'gpucoord[daytona]'`; no SSH), and `docker`
-  (a container on this host stands in for the rented machine: the whole remote path, for free, for tests and
-  demos).
+  through their Python SDKs: `pip install 'gpucoord[modal]'` / `'gpucoord[daytona]'`; no SSH), `ssh` (GPU
+  servers you own or may use, reached over SSH: below), and `docker` (a container on this host stands in for the
+  rented machine: the whole remote path, for free, for tests and demos).
 
 ```yaml
 pool:
@@ -320,7 +320,50 @@ backends:
   # daytona: {provider: daytona, api_key_file: ~/.gpucoord/daytona, gpu_type: RTX-4090, usd_per_hour: 0.6,
   #          slots: 1, image: nvidia/cuda:12.8.1-devel-ubuntu24.04}
   # sim:    {provider: docker, gpus: [3], image: my-cuda-image, slots: 1}
+  # lovelace: {provider: ssh, host: lovelace.example.edu, user: me, gpus: [4, 5, 6, 7],
+  #            keep_warm: 10m}   # image: sandbox by default; pool: "lovelace:0", ...
 ```
+
+**Your own GPU servers over SSH** (`provider: ssh`). For GPUs on machines other than the coordinator's host,
+e.g. a lab server you can `ssh` into, that has Docker with the NVIDIA runtime:
+
+* `host`, `user`, `port`, `ssh_key` are optional: by default it is your own SSH setup (`~/.ssh/config`, agent,
+  known hosts). One SSH connection per server is shared (ControlMaster), so polls and log follows are cheap.
+* `gpus`: the server's GPU indices this backend may use (default: all). Slot `<name>:i` is GPU `gpus[i]` there,
+  and `slots` defaults to their number. Add the slots to the pool like any other GPUs.
+* A lease gets a container on the server with exactly its leased GPUs (`docker run --gpus "device=..."`),
+  created in seconds and kept warm for the same agent like a rented machine; jobs run in it through
+  `docker exec` over SSH. Nothing is billed (`usd_per_hour` to account for it anyway). `docker_args` adds
+  `docker run` flags (`--cpus`, `--memory`, `--network host`, ...); `shm_size` defaults to 16g.
+* **A job sees what it would see on a local GPU**:
+  * the **sandbox's own image** (`image` defaults to `sandbox`): same Python, packages, toolchain, glibc;
+  * its **working directory**, synced before each job: only what changed since the machine last got it is sent,
+    and what the agent deleted is deleted there. Workspace venvs and `node_modules` are included (they run there:
+    same image, same paths); `sync_exclude` defaults to `__pycache__`, `*.pyc`. Files the job creates or changes
+    come back when it exits (and are not sent again);
+  * with **`--snapshot`**, the sandbox's own filesystem changes (what `docker commit` captures for a local job:
+    `pip install` into the system Python, patched site-packages, files outside the volumes), applied to the
+    container the same incremental way (`docker diff` of the sandbox, then only the entries whose type, mode,
+    size or times changed). Logins are never copied (below).
+  * Not shared: other volumes, and the sandbox's localhost (a server a job starts is on the server, not on the
+    agent's `localhost`). Writes a job makes outside its working directory stay in the lease's container (a
+    local snapshot job's are discarded).
+  * Measured on a 10x L40 server over the LAN: the first job of a lease (system `pip install`, a patched stdlib
+    file and a workspace venv) started in 4.3 s, copying 2.7 s; after a package upgrade 3.9 s; nothing changed:
+    1.0 s.
+* Images: used if the server has them; otherwise copied from this host (`docker save | ssh docker load`), else
+  pulled there, so no registry is needed. Sandbox images copied there are tagged `gpucoord-cache:<id>`; the
+  `image_cache` (3) used last are kept, older ones removed unless a container uses them.
+* **Shared servers**: every 10 s (`observe_every`) one SSH call reads all of the server's GPUs (memory,
+  utilization, processes) and which container each process runs in. A GPU someone else uses is busy, exactly
+  like a local one: not granted, and after they leave it settles first (`pool.settle`); someone else's process
+  on a leased GPU is reported to the lease as contention. A server that stops answering has its GPUs held back
+  until it answers again. Before creating a container, the GPUs are checked once more on the server.
+* Environment variables that look like credentials are not sent to the server (same filter as for rented
+  machines; `pass_env` lists names to send anyway).
+* Validated live on a shared 10x L40 server: container ready in 3 s, a 1-GPU and a 2-GPU lease, another user's
+  process on a pool GPU making a 2-GPU request wait until it left (`tests/test_backends.py`, opt-in with
+  `GPUCOORD_TEST_SSH_HOST=user@host GPUCOORD_TEST_SSH_GPUS=6,7`).
 
 Modal and Daytona notes:
 
@@ -348,10 +391,14 @@ How a lease on remote GPUs works:
   an exit 127 there is explained (the machine runs another image). When the lease ends the machine stays
   warm for `keep_warm`, for the same agent's next lease only: a machine is never handed to another agent,
   so no files or processes pass between agents. Then it is terminated.
-* A job runs in the backend's `image`, not the sandbox's. Its working directory (`--cwd`, default the
-  sandbox's) is copied to the same path on the machine first (from the snapshot with `--snapshot`), skipped
-  when unchanged since the last job; `sync_exclude` defaults to `.git`, `__pycache__`, `*.pyc`, `.venv`,
-  `node_modules`. The files the job creates or changes there are copied back when it exits. The sandbox's
+* A job runs in the backend's `image`, not the sandbox's (unless `image: sandbox`). Its working directory
+  (`--cwd`, default the sandbox's) is copied to the same path on the machine first: only what changed since the
+  machine last got it (with `--snapshot` submitted earlier: as it was at submit time). `sync_exclude` defaults
+  to `.git`, `__pycache__`, `*.pyc`, `.venv`, `node_modules` (on `image: sandbox`: `__pycache__`, `*.pyc` only);
+  `sync_max_mb` caps one job's copy (2048; 16384 for `ssh`). The files the job creates or changes there are
+  copied back when it exits. With `image: sandbox`, `--snapshot` also applies the sandbox's own filesystem
+  changes, as on an owned server (above); on another image it can't (they are relative to the sandbox's image),
+  and the job's response says so. The sandbox's
   environment variables are passed, except path-like ones that belong to the machine's own toolchain
   (`PATH`, `LD_LIBRARY_PATH`, `HOME`, `CUDA_HOME`, ...). Other paths and the sandbox's localhost are not
   shared, and the machine has its own internet access. The job's response tells the agent all this.
@@ -378,6 +425,40 @@ How a lease on remote GPUs works:
   a large image takes minutes; later machines only pull. Validated live: a 13 GB MLE-Bench kernel-task image,
   private on ghcr.io, pulled with a `read:packages` token by RunPod (machine ready in 80 s) and Vast.ai (172 s),
   running the task's own `build.sh` with its CUTLASS / flashinfer headers.
+* **Saved environments** (`reuse_env`, default on). What an agent built up on a machine (packages its jobs
+  installed there, compiled extensions, JIT and model caches, its synced working directory) is not lost when
+  the machine goes: it is saved, and the **same agent's** next machine on that backend starts from it, with
+  nothing to copy for what is unchanged. Never another agent's (no files pass between agents), and only on
+  the same base image.
+  * **Modal**, **Daytona**, **owned servers (`ssh`)** and **`docker`**: when a used machine is given back
+    (`keep_warm` over, or at the lease's end with `keep_warm: 0`), its filesystem is saved first with the
+    provider's own snapshot (Modal `snapshot_filesystem`, kept `env_ttl`; Daytona `create_snapshot`; on a
+    server, `docker commit` there), then the machine is terminated (the save is billed as machine time).
+    The next machine is created from the snapshot (Modal image id, Daytona snapshot name, server image).
+  * **RunPod**, **Vast.ai** (no snapshots of a running machine): with `image: sandbox` and a `registry`, when a
+    `--snapshot` job finds at least `env_push_min_mb` (256) of sandbox changes the registry's environment
+    lacks, they are baked into an image in the background (the sandbox image + those files + deletions, with
+    the sshd layer) and pushed; the agent's next machine pulls it from the registry (near the machine) instead
+    of this host uploading them to every machine, and only later changes are sent. Only the new layer is
+    uploaded; later machines on the same host reuse it from the host's cache.
+  * One environment per agent and backend: a newer save replaces the older one (deleted after the machine that
+    used it is gone). `env_ttl` (24h) and `env_max` (8 per backend) bound what is kept; after `env_depth` (16)
+    saves on top of saves a machine starts from the plain image again (each save adds a layer). If a saved
+    environment can't be had (expired, deleted), the machine starts from the plain image.
+  * Validated live on an owned 10x L40 server: lease 1's job pip-installed a package on the machine and the
+    workspace had a 50 MB file; at its end the container was committed (8.8 s). Lease 2 of the same agent got a
+    machine from it in 6.1 s, the package was there, and nothing was copied (618 sandbox changes and the 50 MB
+    file were already in place); another agent's lease got the plain image. Same test live on **Modal** (T4):
+    save 2–3 s, the next machine from the snapshot ready in 3 s with the package there and nothing copied;
+    on **Daytona** (RTX 4090): save 12–13 s, the sandbox from the snapshot keeps its GPU, ready in 12–22 s
+    (8–32 s from the plain image), nothing copied. Another agent got the plain image on both; no snapshots or
+    sandboxes were left behind. 
+* **Logins never leave the sandbox with its filesystem.** `--snapshot` copies and saved environments leave out
+  where agents and tools keep credentials, whatever the config: `~/.claude`, `~/.claude.json`, `~/.codex`,
+  `~/.config/gpucoord`, `~/.gpucoord.yaml`, `~/.ssh`, `~/.netrc`, `~/.git-credentials`, `~/.docker`, `~/.aws`,
+  `~/.azure`, `~/.config/gcloud`, `~/.config/gh`, `~/.huggingface`, `~/.cache/huggingface/token`, `~/.kaggle`,
+  `~/.npmrc`, `~/.pypirc` (for root and every user in `/home`). `snapshot_exclude` adds patterns; package caches
+  (`~/.cache/pip`, apt lists) and Docker's per-container files are left out too.
 * Provider APIs are rate-limited (RunPod: per minute and per hour). Machine addresses are cached, boot polling
   is every 15 s, and RunPod status / terminate / list fall back to its GraphQL API when REST is exhausted, so
   a machine can always be given back.

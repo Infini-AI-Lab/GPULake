@@ -352,6 +352,241 @@ async def test_remote_snapshot_is_the_live_directory_at_submit_time(tmp_path):
                 subprocess.run(["docker", "rm", "-f", m], capture_output=True)
 
 
+async def test_sandbox_image_machine_gets_the_sandboxs_changes_like_a_local_snapshot(tmp_path, monkeypatch):
+    """A machine on the sandbox's own image (an owned server's default) gives a --snapshot job what a local one
+    gets: the agent's installs and edits outside the workspace, its workspace venv. Each job copies only what
+    changed since the machine last got it, and what the agent removed is removed there."""
+    from gpucoord.runner import DockerRunner
+    sent = []
+    real_tar = remote.tar_paths
+
+    async def spy(container, base, paths, out_path):
+        sent.append((base, sorted(paths)))
+        await real_tar(container, base, paths, out_path)
+    monkeypatch.setattr(remote, "tar_paths", spy)
+    name, vol = f"gctest-sb3-{os.getpid()}", f"gctest-vol3-{os.getpid()}"
+    subprocess.run(["docker", "run", "-d", "--name", name, "-v", f"{vol}:/app", "--entrypoint", "sleep", IMG,
+                    "infinity"], check=True, capture_output=True)
+    exits, b = {}, None
+    site = "/usr/local/lib/python3.12/site-packages"
+    try:
+        subprocess.run(["docker", "exec", name, "sh", "-c",
+                        f"echo X=1 > {site}/mypkg.py && echo gone > {site}/old.py && echo patched >> /etc/issue && "
+                        "rm /etc/debian_version && mkdir -p /app/.venv && echo venv > /app/.venv/marker && "
+                        "echo a > /app/a.txt"], check=True)
+        local = DockerRunner({}, str(tmp_path), on_exit=lambda *a: None, instance=f"gctest{os.getpid()}")
+        b = remote.PodBackend("sim", {"provider": "docker", "slots": 1, "image": "sandbox", "keep_warm": "1m"},
+                              1000, str(tmp_path), str(tmp_path), f"gctest{os.getpid()}",
+                              on_exit=lambda j, code, err: exits.__setitem__(j, (code, err)), local=local)
+        assert ".venv" not in b.excludes
+        sb = await local.inspect(name)
+        l = dict(lease(11, ["sim:0"]), sandbox=name)
+        b.lease_granted(l)
+
+        async def run(jid, cmd, snapshot=True):
+            await b.start(jid, 11, ["sim:0"], sb, ["sh", "-c", cmd], "/app", {}, "", snapshot=snapshot)
+            for _ in range(150):
+                if jid in exits:
+                    break
+                await asyncio.sleep(0.2)
+            return exits[jid], open(b.log_path(jid)).read()
+
+        check = ("python3 -c 'import mypkg; print(mypkg.X)'; ls {s}/old.py 2>/dev/null; tail -1 /etc/issue; "
+                 "test -e /etc/debian_version && echo still-there; cat .venv/marker; cat a.txt").format(s=site)
+        assert await run(1, check) == ((0, None), "1\n" + site + "/old.py\npatched\nvenv\na\n")
+        assert "--snapshot" in b.notes.pop(1)
+        first = [p for base, ps in sent if base == "/" for p in ps]
+        assert "usr/local/lib/python3.12/site-packages/mypkg.py" in first
+
+        # the agent changes one file, removes one, and edits one in the workspace: only those are sent
+        sent.clear()
+        subprocess.run(["docker", "exec", name, "sh", "-c", f"echo X=2 > {site}/mypkg.py && rm {site}/old.py && "
+                        "echo b > /app/a.txt"], check=True)
+        assert await run(2, check) == ((0, None), "2\npatched\nvenv\nb\n")
+        root_sent = [p for base, ps in sent if base == "/" for p in ps]
+        app_sent = [p for base, ps in sent if base == "/app" for p in ps]
+        assert "usr/local/lib/python3.12/site-packages/mypkg.py" in root_sent and len(root_sent) <= 3, root_sent
+        assert app_sent == ["a.txt"], app_sent
+
+        # a job's output comes back to the sandbox, and is not sent again; nothing changed: nothing is sent
+        assert (await run(3, "echo o > out.txt", snapshot=False))[0] == (0, None)
+        sent.clear()
+        assert await run(4, "cat out.txt") == ((0, None), "o\n")
+        assert all(not ps for _, ps in sent), sent
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        subprocess.run(["docker", "volume", "rm", "-f", vol], capture_output=True)
+        if b:
+            for m in list(b.machines):
+                subprocess.run(["docker", "rm", "-f", m], capture_output=True)
+
+
+@pytest.fixture(autouse=True)
+def _no_saved_envs_left():
+    yield
+    out = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}", "gpucoord-env"],
+                         capture_output=True, text=True).stdout.split()
+    mine = [r for r in out if r.startswith(f"gpucoord-env:gctest{os.getpid()}")]
+    if mine:
+        subprocess.run(["docker", "rmi", *mine], capture_output=True)
+
+
+async def test_agents_next_machine_starts_from_its_saved_environment(tmp_path, monkeypatch):
+    """A machine given back is saved (here: docker commit, as on an owned server; Modal and Daytona use their
+    snapshots); the same agent's next machine starts from it, with what its jobs installed there and its
+    working directory already in place. Another agent gets the plain image. Saved environments expire."""
+    from gpucoord.runner import DockerRunner
+    sent = []
+    real_tar = remote.tar_paths
+
+    async def spy(container, base, paths, out_path):
+        sent.append((base, sorted(paths)))
+        await real_tar(container, base, paths, out_path)
+    monkeypatch.setattr(remote, "tar_paths", spy)
+    name = f"gctest-sb4-{os.getpid()}"
+    subprocess.run(["docker", "run", "-d", "--name", name, "--entrypoint", "sleep", IMG, "infinity"], check=True,
+                   capture_output=True)
+    subprocess.run(["docker", "exec", name, "sh", "-c", "mkdir -p /app && echo data > /app/in.txt"], check=True)
+    exits, b = {}, None
+    try:
+        local = DockerRunner({}, str(tmp_path), on_exit=lambda *a: None, instance=f"gctest{os.getpid()}")
+        b = remote.PodBackend("sim", {"provider": "docker", "slots": 1, "image": IMG, "keep_warm": 0},
+                              1000, str(tmp_path), str(tmp_path), f"gctest{os.getpid()}",
+                              on_exit=lambda j, code, err: exits.__setitem__(j, (code, err)), local=local)
+        sb = await local.inspect(name)
+
+        async def job(jid, lid, agent, cmd):
+            l = dict(lease(lid, ["sim:0"], agent=agent), sandbox=name)
+            b.lease_granted(l)
+            await b.start(jid, lid, ["sim:0"], sb, ["sh", "-c", cmd], "/app", {}, "")
+            for _ in range(150):
+                if jid in exits:
+                    break
+                await asyncio.sleep(0.2)
+            m = next(m for m in b.machines.values() if m.lease == lid)
+            b.lease_ended(l)
+            await asyncio.gather(*b._terminating, return_exceptions=True)
+            return exits[jid], open(b.log_path(jid)).read(), m
+
+        # the agent builds something on the machine itself (outside its working directory)
+        (code, out, m1) = await job(1, 21, "a1", "mkdir -p /opt/tool && echo built > /opt/tool/v && cat in.txt")
+        assert code == (0, None) and out == "data\n" and not m1.env
+        e = b.envs["u/a1"]
+        assert e["kind"] == "machine" and e["ref"].startswith("gpucoord-env:") and e["base"] == IMG
+        assert subprocess.run(["docker", "image", "inspect", e["ref"]], capture_output=True).returncode == 0
+
+        sent.clear()
+        (code, out, m2) = await job(2, 22, "a1", "cat /opt/tool/v in.txt")
+        assert code == (0, None) and out == "built\ndata\n" and m2.env == e["ref"]
+        assert all(not ps for _, ps in sent), sent              # its working directory was already there
+        e2 = b.envs["u/a1"]
+        assert e2["ref"] != e["ref"]                            # saved again; the older one is gone
+        assert subprocess.run(["docker", "image", "inspect", e["ref"]], capture_output=True).returncode != 0
+
+        (code, out, m3) = await job(3, 23, "a2", "cat /opt/tool/v 2>&1; true")
+        assert "No such file" in out and not m3.env             # another agent: the plain image
+
+        b.envs["u/a1"]["created"] -= 2 * b.env_ttl              # expired: dropped, image removed
+        b._last_tick = 0
+        b._reconciled = True
+        await b.tick()
+        assert "u/a1" not in b.envs
+        assert subprocess.run(["docker", "image", "inspect", e2["ref"]], capture_output=True).returncode != 0
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        if b:
+            for m in list(b.machines):
+                subprocess.run(["docker", "rm", "-f", m], capture_output=True)
+
+
+async def test_large_sandbox_changes_go_to_the_registry_for_providers_without_snapshots(tmp_path):
+    """RunPod / Vast can't save a machine. A large set of sandbox changes (--snapshot) is baked into an image in
+    the registry instead (secrets left out); the agent's next machine pulls it and only later changes are sent."""
+    from gpucoord.runner import DockerRunner
+    if subprocess.run(["docker", "image", "inspect", "registry:2"], capture_output=True).returncode != 0:
+        pytest.skip("needs registry:2")
+
+    class NoSnapshots(remote.DockerMachines):
+        snapshot = None
+    reg, name = f"gctest-reg5-{os.getpid()}", f"gctest-sb5-{os.getpid()}"
+    port = 16000 + os.getpid() % 1000
+    subprocess.run(["docker", "run", "-d", "--name", reg, "-p", f"127.0.0.1:{port}:5000", "registry:2"], check=True,
+                   capture_output=True)
+    subprocess.run(["docker", "run", "-d", "--name", name, "--entrypoint", "sleep", IMG, "infinity"], check=True,
+                   capture_output=True)
+    exits, b = {}, None
+    site = "/usr/local/lib/python3.12/site-packages"
+    try:
+        subprocess.run(["docker", "exec", name, "sh", "-c", f"mkdir -p /app /root/.claude && echo s3cr3t > "
+                        f"/root/.claude/.credentials.json && head -c 300000 /dev/urandom > {site}/big.bin && "
+                        f"echo X=1 > {site}/mypkg.py && rm /etc/debian_version"], check=True)
+        local = DockerRunner({}, str(tmp_path), on_exit=lambda *a: None, instance=f"gctest{os.getpid()}")
+        cfg = {"provider": "docker", "slots": 1, "image": "sandbox", "keep_warm": 0, "env_push_min_mb": 0.1,
+               "registry": {"repo": f"127.0.0.1:{port}/gcenv"}}
+        b = remote.PodBackend("sim", cfg, 1000, str(tmp_path), str(tmp_path), f"gctest{os.getpid()}",
+                              on_exit=lambda j, code, err: exits.__setitem__(j, (code, err)), local=local,
+                              provider=NoSnapshots(dict(cfg, _name="sim")))
+        sb = await local.inspect(name)
+        check = ("python3 -c 'import mypkg; print(mypkg.X)'; wc -c < " + site + "/big.bin; "
+                 "test -e /etc/debian_version && echo debian-version-back; cat /root/.claude/.credentials.json 2>&1; true")
+
+        async def job(jid, lid):
+            l = dict(lease(lid, ["sim:0"]), sandbox=name)
+            b.lease_granted(l)
+            await b.start(jid, lid, ["sim:0"], sb, ["sh", "-c", check], "/app", {}, "", snapshot=True)
+            for _ in range(150):
+                if jid in exits:
+                    break
+                await asyncio.sleep(0.2)
+            m = next(m for m in b.machines.values() if m.lease == lid)
+            b.lease_ended(l)
+            await asyncio.gather(*b._terminating, return_exceptions=True)
+            return exits[jid], open(b.log_path(jid)).read(), m
+
+        code, out, m1 = await job(1, 31)
+        assert code == (0, None) and out.startswith("1\n300000\n") and "s3cr3t" not in out and not m1.env
+        for _ in range(300):   # baked and pushed in the background
+            if "u/a1" in b.envs:
+                break
+            await asyncio.sleep(0.2)
+        e = b.envs["u/a1"]
+        assert e["kind"] == "sandbox" and e["ref"].startswith(f"127.0.0.1:{port}/gcenv:")
+
+        subprocess.run(["docker", "exec", name, "sh", "-c", f"echo X=2 > {site}/mypkg.py"], check=True)
+        sent = []
+        real_tar = remote.tar_paths
+
+        async def spy(container, base, paths, out_path):
+            sent.append((base, sorted(paths)))
+            await real_tar(container, base, paths, out_path)
+        remote.tar_paths = spy
+        try:
+            code, out, m2 = await job(2, 32)
+        finally:
+            remote.tar_paths = real_tar
+        assert code == (0, None) and out.startswith("2\n300000\n") and "debian-version-back" not in out
+        assert "s3cr3t" not in out and m2.env == e["ref"]
+        root_sent = [p for base, ps in sent if base == "/" for p in ps]
+        assert root_sent and all("big.bin" not in p for p in root_sent), root_sent   # the image had it
+    finally:
+        for c in (name, reg):
+            subprocess.run(["docker", "rm", "-f", c], capture_output=True)
+        if b:
+            for mid in list(b.machines):
+                subprocess.run(["docker", "rm", "-f", mid], capture_output=True)
+        subprocess.run(["sh", "-c", f"docker images -q '127.0.0.1:{port}/gcenv' | xargs -r docker rmi -f"],
+                       capture_output=True)
+
+
+def test_secrets_never_leave_with_a_snapshot():
+    import fnmatch
+    for p in ["root/.claude/.credentials.json", "home/agent/.codex/auth.json", "root/.config/gpucoord/env",
+              "root/.ssh/id_ed25519", "home/u/.cache/huggingface/token", "root/.git-credentials"]:
+        parts = p.split("/")
+        assert any(fnmatch.fnmatch("/".join(parts[:i]), pat) for pat in remote.SECRET_PATHS
+                   for i in range(1, len(parts) + 1)), p
+
+
 async def test_submitted_job_requeued_when_its_machine_fails(tmp_path):
     """A rented machine that fails to start does not fail the job: it waits in the queue, in its place."""
     from gpucoord.coordinator import Principal
@@ -439,7 +674,7 @@ async def test_machine_runs_the_sandbox_image_pushed_through_a_registry(tmp_path
         subprocess.run(["docker", "exec", name, "mkdir", "-p", "/app"], check=True)
         local = DockerRunner({}, str(tmp_path), on_exit=lambda *a: None, instance=f"gctest{os.getpid()}")
         b = remote.PodBackend("sim", {"provider": "docker", "slots": 1, "image": "sandbox", "keep_warm": 0,
-                                      "registry": {"repo": f"127.0.0.1:{port}/gcsb"}},
+                                      "reuse_env": False, "registry": {"repo": f"127.0.0.1:{port}/gcsb"}},
                               1000, str(tmp_path), str(tmp_path), f"gctest{os.getpid()}",
                               on_exit=lambda j, code, err: exits.__setitem__(j, (code, err)), local=local)
         sb = await local.inspect(name)
@@ -456,7 +691,7 @@ async def test_machine_runs_the_sandbox_image_pushed_through_a_registry(tmp_path
         ran = subprocess.run(["docker", "inspect", "-f", "{{.Config.Image}}", m.id], capture_output=True, text=True)
         assert ran.stdout.strip() == m.image
         b.lease_ended(l)
-        await asyncio.sleep(2)
+        await asyncio.gather(*b._terminating, return_exceptions=True)
     finally:
         for c in (name, reg):
             subprocess.run(["docker", "rm", "-f", c], capture_output=True)
@@ -733,3 +968,173 @@ async def test_job_on_a_lease_whose_machine_fails_runs_on_other_gpus_same_lease(
     l = c.store.lease(int(v["lease_id"][1:]))
     assert j["state"] == "running" and j["lease_id"] == v["lease_id"] and l["gpu_uuids"][0].startswith("GPU-")
     assert any("moved to GPU" in w for w in j["warnings"])
+
+
+# ---------------------------------------------------------------------------- owned servers over SSH (provider ssh)
+OBS = """0, GPU-a, NVIDIA L40, 0, 46068, 0, 8.9, 2490
+1, GPU-b, NVIDIA L40, 30000, 46068, 97, 8.9, 2490
+2, GPU-c, NVIDIA L40, 900, 46068, 40, 8.9, 2490
+#apps
+GPU-b,4242,29990,-
+GPU-c,777,880,%s
+#ours
+%s gc-own-L7
+"""
+CID = "c" * 64
+
+
+class FakeServer:
+    """What an SSH-reached server answers: one with three L40s; GPU 1 is busy with someone else's host process,
+    GPU 2 runs a process in our machine container for lease 7."""
+    target = "gpubox"
+
+    def __init__(self):
+        self.cmds, self.used = [], {0: 0, 1: 30000, 2: 900}
+
+    def argv(self, cmd):   # commands in a machine container: succeed without running anything
+        return ["sh", "-c", "true", cmd]
+
+    async def run(self, cmd, timeout=120, stdin_file=None):
+        self.cmds.append(cmd)
+        if cmd.startswith("nvidia-smi --query-gpu=index,uuid"):
+            return 0, OBS % (CID, CID), ""
+        if cmd.startswith("nvidia-smi --query-gpu=index,memory.used"):
+            return 0, "".join(f"{i}, {m}\n" for i, m in self.used.items()), ""
+        if cmd.startswith("docker image inspect"):
+            return 0, "", ""
+        if cmd.startswith("docker inspect"):
+            return 0, "true\n", ""
+        return 0, "", ""
+
+
+def owned_backend(tmp_path, server, gpus=(0, 1, 2), **cfg):
+    c = {"provider": "ssh", "host": "gpubox", "gpus": list(gpus), "keep_warm": "10m", "image": "img"} | cfg
+    b = remote.PodBackend("own", c, 1000, str(tmp_path), str(tmp_path), "gc", on_exit=lambda *a: None)
+    b.provider.conn = server
+    return b
+
+
+async def test_owned_server_reports_every_gpu_and_whose_processes_run_there(tmp_path):
+    b = owned_backend(tmp_path, FakeServer())
+    assert b.slots == ["own:0", "own:1", "own:2"] and b.owned
+    assert all(g.mem_used_mib >= 10**9 for g in b.gpus())   # not seen yet: never handed out
+    b.machines["gc-own-L7"] = remote.Machine("gc-own-L7", ["own:2"], "u/a", "img", lease=7, state="ready")
+    await b._observe()
+    g = {x.uuid: x for x in b.gpus()}
+    assert g["own:0"].name == "NVIDIA L40" and g["own:0"].mem_total_mib == 46068 and not g["own:0"].pids
+    assert g["own:1"].util == 97 and len(g["own:1"].pids) == 1          # someone else's: the GPU is busy
+    (p1,), (p2,) = g["own:1"].pids, g["own:2"].pids
+    assert p1 >= 1 << 32 and p1 & 0xffffffff == 4242                    # namespaced: never this host's pid 4242
+    be = Backends(FakeInventory(0), None, [b])
+    assert await be.attribute([p1, p2]) == {p1: None, p2: 7}            # ours: by the container it runs in
+    b.observed_at -= 3600                                               # the server stopped answering
+    assert all(x.mem_used_mib >= 10**9 for x in b.gpus())
+
+
+async def test_owned_server_machine_gets_exactly_the_leased_gpus_and_never_a_busy_one(tmp_path):
+    srv = FakeServer()
+    b = owned_backend(tmp_path, srv, gpus=(4, 7, 9))      # slots own:0..2 are the server's GPUs 4, 7, 9
+    srv.used = {4: 0, 7: 0, 9: 5000}
+    mid, cost = await b.provider.create("gc-own-L3", 2, "img", "", slots=["own:0", "own:1"])
+    run = next(c for c in srv.cmds if c.startswith("docker run"))
+    assert "--gpus '\"device=4,7\"'" in run and "gpucoord.machine.gpus=4,7" in run and (mid, cost) == ("gc-own-L3", 0.0)
+    with pytest.raises(RunnerError, match="no free GPU"):
+        await b.provider.create("gc-own-L4", 1, "img", "", slots=["own:2"])
+    st = await b.provider.status(mid)
+    assert st["state"] == "running" and "docker exec -i gc-own-L3 sh -c" in st["transport"].argv("nvidia-smi")[-1]
+
+
+async def test_coordinator_never_grants_an_owned_gpu_someone_else_uses(tmp_path):
+    from gpucoord.coordinator import Principal
+    b = owned_backend(tmp_path, FakeServer())
+    await b._observe()
+    cfg = deep_merge(DEFAULTS, {"pool": {"initial": ["own:0", "own:1", "own:2"], "settle": "0s"},
+                                "server": {"db": str(tmp_path / "c.db"), "log_dir": str(tmp_path)},
+                                "policy": {"claim_deadline": 0}})
+
+    class Local:
+        attach_grace = 15
+
+        async def stop(self, name):
+            pass
+    be = Backends(FakeInventory(0), Local(), [b])
+    c = Coordinator(cfg, Store(cfg["server"]["db"]), be, be)
+    c.refresh_inventory()
+    v = c.request(Principal("u", "a", "t-a", None), 1, 1)
+    assert v["state"] == "granted" and v["gpu_uuids"] == ["own:0"]       # own:1 someone else's, own:2 in use
+    q = c.request(Principal("u", "b", "t-b", None), 1, 1)
+    assert q["state"] == "queued"
+    await settle(b)
+
+
+# A real server: GPUCOORD_TEST_SSH_HOST=user@host GPUCOORD_TEST_SSH_GPUS=8,9 (two idle GPUs there; Docker with
+# the NVIDIA runtime; GPUCOORD_TEST_SSH_IMAGE: an image there with CUDA PyTorch).
+SSH_HOST = os.environ.get("GPUCOORD_TEST_SSH_HOST")
+
+
+@needs_docker
+@pytest.mark.skipif(not SSH_HOST, reason="set GPUCOORD_TEST_SSH_HOST=user@host (and GPUCOORD_TEST_SSH_GPUS)")
+async def test_owned_server_over_ssh_end_to_end(tmp_path):
+    from gpucoord.runner import DockerRunner
+    user, _, host = SSH_HOST.rpartition("@")
+    phys = [int(x) for x in os.environ.get("GPUCOORD_TEST_SSH_GPUS", "0,1").split(",")]
+    img = os.environ.get("GPUCOORD_TEST_SSH_IMAGE", "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime")
+    inst = f"gctest{os.getpid()}"
+    name = f"gctest-sb-{os.getpid()}"
+    subprocess.run(["docker", "run", "-d", "--name", name, "--entrypoint", "sleep", IMG, "infinity"], check=True,
+                   capture_output=True)
+    subprocess.run(["docker", "exec", name, "sh", "-c", "mkdir -p /app && echo hello > /app/in.txt"], check=True)
+    exits, b, foreign = {}, None, f"{inst}-someone-else"
+    try:
+        local = DockerRunner({}, str(tmp_path), on_exit=lambda *a: None, instance=inst)
+        b = remote.PodBackend("own", {"provider": "ssh", "host": host, "user": user, "gpus": phys, "image": img,
+                                      "keep_warm": "0s"}, 1000, str(tmp_path), str(tmp_path), inst,
+                              on_exit=lambda j, code, err: exits.__setitem__(j, (code, err)), local=local)
+        conn = b.provider.conn
+        await b._observe()
+        assert [g.mem_used_mib for g in b.gpus()] == [0, 0], "the test GPUs must be idle"
+        # someone else's container takes the first GPU: reported busy, its process attributed to nobody
+        rc, _, err = await conn.run(f"docker run -d --rm --name {foreign} --gpus device={phys[0]} {img} python -c "
+                                    "\"import torch,time; x=torch.zeros(2**28, device='cuda'); time.sleep(120)\"")
+        assert rc == 0, err
+        for _ in range(30):
+            await b._observe()
+            if b.gpus()[0].pids:
+                break
+            await asyncio.sleep(2)
+        g0 = b.gpus()[0]
+        assert g0.pids and g0.mem_used_mib > 1000 and b.attribute(g0.pids) == {p: None for p in g0.pids}
+
+        # a lease on the second GPU: its machine sees exactly that GPU; the job's process is attributed to the lease
+        sb = await local.inspect(name)
+        b.lease_granted(lease(7, ["own:1"]))
+        job = ("import torch,os,time; x=torch.zeros(2**28, device='cuda'); "
+               "print(open('in.txt').read().strip(), torch.cuda.device_count(), torch.cuda.get_device_name(0), "
+               "os.environ.get('MY_SETTING'), flush=True); open('made.txt','w').write('out'); time.sleep(20)")
+        assert await b.start(1, 7, ["own:1"], sb, ["python", "-c", job], "/app", {"MY_SETTING": "s3"}, "") == "own/j1"
+        seen = {}
+        for _ in range(30):
+            await b._observe()
+            g1 = b.gpus()[1]
+            seen = b.attribute(g1.pids)
+            if seen:
+                break
+            await asyncio.sleep(1)
+        assert seen and set(seen.values()) == {7}
+        for _ in range(120):
+            if 1 in exits:
+                break
+            await asyncio.sleep(0.5)
+        assert exits[1] == (0, None)
+        out = open(b.log_path(1)).read()
+        assert out.startswith("hello 1 NVIDIA") and out.rstrip().endswith("s3"), out
+        assert subprocess.run(["docker", "exec", name, "cat", "/app/made.txt"], capture_output=True,
+                              text=True).stdout == "out"
+        b.lease_ended(lease(7, ["own:1"]))   # keep_warm 0: the container on the server goes
+        await asyncio.gather(*b._terminating, return_exceptions=True)
+        assert await b.provider.list(b.prefix) == []
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        if b:
+            await b.provider.conn.run(f"docker rm -f {foreign} $(docker ps -aq --filter name={b.prefix}) "
+                                      ">/dev/null 2>&1; true")

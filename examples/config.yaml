@@ -40,3 +40,15 @@ policy:
     "zhuominc/bench-*": {priority: 10, max_hours_per_lease: 4}
   users:                # summed over all of a user's agents; "default" applies to everyone
     default: {max_concurrent_gpus: 2, budgets: [{gpu_hours: 8, window: 8h}]}
+
+# GPUs on other machines (README: "GPU backends"). A GPU server you can ssh into, with Docker + the NVIDIA runtime:
+# its GPUs become pool slots "lab:0", "lab:1", ... (add them to pool.initial). Others' use of them is respected.
+# backends:
+#   lab:
+#     provider: ssh
+#     host: gpu-server.example.edu            # your ~/.ssh/config, agent and known_hosts are used
+#     user: me
+#     gpus: [4, 5, 6, 7]                      # the server's GPU indices this coordinator may use (default: all)
+#     # image: sandbox (default): jobs run in the agent's own sandbox image, copied to the server
+#     keep_warm: 10m
+#     # reuse_env: true (default): a machine given back is saved (docker commit there) for its agent's next lease

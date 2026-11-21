@@ -25,6 +25,16 @@ getting GPUs, running work on them, giving them back, and what to do when things
   - Files the job writes outside the workspace are not copied back.
   - `gpurun status` shows your default under `job_defaults.snapshot`; `--no-snapshot` turns it off for
     one job.
+- **GPUs on another machine.** `gpurun gpus` shows each GPU's `backend`: `local` is described above. Others
+  are on another server (one you own, or a rented one). A job there runs in a container on that machine:
+  - your **working directory** is copied there before the job (only what changed since the last job), and
+    the files the job creates or changes in it come back when it exits. Other paths are not shared, and
+    neither is your `localhost`;
+  - on a backend that runs your sandbox's image (the job's response says "in your sandbox's image"),
+    `--snapshot` also brings your installs and patched libraries, as on a local GPU, and a venv in your
+    workspace works there;
+  - what your jobs install or build on that machine is kept for **your** next lease on that backend (the
+    machine, or a saved copy of it, is reused for you only), so you need not reinstall each time.
 - **Hard time limit.** When a lease expires, its jobs get SIGTERM after a short grace period, then
   SIGKILL. You get warnings before that, and you can ask for a signal so your program can checkpoint.
 - **Budget.** Usage is charged in **GPU-hours** (GPUs × time actually held) against rolling budgets,
