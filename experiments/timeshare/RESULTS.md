@@ -280,7 +280,8 @@ stop), from a local sandbox, through `PodBackend`:
 |---|---|
 | Modal, `gpu_type: [L4, A10G, T4]` | no L4 within 90 s, then an A10G in 0.4 s; ready 2 s later; every check passed; $0.007 |
 | Modal, `image: sandbox` (the 13 GB private ghcr task image, read-only token) | image built on Modal in 125 s, A10G; the task's `build.sh` compiled and ran with the image's CUTLASS / flashinfer |
-| Daytona, RTX-4090 | refused: "Organization doesn't have GPU credits" (account setting) |
+| Daytona, RTX-4090 (2026-11-15) | refused: "Organization doesn't have GPU credits" (account setting) |
+| Daytona, RTX-4090 (2026-11-19, after adding credits) | every check passed: job started 73 s after the grant; `nvidia-smi` saw the 4090, `nvcc -arch=native` build and run; `CLAUDE_CODE_OAUTH_TOKEN` filtered, `MY_SETTING` passed; exit code 3 returned; file copied back; polled live log; SIGUSR1 delivered; stop in 5 s (exit 143); sandbox deleted (asynchronously: still listed right after shutdown, gone a minute later); $0.009 |
 | Daytona, same path on a CPU-only sandbox | every check passed except the GPU ones (exit code, env filtering, copy back, polled log, signal, stop, cleanup) |
 
 Found on the way: Modal's `Sandbox.create` waits silently while no GPU of the type is free (three 7- to
