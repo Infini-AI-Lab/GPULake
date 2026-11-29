@@ -8,8 +8,8 @@ job per agent type concurrently (Claude Code on --claude-tasks, Codex on --codex
 Agents get gpulake's sharing playbook (instruction files + skill) and the gpu_* MCP tools; their sandboxes have
 no GPU, so every GPU step goes through the coordinator. Afterwards: `python3 analyze_harbor.py DIR`.
 
-Logins: the host's Claude Code OAuth token and Codex auth.json are passed to the trials (see
-docs/CONTAINER_LOGINS.md); --dry-run writes the configs without starting anything.
+Logins: the host's Claude Code OAuth token and Codex auth.json are passed to the trials; --dry-run writes the
+configs without starting anything.
 """
 import argparse
 import json
@@ -202,7 +202,7 @@ def login_env(llm=True):
     if not llm:   # oracle only: no logins needed
         return env
     # Claude: CLAUDE_TOKEN_FILE holds a long-lived `claude setup-token` token (for runs longer than the access
-    # token's few hours, docs/CONTAINER_LOGINS.md); else the access token of ~/.claude/.credentials.json
+    # token's few hours); else the access token of ~/.claude/.credentials.json
     # (CLAUDE_CREDENTIALS_FILE: a copy of it elsewhere). Codex: ~/.codex/auth.json, or CODEX_AUTH_JSON_PATH.
     if os.environ.get("CLAUDE_TOKEN_FILE"):
         token = open(os.environ["CLAUDE_TOKEN_FILE"]).read().strip()

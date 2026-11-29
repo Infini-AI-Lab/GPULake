@@ -95,6 +95,8 @@ Sandboxes on any user-defined bridge network can reach the host at the docker0 I
 
 ## Coding-agent harnesses (Claude Code, Codex)
 
+- **[`docs/gpulake-report.pdf`](docs/gpulake-report.pdf):** the technical report: design, optimizations and
+  case studies with real agents.
 - **[`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md):** the guide written for models. It covers how leases
   and jobs work, the rules, recipes, and what to do for each error.
 - **[`integrations/`](integrations/README.md):** a shared Agent Skill, `CLAUDE.md` / `AGENTS.md`

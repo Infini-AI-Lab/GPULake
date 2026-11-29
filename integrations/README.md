@@ -45,7 +45,7 @@ integrations/launch_agent.py --agent codex --name alice-t10 --workspace ~/work/t
 | `--network` | Puts the sandbox on that Docker network, creating it if needed. |
 | `-c` | Coordinator config (default `~/.gpulake.yaml`). |
 | `--cli-from-host` | Mounts this host's `claude` binary, or the whole native Codex build, instead of requiring them in the image. |
-| `--auth-from-host` | Copies this host's login into the container: `~/.claude/.credentials.json` or `~/.codex/auth.json`. It is deleted with the container. Otherwise `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` are passed through if set. All options for host logins (Harbor, plain Docker, cautions): [`../docs/CONTAINER_LOGINS.md`](../docs/CONTAINER_LOGINS.md). |
+| `--auth-from-host` | Copies this host's login into the container: `~/.claude/.credentials.json` or `~/.codex/auth.json`. It is deleted with the container. Otherwise `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` are passed through if set. |
 | `--keep` | Keeps the sandbox and its token after the agent exits. |
 | after `--` | Extra `docker run` arguments, e.g. more volumes for model weights. |
 

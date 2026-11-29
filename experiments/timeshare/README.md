@@ -93,7 +93,7 @@ python3 experiments/timeshare/harbor_demo.py --gpu 2 --out /tmp/demo \
 python3 experiments/timeshare/analyze_harbor.py /tmp/demo   # summary.md, demo-timeline.png
 ```
 
-Uses the host's Claude Code and Codex logins (docs/CONTAINER_LOGINS.md) and turns off the tasks' egress
+Uses the host's Claude Code and Codex logins and turns off the tasks' egress
 firewall (`no-firewall.yaml`, testing only).
 
 ## Results
