@@ -365,3 +365,81 @@ async def test_a_lease_does_not_expire_while_its_machine_is_still_starting(tmp_p
     c.store.update_lease(l["id"], expires=time.time() - 600)   # long past its limit, machine still booting
     await c.tick()
     assert c.store.lease(l["id"])["state"] == "granted" and c.store.job(jid)["state"] == "starting"
+
+
+def test_a_lost_docker_stop_is_followed_by_a_kill(monkeypatch, tmp_path):
+    """On a slow Docker daemon `docker stop` can time out with the container still running: the job would then
+    never exit and its GPUs would stay held. The runner checks, and kills it until Docker reports it stopped."""
+    from gpulake import runner as rmod
+    calls, state = [], {"running": True, "kills": 0}
+
+    async def fake_sh(*args, timeout=60):
+        calls.append(args[1])
+        if args[1] == "stop":
+            return -1, "", "timeout after 45s: docker stop -t"
+        if args[1] == "inspect":
+            return 0, "true\n" if state["running"] else "false\n", ""
+        if args[1] == "kill":
+            state["kills"] += 1
+            state["running"] = state["kills"] < 2      # the first kill is lost too
+            return 0, "", ""
+        return 0, "", ""
+
+    async def no_sleep(s):
+        pass
+
+    monkeypatch.setattr(rmod, "sh", fake_sh)
+    monkeypatch.setattr(rmod.asyncio, "sleep", no_sleep)
+    r = rmod.DockerRunner({}, str(tmp_path), on_exit=lambda *a: None, instance="gctest-stop")
+    asyncio.run(r.stop("gpulake-j1"))
+    assert calls == ["stop", "inspect", "kill", "inspect", "kill", "inspect"] and not state["running"]
+
+    calls.clear(); state.update(running=False)
+    asyncio.run(r.stop("gpulake-j2"))           # a normal stop: one check, no kill
+    assert calls == ["stop", "inspect"]
+
+
+def test_a_timed_out_docker_run_is_reaped_and_retried_under_a_new_name(monkeypatch, tmp_path):
+    """On a busy Docker host `docker run` can time out on the client while the daemon still creates the container
+    afterwards (lovelace, 2026-11-26: a `Created` container left for hours). The runner keeps removing that
+    attempt's container for a while, and the next attempt of the job uses its own name, so the late removal can
+    never hit it. A start that succeeds reports how long it took (boot_wait) so the coordinator can move the
+    lease's clock."""
+    from gpulake import runner as rmod
+    calls, created = [], {"late": False}
+
+    async def fake_sh(*args, timeout=60):
+        calls.append(args)
+        if args[:2] == ("docker", "run"):
+            name = args[args.index("--name") + 1]
+            if name.endswith("-j7"):          # the first attempt: the client times out
+                return -1, "", "timeout after 600s: docker run -d"
+            return 0, "c0ffee" + "0" * 58 + "\n", ""
+        if args[:3] == ("docker", "rm", "-f"):
+            if created["late"]:
+                created["late"] = False
+                return 0, args[3] + "\n", ""   # it existed by now: removed
+            return 1, "", "Error: No such container"
+        return 0, "", ""
+
+    async def no_sleep(s):
+        created["late"] = True                 # the daemon creates the timed-out container meanwhile
+
+    monkeypatch.setattr(rmod, "sh", fake_sh)
+    sb = rmod.Sandbox("id-sb", "sb", "img", "/w", "", [], ["/w"], ["172.18.0.2"])
+
+    async def go():
+        r = rmod.DockerRunner({"start_timeout": 600}, str(tmp_path), on_exit=lambda *a: None, instance="gct")
+        monkeypatch.setattr(r, "_watch", lambda *a, **kw: None)
+        with pytest.raises(rmod.RunnerError):
+            await r.start(7, 1, ["GPU-x"], sb, ["true"], "/w", {}, "")
+        monkeypatch.setattr(rmod.asyncio, "sleep", no_sleep)
+        await asyncio.gather(*r._reapers)
+        name2 = await r.start(7, 1, ["GPU-x"], sb, ["true"], "/w", {}, "")
+        return r, name2
+
+    r, name2 = asyncio.run(go())
+    rms = [a[3] for a in calls if a[:3] == ("docker", "rm", "-f")]
+    assert rms[:2] == ["gct-j7", "gct-j7"]                 # removed at once, and again once Docker created it
+    assert name2 == "gct-j7-r2" and "gct-j7-r2" not in rms  # the retry has its own name and is left alone
+    assert r.boot_wait(7) >= 0 and r.boot_wait(7) == 0.0    # reported once

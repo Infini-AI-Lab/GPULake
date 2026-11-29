@@ -145,7 +145,10 @@ class Backends:
         return self.local.following(job_id) or any(r.following(job_id) for r in self.remotes)
 
     def boot_wait(self, job_id) -> float:
-        return sum(r.boot_wait.pop(job_id, 0.0) for r in self.remotes)
+        """Seconds of the job's start that were the infrastructure's: a rented machine's boot, or a local job's
+        snapshot + `docker run` (minutes on a busy Docker host). The coordinator moves the lease's clock by it."""
+        local = self.local.boot_wait(job_id) if hasattr(self.local, "boot_wait") else 0.0
+        return local + sum(r.boot_wait.pop(job_id, 0.0) for r in self.remotes)
 
     async def shutdown(self):
         for r in self.remotes:

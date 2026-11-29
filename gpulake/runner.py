@@ -148,6 +148,11 @@ class DockerRunner:
         self._followers: dict[int, asyncio.subprocess.Process] = {}
         self._cid_lease: dict[str, int | None] = {}  # container id -> our lease id (None: not one of our jobs)
         self.snapshot_s: dict[int, float] = {}         # job id -> seconds its sandbox snapshot took
+        # job id -> seconds start() took (snapshot + `docker run`), until the coordinator reads it (boot_wait). On a
+        # busy Docker host `docker run` can take minutes; that time is the host's, not the job's.
+        self.launch_s: dict[int, float] = {}
+        self._attempts: dict[int, int] = {}            # job id -> start() calls so far (each gets its own name)
+        self._reapers: set[asyncio.Task] = set()
 
     # ------------------------------------------------------------- GPU process attribution
     async def attribute(self, pids: list[int]) -> dict[int, int | None]:
@@ -250,7 +255,11 @@ class DockerRunner:
                     pretaken: bool = False) -> str:
         """pretaken: the snapshot was taken at submit time (presnapshot); if it is gone (e.g. pruned across
         a restart), a fresh one is taken now."""
-        name = f"{self.instance}-j{job_id}"
+        t_enter = time.monotonic()
+        # every attempt has its own name: a container a timed-out attempt leaves behind (see _reap_late) must not
+        # collide with, or be mistaken for, a later attempt of the same job
+        n = self._attempts[job_id] = self._attempts.get(job_id, 0) + 1
+        name = f"{self.instance}-j{job_id}" + ("" if n == 1 else f"-r{n}")
         image = sb.image
         if snapshot:
             pre = self.snapshot_image(job_id)
@@ -280,21 +289,46 @@ class DockerRunner:
         args += sb.sec_args
         args += list(self.cfg.get("extra_args") or [])
         args += ["--entrypoint", argv[0], image, *argv[1:]]
-        rc, out, err = await sh(*args, timeout=120)
+        start_timeout = float(self.cfg.get("start_timeout", 120))
+        rc, out, err = await sh(*args, timeout=start_timeout)
         try:
             os.unlink(env_path)
         except OSError:
             pass
         if rc != 0:
-            await sh("docker", "rm", "-f", name)
+            # a timed-out `docker run` may still create (and start) the container: remove it, however slow Docker is
+            await sh("docker", "rm", "-f", name, timeout=max(60.0, start_timeout))
+            if rc == -1:
+                # the daemon can finish creating the container after the client gave up and after that `rm`
+                # (seen on a busy host: a `Created` container left behind for hours): keep trying for a while
+                t = asyncio.create_task(self._reap_late(name))
+                self._reapers.add(t)
+                t.add_done_callback(self._reapers.discard)
             if snapshot:
                 await self._drop_snapshot(job_id)
             msg = err.strip() or out.strip() or f"docker run failed ({rc})"
             if any(x in msg.lower() for x in GPU_START_ERRORS):   # the GPU, not the job: try other GPUs
                 raise GpuFault(gpu_uuids, msg)
             raise RunnerError(msg)
+        self.launch_s[job_id] = time.monotonic() - t_enter
+        log.info("J%s: container %s (%s) from %s, sandbox %s%s", job_id, name, out.strip()[:12], image, sb.id[:12],
+                 f"; start took {self.launch_s[job_id]:.0f}s" if self.launch_s[job_id] >= 30 else "")
         self._watch(job_id, name, fresh=True)
         return name
+
+    async def _reap_late(self, name: str, delays=(30, 60, 120, 300, 600)):
+        """Remove a failed attempt's container if Docker creates it late (the name is this attempt's alone)."""
+        for d in delays:
+            await asyncio.sleep(d)
+            rc, out, _ = await sh("docker", "rm", "-f", name, timeout=120)
+            if rc == 0 and out.strip():
+                log.warning("removed %s: created by Docker after its `docker run` had timed out", name)
+                return
+
+    def boot_wait(self, job_id: int) -> float:
+        """Seconds the job's start took (snapshot + `docker run`); read once. The coordinator moves the lease's
+        clock by it, so a slow Docker daemon does not eat the lease or its GPU-hour charge."""
+        return self.launch_s.pop(job_id, 0.0)
 
     def _watch(self, job_id: int, name: str, fresh: bool):
         self._tasks[job_id] = asyncio.create_task(self._wait(job_id, name, fresh))
@@ -352,8 +386,20 @@ class DockerRunner:
         """Deliver sig to the job's main process (docker-init forwards it to the command)."""
         await sh("docker", "kill", "--signal", sig, name)
 
-    async def stop(self, name: str):
-        await sh("docker", "stop", "-t", str(self.stop_timeout), name, timeout=self.stop_timeout + 30)
+    async def stop(self, name: str, attempts: int = 5):
+        """Stop a job container, and make sure it is stopped: on a slow Docker daemon `docker stop` can time out
+        with the container still running, which would keep its GPUs held (the job never exits). Then kill it,
+        retrying with longer timeouts until Docker reports it not running."""
+        rc, _, err = await sh("docker", "stop", "-t", str(self.stop_timeout), name, timeout=self.stop_timeout + 30)
+        for i in range(attempts):
+            rc, out, err = await sh("docker", "inspect", "-f", "{{.State.Running}}", name, timeout=60 * (i + 1))
+            if rc == 0 and out.strip() == "false" or rc != 0 and "no such" in err.lower():
+                return
+            log.warning("stop %s: still running after `docker stop` (%s); killing (attempt %d)", name,
+                        err.strip()[:120] or out.strip(), i + 1)
+            await sh("docker", "kill", name, timeout=60 * (i + 1))
+            await asyncio.sleep(5 * (i + 1))
+        log.error("stop %s: still running after %d kill attempts", name, attempts)
 
     async def list_job_containers(self) -> dict[int, tuple[str, bool]]:
         rc, out, _ = await sh("docker", "ps", "-a", "--filter", "label=gpulake.job",
@@ -391,6 +437,12 @@ class FakeRunner:
         self.started: list[dict] = []         # every start() call
         self.fail_start: str | None = None    # tests: make start() fail with this message
         self.fail_once = False                 # tests: ... only the next start
+        self.start_gate: asyncio.Event | None = None   # tests: start() waits for it (a slow `docker run`)
+        self.start_wait_s = 0.0                # tests: what boot_wait() reports for each start
+        self.launch_s: dict[int, float] = {}
+
+    def boot_wait(self, job_id):
+        return self.launch_s.pop(job_id, 0.0)
 
     async def inspect(self, ref):
         return self.sandboxes.get(ref)
@@ -417,6 +469,10 @@ class FakeRunner:
         name = f"{JOB_PREFIX}{job_id}"
         self.started.append({"job": job_id, "lease": lease_id, "gpus": list(gpu_uuids), "argv": argv, "cwd": cwd,
                              "env": env, "user": user, "snapshot": snapshot, "pretaken": pretaken})
+        if self.start_gate is not None:
+            await self.start_gate.wait()
+        if self.start_wait_s:
+            self.launch_s[job_id] = self.start_wait_s
         if self.fail_start:
             msg = self.fail_start
             if self.fail_once:

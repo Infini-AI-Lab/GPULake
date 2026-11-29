@@ -57,6 +57,7 @@ DEFAULTS: dict = {
         # Per job: `gpurun --snapshot/--no-snapshot`, gpu_run(snapshot=...).
         "snapshot": False,
         "snapshot_timeout": 1200,  # seconds allowed for one snapshot commit
+        "start_timeout": 120,  # seconds allowed for one job's `docker run -d` (raise it on a slow Docker daemon)
         # a submitted job whose machine was lost (preempted, unreachable, gone) is rerun on other GPUs this many
         # times; its view says so (attempts, retry_reason). 0: it ends as `lost`.
         "retry_lost": 2,

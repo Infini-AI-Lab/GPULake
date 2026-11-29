@@ -103,6 +103,26 @@ async def test_user_budget_spans_agents():
     assert d["state"] == "denied" and d["reason"].startswith("user budget")
 
 
+async def test_user_budget_exempt_agents():
+    """A shared pool for a user's coding agents that its graders (*.verify) neither draw on nor are refused by."""
+    c, clock, *_ = make({"policy": {"users": {"alice": {"budgets": [{"gpu_hours": 1, "window": "48h"}],
+                                                        "exempt_agents": ["*.verify"]}}}})
+    l1 = c.request(P("t1"), 1, 0.5, "")
+    assert l1["state"] == "granted"
+    v = c.request(P("t1.verify"), 1, 2, "")          # bigger than the whole pool: not checked against it
+    assert v["state"] == "granted"
+    clock.advance(0.5 * H)
+    c.release(P("t1"), l1["lease_id"])
+    c.release(P("t1.verify"), v["lease_id"])         # 1 GPU-h of grading: not charged to the pool
+    user = [b for b in c.budgets(P("t2")) if b["scope"] == "user"]
+    assert user[0]["used_gpu_hours"] == pytest.approx(0.5, abs=1e-3) and "shared" in user[0]["note"]
+    assert not [b for b in c.budgets(P("t2.verify")) if b["scope"] == "user"]
+    assert c.request(P("t2"), 1, 0.5, "")["state"] == "granted"      # 0.5 + 0.5 = the whole pool
+    d = c.request(P("t3"), 1, 0.1, "")
+    assert d["state"] == "denied" and d["reason"].startswith("user budget")
+    assert c.request(P("t3.verify"), 1, 0.5, "")["state"] in ("granted", "queued")
+
+
 async def test_max_pending_and_concurrency():
     c, *_ = make({"pool": {"initial": [0]}})
     assert c.request(P("a1"), 1, 1, "")["state"] == "granted"
@@ -898,3 +918,33 @@ def test_gpu_info_gives_compile_targets_without_a_gpu():
                           "torch_cuda_arch_list": "9.0"}]
     assert v["cuda_driver"] == "12.8" and "-arch=sm_90" in v["hint"] and "-arch=native" in v["hint"]
     assert c.status(SB())["gpu_models"] == v["gpus"]
+
+
+async def test_a_slow_container_start_does_not_eat_the_lease():
+    """lovelace, 2026-11-26: with other users' image builds running, `docker run` took up to 9 minutes. The lease
+    clock ran from the grant, so a 3-minute job's lease expired as its container came up (killed at once), and the
+    start time was charged to the agent's GPU budget. While a lease's job is starting, the lease neither expires
+    nor is reclaimed, and its clock starts when the job runs."""
+    c, clock, inv, runner = make()
+    p = _sbx(c, runner)
+    runner.start_gate = asyncio.Event()
+    runner.start_wait_s = 400.0
+    v = await c.submit(p, 1, 0.05, ["python", "bench.py"])      # a 3-minute lease
+    await _settle()
+    jid = int(v["job_id"][1:])
+    lid = c.store.job(jid)["lease_id"]
+    t_grant = c.store.lease(lid)["granted"]
+    clock.advance(400)                                          # `docker run` hangs past the lease's end + grace
+    await c.tick()
+    assert c.store.lease(lid)["state"] == "granted" and c.store.job(jid)["state"] == "starting"
+    runner.start_gate.set()
+    await _settle()
+    l = c.store.lease(lid)
+    assert c.store.job(jid)["state"] == "running"
+    assert l["granted"] == pytest.approx(t_grant + 400) and l["expires"] - l["granted"] == pytest.approx(0.05 * H)
+    clock.advance(120)
+    await c.tick()
+    assert c.store.lease(lid)["state"] == "granted"            # 2 of its 3 minutes used: still running
+    runner.finish(jid, 0)
+    l = c.store.lease(lid)
+    assert l["ended"] - l["granted"] == pytest.approx(120)     # charged only while the job ran

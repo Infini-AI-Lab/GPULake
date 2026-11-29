@@ -110,10 +110,20 @@ class Policy:
                 d = deep_merge(d, over)
         return Limits.from_dict(d)
 
-    def user_limits(self, user: str) -> Limits:
+    def _user_cfg(self, user: str) -> dict:
         users = self.cfg.get("users") or {}
-        d = deep_merge(users.get("default") or {}, users.get(user) or {})
-        return Limits.from_dict(d)
+        return deep_merge(users.get("default") or {}, users.get(user) or {})
+
+    def user_exempt(self, user: str, agent: str) -> bool:
+        """Agents matching the user's `exempt_agents` patterns (e.g. "*.verify": graders) are outside the user's
+        limits: their requests are not checked against them and their leases do not count toward them."""
+        return any(fnmatch.fnmatchcase(agent, p) for p in self._user_cfg(user).get("exempt_agents") or [])
+
+    def user_limits(self, user: str, agent: str | None = None) -> Limits:
+        """The user's limits (shared by all its agents); none for an agent exempt from them."""
+        if agent is not None and self.user_exempt(user, agent):
+            return Limits()
+        return Limits.from_dict(self._user_cfg(user))
 
     @property
     def max_window(self) -> float:
@@ -165,13 +175,15 @@ class Policy:
             out.append({"scope": scope, "budget": b.label(), "used_gpu_hours": round(used, 3),
                         "reserved_gpu_hours": round(res, 3),
                         "available_gpu_hours": round(max(0.0, b.gpu_hours - used - res), 3)})
+            if scope == "user":
+                out[-1]["note"] = "shared by all agents of this user: their GPU use counts here too"
         return out
 
     # ------------------------------------------------------------------ admission
     def admit(self, user, agent, gpus: int, hours: float, pool_capacity: int,
               agent_leases, user_leases, now: float) -> Decision:
         """agent_leases / user_leases: open leases + leases that overlap the longest window."""
-        al, ul = self.agent_limits(user, agent), self.user_limits(user)
+        al, ul = self.agent_limits(user, agent), self.user_limits(user, agent)
         notes = []
         if gpus < 1:
             return Decision(False, reason="gpus must be >= 1")
@@ -216,7 +228,7 @@ class Policy:
 
     def check_extend(self, lease, extra_hours: float, agent_leases, user_leases,
                      queued_waiting: int, now: float) -> Decision:
-        al, ul = self.agent_limits(lease["user"], lease["agent"]), self.user_limits(lease["user"])
+        al, ul = self.agent_limits(lease["user"], lease["agent"]), self.user_limits(lease["user"], lease["agent"])
         if extra_hours <= 0:
             return Decision(False, reason="hours must be > 0")
         if al.max_extensions is not None and lease["extensions"] >= al.max_extensions:

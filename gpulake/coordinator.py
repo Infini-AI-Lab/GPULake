@@ -118,6 +118,7 @@ class Coordinator:
         self._missing: set[str] = set()            # local GPUs the driver no longer shows
         self._regranting: set[int] = set()          # leases being moved off a lost machine
         self._bad_until: dict[str, float] = {}      # local GPU -> not scheduled before (it failed to start a job)
+        self._launching: dict[int, int] = {}         # job -> its lease, while the runner is starting it
         self.gpu_fault_cooldown = parse_duration(cfg["runner"].get("gpu_fault_cooldown", "10m"))
         if hasattr(runner, "set_on_lost"):
             runner.set_on_lost(self._on_machine_lost)
@@ -348,6 +349,12 @@ class Coordinator:
             return self.store.leases(where, user, since)
         return self.store.leases(where + " AND agent=?", user, since, agent)
 
+    def _user_leases(self, user, agent):
+        """The user's leases that count toward its user-level limits ([] for an agent exempt from them)."""
+        if self.policy.user_exempt(user, agent):
+            return []
+        return [l for l in self._scope_leases(user) if not self.policy.user_exempt(user, l["agent"])]
+
     def own_lease(self, p: Principal, lid) -> dict:
         l = self.store.lease(parse_id(lid, "L"))
         if not l or l["user"] != p.user or l["agent"] != p.agent:
@@ -370,7 +377,7 @@ class Coordinator:
 
     def _admit(self, p: Principal, gpus: int, hours: float):
         d = self.policy.admit(p.user, p.agent, int(gpus), as_hours(hours), self.capacity(),
-                              self._scope_leases(p.user, p.agent), self._scope_leases(p.user), self.clock())
+                              self._scope_leases(p.user, p.agent), self._user_leases(p.user, p.agent), self.clock())
         denial = None if d.ok else {"state": "denied", "reason": d.reason, "retry_at": iso(d.retry_at),
                                     "notes": d.notes, "retryable": d.retryable, "budgets": self.budgets(p)}
         if denial and d.retryable and ("held or queued" in d.reason or "queued request" in d.reason):
@@ -666,7 +673,7 @@ class Coordinator:
         now = self.clock()
         waiting = len(self.store.leases("state='queued' AND gpus<=?", self.capacity()))
         d = self.policy.check_extend(l, float(hours), self._scope_leases(p.user, p.agent),
-                                     self._scope_leases(p.user), waiting, now)
+                                     self._user_leases(p.user, p.agent), waiting, now)
         if not d.ok:
             v = self.lease_view(l)
             v.update(extended=False, reason=d.reason, retry_at=iso(d.retry_at))
@@ -875,6 +882,8 @@ class Coordinator:
             aj = l.get("autorun_job")
             if aj and hasattr(self.runner, "booting_since") and self.runner.booting_since(aj) is not None:
                 continue   # its machine is still starting: that time is not the job's (the clock moves on start)
+            if l["id"] in self._launching.values():
+                continue   # one of its jobs is being started (snapshot, `docker run`): the clock moves when it runs
             if now >= l["expires"] + self.policy.expiry_grace:
                 self.end_lease(l, "expired", "lease time (plus grace) ran out")
             elif now - (l["last_active"] or l["granted"]) >= limit:
@@ -1173,8 +1182,12 @@ class Coordinator:
             kw = {"pretaken": True} if pretaken else {}
             if sync:
                 kw["sync"] = list(sync)
-            name = await self.runner.start(jid, l["id"], l["gpu_uuids"], sb, argv, cwd, env, user,
-                                           snapshot=snapshot, **kw)
+            self._launching[jid] = l["id"]
+            try:
+                name = await self.runner.start(jid, l["id"], l["gpu_uuids"], sb, argv, cwd, env, user,
+                                               snapshot=snapshot, **kw)
+            finally:
+                self._launching.pop(jid, None)
         except MachineUnavailable as e:
             if isinstance(e, GpuFault):   # a local GPU in a bad state: not scheduled for a while
                 for u in e.gpu_uuids:
@@ -1193,12 +1206,20 @@ class Coordinator:
                                   error=str(e)[-2000:])
             return False
         wait = self.runner.boot_wait(jid) if hasattr(self.runner, "boot_wait") else 0.0
-        if wait > 1:   # the lease clock (and its charge) starts when its machine is up, not at the grant
+        if wait > 1:
+            # the lease clock (and its charge) starts when its job can run, not at the grant: a rented machine's boot,
+            # or a local `docker run` that a busy Docker host held up for minutes, is not the agent's time
             cur = self.store.lease(l["id"])
             if cur["granted"] is not None and not self.store.jobs("lease_id=? AND id<>? AND started IS NOT NULL",
                                                                    l["id"], jid):
                 self.store.update_lease(l["id"], granted=cur["granted"] + wait, expires=cur["expires"] + wait)
-                log.info("L%d: clock starts %.0fs later (its machine was starting)", l["id"], wait)
+                log.info("L%d: clock starts %.0fs later (J%d's machine or container was starting)", l["id"], wait,
+                         jid)
+            elif cur["expires"] is not None:
+                # a later job on the lease: its time was used, but the job still gets the time asked for
+                self.store.update_lease(l["id"], expires=cur["expires"] + wait)
+                log.info("L%d: expiry moved %.0fs later (J%d's container took that long to start)", l["id"], wait,
+                         jid)
         j0 = self.store.job(jid)
         t_run = self.clock()
         setup = max(0.0, t_run - j0["started"]) if j0 and j0["started"] is not None else None
@@ -1668,9 +1689,9 @@ class Coordinator:
 
     def budgets(self, p: Principal) -> list[dict]:
         now = self.clock()
-        al, ul = self.policy.agent_limits(p.user, p.agent), self.policy.user_limits(p.user)
+        al, ul = self.policy.agent_limits(p.user, p.agent), self.policy.user_limits(p.user, p.agent)
         return (self.policy.budget_report("agent", al.budgets, self._scope_leases(p.user, p.agent), now)
-                + self.policy.budget_report("user", ul.budgets, self._scope_leases(p.user), now))
+                + self.policy.budget_report("user", ul.budgets, self._user_leases(p.user, p.agent), now))
 
     def pool_summary(self) -> dict:
         now = self.clock()

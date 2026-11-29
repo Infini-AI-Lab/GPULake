@@ -153,7 +153,11 @@ runs:
 each GPU it could get is doing (held by a lease until when, busy with another user's work outside the
 coordinator, settling, a backend not renting). A job starting on a rented machine says it is booting (and
 that its clock starts once it is up) or copying the working directory. `run_s` is the job's own time; boot and
-copy are `setup_s`. Built from mining 26 real agent trials (303 GPU jobs): queued agents polled up to 23 times
+copy are `setup_s`. A local job's start (its snapshot and `docker run`) is not charged either: while a lease's job
+is starting the lease neither expires nor is reclaimed, and its clock (and GPU-hour charge) starts when the job
+runs. On a shared host whose Docker daemon stalled behind other users' image builds, 43 of 112 jobs started more
+than 30 s after their grant (up to 9 minutes) and 8 leases ran out before their job ran; that time was 2.1 of 7.3
+GPU-h charged. Built from mining 26 real agent trials (303 GPU jobs): queued agents polled up to 23 times
 for a job blocked by another user's processes, with nothing telling them why.
 
 `experiments/timeshare/` measures the effect with emulated and real agents sharing one GPU.
