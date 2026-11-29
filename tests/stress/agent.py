@@ -161,8 +161,8 @@ def batch_scn():
 def rpc(method, params, i=[0]):
     i[0] += 1
     b = json.dumps({"jsonrpc": "2.0", "id": i[0], "method": method, "params": params}).encode()
-    req = urllib.request.Request(os.environ["GPU_COORD_URL"] + "/mcp", data=b, method="POST", headers={
-        "Authorization": "Bearer " + os.environ["GPU_COORD_TOKEN"], "Content-Type": "application/json",
+    req = urllib.request.Request(os.environ["GPULAKE_URL"] + "/mcp", data=b, method="POST", headers={
+        "Authorization": "Bearer " + os.environ["GPULAKE_TOKEN"], "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream"})
     return json.load(urllib.request.urlopen(req, timeout=330))
 

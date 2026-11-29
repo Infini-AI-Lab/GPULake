@@ -1,7 +1,7 @@
 # Stress test results (2026-11-09)
 
-Deployed: `gpucoord` systemd user service with pool GPUs 4 and 5 (H200 NVL) on the shared 8-GPU host,
-config `~/.gpucoord.yaml`, lingering enabled. Harness: `tests/stress/stress.py`.
+Deployed: `gpulake` systemd user service with pool GPUs 4 and 5 (H200 NVL) on the shared 8-GPU host,
+config `~/.gpulake.yaml`, lingering enabled. Harness: `tests/stress/stress.py`.
 
 | Run | Target | Jobs | Scale | Agent scenarios | Violations | Ledger overlaps | Leaks |
 |---|---|---|---|---|---|---|---|
@@ -45,9 +45,9 @@ run (the monitor saw it in 447 of its samples), and the coordinator correctly di
    - A refused connection never reached the server, so it is retried for every call.
    - Calls that are safe to repeat (GET, release, stop) ride out a restart of up to about 30 s.
 4. **Two coordinators on one host removed each other's job containers.**
-   - Cause: both used the name `gpucoord-j<N>`, and `reconcile()` adopts or removes every job container
+   - Cause: both used the name `gpulake-j<N>`, and `reconcile()` adopts or removes every job container
      it finds.
    - Fix: added `server.instance`; containers are named `<instance>-j<N>` and labelled
-     `gpucoord.instance`.
+     `gpulake.instance`.
 5. **The user journal is not readable on this host**, so the unit now writes to
-   `~/.gpucoord/daemon.log`.
+   `~/.gpulake/daemon.log`.

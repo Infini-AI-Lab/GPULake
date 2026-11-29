@@ -1,5 +1,5 @@
 """Emulated coding agent: alternates CPU work (thinking, editing, compiling) with GPU work (benchmarks, tests),
-using gpucoord through `gpurun` exactly as a real agent in a sandbox would. Runs inside the agent's sandbox.
+using gpulake through `gpurun` exactly as a real agent in a sandbox would. Runs inside the agent's sandbox.
 
     python3 agent_emu.py POLICY /work/workload.json
 

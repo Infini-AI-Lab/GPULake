@@ -1,11 +1,11 @@
-"""Real coding agents on different GPU problems, all sharing ONE GPU through gpucoord (Harbor 0.25).
+"""Real coding agents on different GPU problems, all sharing ONE GPU through gpulake (Harbor 0.25).
 
     python3 experiments/timeshare/harbor_demo.py --gpu 4 --out DIR \
         --claude-tasks cuda-topk-indices,cuda-radix-partition,... --codex-tasks cuda-linear-recurrence,...
 
-Starts its own coordinator (instance gpucoord-demo, port 17076) whose pool is just --gpu, then runs one Harbor
+Starts its own coordinator (instance gpulake-demo, port 17076) whose pool is just --gpu, then runs one Harbor
 job per agent type concurrently (Claude Code on --claude-tasks, Codex on --codex-tasks), every trial at once.
-Agents get gpucoord's sharing playbook (instruction files + skill) and the gpu_* MCP tools; their sandboxes have
+Agents get gpulake's sharing playbook (instruction files + skill) and the gpu_* MCP tools; their sandboxes have
 no GPU, so every GPU step goes through the coordinator. Afterwards: `python3 analyze_harbor.py DIR`.
 
 Logins: the host's Claude Code OAuth token and Codex auth.json are passed to the trials (see
@@ -21,7 +21,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BIN = os.path.join(ROOT, ".venv", "bin")
-INSTANCE, PORT = "gpucoord-demo", 17076
+INSTANCE, PORT = "gpulake-demo", 17076
 MLE_DIRS = [os.path.expanduser(f"~/MLE-Bench/mle_tasks/{g}") for g in
             ("kernel-generation", "training-speedrun", "system-integration", "compilation", "mle-training")] \
     + [os.path.expanduser("~/MLE-Bench/gpu_tasks")]
@@ -35,7 +35,7 @@ MODELS = {"claude-code": "anthropic/claude-sonnet-5-5", "codex": "openai/gpt-6.1
 def coord_config(out, gpus, agent_gpu_hours=100, max_lease_hours=2, port=PORT, backends=None, agent_backends=None):
     # a second launcher at the same time needs its own port, admin socket and instance (job container names)
     suffix = "" if port == PORT else f"-{port}"
-    sock = os.path.expanduser(f"~/.gpucoord/demo{suffix}.sock")
+    sock = os.path.expanduser(f"~/.gpulake/demo{suffix}.sock")
     cfg = {
         "server": {"listen": [f"127.0.0.1:{port}", f"10.100.0.1:{port}"], "public_url": f"http://10.100.0.1:{port}",
                    "admin_socket": sock, "db": os.path.join(out, "coord.db"), "log_dir": os.path.join(out, "logs"),
@@ -50,7 +50,7 @@ def coord_config(out, gpus, agent_gpu_hours=100, max_lease_hours=2, port=PORT, b
                    "agents": {"*/*.verify": {"max_hours_per_lease": 2, "budgets": [{"gpu_hours": 100, "window": "8h"}]}},
                    "users": {"default": {"max_concurrent_gpus": 64, "budgets": [{"gpu_hours": 100, "window": "8h"}]}}},
     }
-    if backends:   # rented GPUs (gpucoord.remote): every backend's slots join the pool after the local GPUs
+    if backends:   # rented GPUs (gpulake.remote): every backend's slots join the pool after the local GPUs
         cfg["backends"] = backends
         cfg["pool"]["initial"] += [f"{name}:{i}" for name, b in backends.items() for i in range(int(b.get("slots", 1)))]
     if not gpus:   # no local GPUs: don't even look (NVML), every GPU is rented; graders go there too (--sync)
@@ -84,15 +84,15 @@ def job_config(out, cfg, agent, tasks, a, key=None):
         "job_name": f"demo-{key}", "jobs_dir": os.path.join(out, "jobs"), "n_attempts": a.attempts,
         "n_concurrent_trials": len(tasks) * a.attempts,
         "environment": {
-            "import_path": "gpucoord_harbor:GpucoordDockerEnvironment", "delete": True,
+            "import_path": "gpulake_harbor:GpulakeDockerEnvironment", "delete": True,
             # no-firewall.yaml drops the iptables firewall of MLE-Bench task images; demo-tasks use Harbor's own
             # egress policy (task.toml network_mode), which stays on
             "extra_docker_compose": [os.path.join(HERE, "no-firewall.yaml")]
             if a.no_firewall and any(d in MLE_DIRS for d in by_dir) else [],
             **({"override_cpus": a.cpus} if a.cpus else {}),
-            "kwargs": dict({"gpucoord_config": cfg, "gpucoord_user": "demo", "gpucoord_agent_clis": True,
-                            "gpucoord_snapshot": True, "gpucoord_verifier_wait_s": 14400,
-                            "gpucoord_verifier_hours": 1.5}, **playbook_kwargs(a))},
+            "kwargs": dict({"gpulake_config": cfg, "gpulake_user": "demo", "gpulake_agent_clis": True,
+                            "gpulake_snapshot": True, "gpulake_verifier_wait_s": 14400,
+                            "gpulake_verifier_hours": 1.5}, **playbook_kwargs(a))},
         "agents": [{**agent_ref(agent, a), "model_name": MODELS[agent],
                     "override_timeout_sec": a.agent_timeout or None,
                     "mcp_servers": [] if agent == "oracle" else
@@ -104,7 +104,7 @@ def job_config(out, cfg, agent, tasks, a, key=None):
     return path
 
 
-KEEP_GOING = {"claude-code": "gpucoord_harbor.agents:KeepGoingClaudeCode", "codex": "gpucoord_harbor.agents:KeepGoingCodex"}
+KEEP_GOING = {"claude-code": "gpulake_harbor.agents:KeepGoingClaudeCode", "codex": "gpulake_harbor.agents:KeepGoingCodex"}
 
 
 def agent_ref(agent, a):
@@ -126,8 +126,8 @@ def playbook_kwargs(a):
     if a.playbook == "share":
         return {}
     d = os.path.join(HERE, "playbooks", a.playbook)
-    return {"gpucoord_skill_dir": d,
-            "gpucoord_instruction_files": {t: os.path.join(d, f) for t, f in INSTRUCTION_TARGETS.items()}}
+    return {"gpulake_skill_dir": d,
+            "gpulake_instruction_files": {t: os.path.join(d, f) for t, f in INSTRUCTION_TARGETS.items()}}
 
 
 def login_env(llm=True):
@@ -201,7 +201,7 @@ def main():
         time.sleep(0.2)
     t0 = time.time()
     env = login_env(llm=any(not ag.startswith("oracle") for ag in jobs))
-    procs = {ag: subprocess.Popen([a.harbor, "run", "-c", path, "-y", "--plugin", "gpucoord_harbor:GpucoordPlugin"],
+    procs = {ag: subprocess.Popen([a.harbor, "run", "-c", path, "-y", "--plugin", "gpulake_harbor:GpulakePlugin"],
                                   env=env, cwd=out, stdout=open(os.path.join(out, f"harbor-{ag}.log"), "w"),
                                   stderr=subprocess.STDOUT)
              for ag, path in jobs.items()}
@@ -215,8 +215,8 @@ def main():
     daemon.terminate()
     daemon.wait(15)
     print(f"done in {t1 - t0:.0f}s, harbor exit codes {rcs}")
-    # which agent held the GPU when: OUT/timeline.html (also: python -m gpucoord.timeline OUT/coord.db ...)
-    tl = subprocess.run([sys.executable, "-m", "gpucoord.timeline", os.path.join(out, "coord.db"),
+    # which agent held the GPU when: OUT/timeline.html (also: python -m gpulake.timeline OUT/coord.db ...)
+    tl = subprocess.run([sys.executable, "-m", "gpulake.timeline", os.path.join(out, "coord.db"),
                          "-o", os.path.join(out, "timeline.html"), "--harbor-jobs", os.path.join(out, "jobs"),
                          "--title", f"GPU sharing: {', '.join(dict.fromkeys(k.split('--')[0] for k in jobs))} on GPU{'s' if len(a.gpu) > 1 else ''} {', '.join(map(str, a.gpu)) or '(none local: rented only)'}"],
                         cwd=ROOT, capture_output=True, text=True)

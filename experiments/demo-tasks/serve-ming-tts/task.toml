@@ -10,14 +10,14 @@ artifacts = [
 ]
 
 [task]
-name = "gpucoord-demo/serve-ming-tts"
+name = "gpulake-demo/serve-ming-tts"
 description = "Build the fastest OpenAI-style /v1/audio/speech server for inclusionAI/Ming-3.0-tts-0.5B on one H200 (no serving frameworks, no internet). Reward = sentences/s speedup over Ming's reference pipeline, gated by Whisper WER, speaker similarity and duration on 50 held-out sentences; outputs and code are audited by hand."
-keywords = ["gpucoord", "tts-serving", "throughput", "ming", "gpu"]
+keywords = ["gpulake", "tts-serving", "throughput", "ming", "gpu"]
 
 [metadata]
 difficulty = "hard"
 category = "tts-serving"
-tags = ["gpucoord-demo", "tts-serving", "throughput"]
+tags = ["gpulake-demo", "tts-serving", "throughput"]
 
 [verifier]
 # start (<= 10 min) + held-out + throughput (<= 30 min each, far less in practice) + Whisper/CAM++ scoring
@@ -26,7 +26,7 @@ network_mode = "no-network"
 
 [agent]
 timeout_sec = 18000.0
-# The agent reaches its LLM API and nothing else (gpucoord's environment adds the coordinator).
+# The agent reaches its LLM API and nothing else (gpulake's environment adds the coordinator).
 network_mode = "allowlist"
 allowed_hosts = ["api.anthropic.com", "api.openai.com", "chatgpt.com", "auth.openai.com"]
 
@@ -34,6 +34,6 @@ allowed_hosts = ["api.anthropic.com", "api.openai.com", "chatgpt.com", "auth.ope
 build_timeout_sec = 3600.0
 cpus = 16
 memory_mb = 98304
-# The verifier leases one GPU; the agent leases GPUs from gpucoord (its budget: 30 GPU-minutes).
+# The verifier leases one GPU; the agent leases GPUs from gpulake (its budget: 30 GPU-minutes).
 gpus = 1
 network_mode = "no-network"

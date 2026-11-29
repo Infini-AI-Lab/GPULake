@@ -1,4 +1,9 @@
-# gpucoord — GPU coordinator for sandboxed coding agents
+# gpulake — one GPU pool for sandboxed coding agents: local GPUs, your servers and rented GPUs behind one lease API
+
+gpulake does two things: it **coordinates** GPU access among many agents (leases, queue, budgets, hard
+limits), and it **unifies GPU backends**, so a lease is the same whether its GPU is on this host, on another
+server over SSH, or rented on RunPod, Vast.ai, Modal or Daytona. Its daemon is the *coordinator*
+(`gpu-coordinatord`); agents use `gpurun`, admins `gpuctl`.
 
 Agents run in Docker sandboxes **without GPUs**. They ask the coordinator for
 `N GPUs × T hours`; when a lease is granted, their GPU commands run in a **job
@@ -27,9 +32,9 @@ container** next to the sandbox that has exactly the leased GPUs:
 
 ```bash
 uv venv .venv && uv pip install -e '.[test]'
-cp examples/config.yaml ~/.gpucoord.yaml      # set pool.initial to the GPUs agents may use
-.venv/bin/gpu-coordinatord -c ~/.gpucoord.yaml
-.venv/bin/gpuctl -c ~/.gpucoord.yaml status
+cp examples/config.yaml ~/.gpulake.yaml      # set pool.initial to the GPUs agents may use
+.venv/bin/gpu-coordinatord -c ~/.gpulake.yaml
+.venv/bin/gpuctl -c ~/.gpulake.yaml status
 ```
 
 ### No GPUs of your own (a laptop, a CPU server)
@@ -44,15 +49,15 @@ server: {local_gpus: false}
 pool:
   initial: ["modal:0", "runpod:0", "vast:0"]      # every GPU is rented when a lease is granted
 backends:
-  modal:  {provider: modal, token_file: ~/.gpucoord/modal, gpu_type: [L4, L40S], slots: 1,
+  modal:  {provider: modal, token_file: ~/.gpulake/modal, gpu_type: [L4, L40S], slots: 1,
            image: nvidia/cuda:12.8.1-devel-ubuntu24.04, spend_limit_usd: 5}
-  runpod: {provider: runpod, api_key_file: ~/.gpucoord/runpod_key, gpu_type: "NVIDIA GeForce RTX 4090", slots: 1,
+  runpod: {provider: runpod, api_key_file: ~/.gpulake/runpod_key, gpu_type: "NVIDIA GeForce RTX 4090", slots: 1,
            image: nvidia/cuda:12.8.1-devel-ubuntu24.04, spend_limit_usd: 5}
 ```
 
 What changes for agents: every job runs on a rented machine, with its working directory copied there and
 back (`--sync DIR` for another directory); `gpurun gpus` says the server has no GPUs of its own and
-`--backend local` is refused with that reason. A Harbor grader (`gpucoord_verifier_backend: auto`) then
+`--backend local` is refused with that reason. A Harbor grader (`gpulake_verifier_backend: auto`) then
 also runs on a rented GPU, with `/tests` copied up and `/logs/verifier` (its reward) copied back.
 Validated: the coordinator in a container without NVIDIA devices or NVML (Modal T4 jobs through `gpurun`),
 and real agents with `harbor_demo.py --gpu none` (experiments/timeshare/RESULTS.md, E7).
@@ -60,20 +65,20 @@ and real agents with `harbor_demo.py --gpu none` (experiments/timeshare/RESULTS.
 ### Deploy as a service (systemd user unit)
 
 ```bash
-cp examples/config.yaml ~/.gpucoord.yaml                  # pool.initial: [4, 5]
-cp examples/gpucoord.service ~/.config/systemd/user/
-systemctl --user daemon-reload && systemctl --user enable --now gpucoord
+cp examples/config.yaml ~/.gpulake.yaml                  # pool.initial: [4, 5]
+cp examples/gpulake.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now gpulake
 loginctl enable-linger $USER                             # keep it running after logout
-tail -f ~/.gpucoord/daemon.log                            # the user journal may not be readable here
-gpuctl -c ~/.gpucoord.yaml status
+tail -f ~/.gpulake/daemon.log                            # the user journal may not be readable here
+gpuctl -c ~/.gpulake.yaml status
 ```
 
 * The unit restarts the daemon if it crashes.
-* Leases and jobs live in SQLite (`~/.gpucoord/gpucoord.db`). Running job containers are
+* Leases and jobs live in SQLite (`~/.gpulake/gpulake.db`). Running job containers are
   re-attached after a restart or crash.
 * More than one coordinator can share a Docker host. Give each its own `server.instance`,
   port, admin socket and database. Job containers are named `<instance>-j<N>` and labelled
-  `gpucoord.instance=<instance>`, so one coordinator never adopts or removes another's jobs.
+  `gpulake.instance=<instance>`, so one coordinator never adopts or removes another's jobs.
 
 Launch a sandbox (see `examples/launch_sandbox.sh`):
 
@@ -83,8 +88,8 @@ docker run -d $(gpuctl docker-args --user alice --agent agent-17 --container age
 ```
 
 `docker-args` creates a token bound to that container name and prints
-`--name …  --env-file ~/.gpucoord/env/<user>--<agent>.env  -v …/client/gpurun:/usr/local/bin/gpurun:ro`.
-The env file sets `GPU_COORD_URL` and `GPU_COORD_TOKEN`. Give each sandbox its own agent name.
+`--name …  --env-file ~/.gpulake/env/<user>--<agent>.env  -v …/client/gpurun:/usr/local/bin/gpurun:ro`.
+The env file sets `GPULAKE_URL` and `GPULAKE_TOKEN`. Give each sandbox its own agent name.
 Sandboxes on any user-defined bridge network can reach the host at the docker0 IP
 (`10.100.0.1` on this host). A sandbox with `--network none` cannot reach the coordinator.
 
@@ -94,15 +99,15 @@ Sandboxes on any user-defined bridge network can reach the host at the docker0 I
   and jobs work, the rules, recipes, and what to do for each error.
 - **[`integrations/`](integrations/README.md):** a shared Agent Skill, `CLAUDE.md` / `AGENTS.md`
   blocks, MCP and harness configs, an in-sandbox installer, and `launch_agent.py`, which runs Claude
-  Code or Codex in a gpucoord sandbox:
+  Code or Codex in a gpulake sandbox:
   ```bash
   integrations/launch_agent.py --agent claude --name alice-t7 --workspace ~/work/t7 --image IMG --prompt "..."
   ```
 - **[`integrations/harbor/`](integrations/harbor/README.md):** Harbor evaluation jobs. Set
-  `environment.import_path: gpucoord_harbor:GpucoordDockerEnvironment`. Each trial then runs in a GPU-less
-  sandbox with its own gpucoord identity and the harness files above. The verifier leases the task's
+  `environment.import_path: gpulake_harbor:GpulakeDockerEnvironment`. Each trial then runs in a GPU-less
+  sandbox with its own gpulake identity and the harness files above. The verifier leases the task's
   `gpus = N` for the tests. Leases, job containers and tokens are cleaned up at trial end, and per-trial
-  GPU-hours go to `gpucoord_usage.json`.
+  GPU-hours go to `gpulake_usage.json`.
 
 ## Agent interface
 
@@ -170,12 +175,12 @@ for a job blocked by another user's processes, with nothing telling them why.
 * The job inherits the client's environment, current directory and uid.
   `CUDA_VISIBLE_DEVICES` is dropped, so the job's GPUs are numbered 0..N-1.
 
-**MCP** at `$GPU_COORD_URL/mcp`, with `Authorization: Bearer $GPU_COORD_TOKEN`.
+**MCP** at `$GPULAKE_URL/mcp`, with `Authorization: Bearer $GPULAKE_TOKEN`.
 Tools: `gpu_request`, `gpu_wait`, `gpu_extend`, `gpu_release`, `gpu_status`, `gpu_info`,
 `gpu_run`, `gpu_submit`, `gpu_logs` and `gpu_stop`. The server's MCP `instructions` explain the workflow to the agent.
 
 ```bash
-claude mcp add --transport http gpu "$GPU_COORD_URL/mcp" --header "Authorization: Bearer $GPU_COORD_TOKEN"
+claude mcp add --transport http gpu "$GPULAKE_URL/mcp" --header "Authorization: Bearer $GPULAKE_TOKEN"
 ```
 
 Responses are written for agents. A denial carries a `reason`, and a `retry_at`
@@ -226,7 +231,7 @@ lease nears expiry, `warnings` say so.
   (someone working outside the coordinator) is skipped. It becomes allocatable again
   after `settle` idle seconds.
 * **Foreign use on a leased GPU:** each tick, every process on a granted lease's GPUs is attributed via
-  NVML (pid) → `/proc/<pid>/cgroup` (container) → the job container's `gpucoord.lease` label.
+  NVML (pid) → `/proc/<pid>/cgroup` (container) → the job container's `gpulake.lease` label.
   * **Who counts as foreign:** anything that isn't one of the lease's own job containers, such as another
     user's host process or another container.
   * **What happens:** the coordinator never touches the foreign process. It:
@@ -253,7 +258,7 @@ lease nears expiry, `warnings` say so.
   * Cost: one commit per job, about 1–2 s for small changes, longer after large installs; the time is
     recorded as `snapshot_s` in the job view.
   * Precedence: per job `gpurun --snapshot/--no-snapshot` or `gpu_run(snapshot=…)` > the caller's or the
-    sandbox's `GPU_COORD_SNAPSHOT` > `runner.snapshot` (default false).
+    sandbox's `GPULAKE_SNAPSHOT` > `runner.snapshot` (default false).
 * **Idle reclaim:** a granted lease with no running jobs and no GPU activity of **its own** for
   `idle_reclaim` (15 min) is ended; while another agent's queued request could use its GPUs, after
   `idle_reclaim_contended` (5 min), and the lease's warnings say so. Another user's process on its GPUs
@@ -273,7 +278,7 @@ lease nears expiry, `warnings` say so.
   * **One running sandbox per agent name.** A token for a name already used by another
     *running* sandbox is refused, with 409 at creation or 403 on first use. Tokens of
     sandboxes that are gone are revoked, so the name can be reused.
-  * `gpuctl docker-args` writes the token to a mode-600 env file (`~/.gpucoord/env/`) and
+  * `gpuctl docker-args` writes the token to a mode-600 env file (`~/.gpulake/env/`) and
     passes `--env-file`, so the token never appears on a command line, where other host users
     could see it in `ps`. `gpuctl token revoke` deletes that file.
   * **GPU handoff:** a GPU from an ended lease isn't granted again until every job container
@@ -288,14 +293,14 @@ lease nears expiry, `warnings` say so.
 ## GPU backends: local GPUs, your other servers (SSH), RunPod, Vast.ai, Modal, Daytona
 
 Every pool GPU belongs to a backend, and the coordinator talks to all of them through one interface
-(`gpucoord/backends.py`): an inventory of GPUs, and a runner that starts, follows, signals and stops jobs.
+(`gpulake/backends.py`): an inventory of GPUs, and a runner that starts, follows, signals and stops jobs.
 
 * **local** (always): this host's GPUs. A job runs in a container next to the agent's sandbox, sharing its
   volumes and localhost (above).
-* **remote** (`backends:` in the config, `gpucoord/remote.py`): machines rented on demand. A backend has
+* **remote** (`backends:` in the config, `gpulake/remote.py`): machines rented on demand. A backend has
   `slots` pool GPUs, named `<backend>:0`, `<backend>:1`, ...; add them to the pool like local GPUs.
   Providers: `runpod` and `vast` (machines reached over SSH), `modal` and `daytona` (sandbox platforms driven
-  through their Python SDKs: `pip install 'gpucoord[modal]'` / `'gpucoord[daytona]'`; no SSH), `ssh` (GPU
+  through their Python SDKs: `pip install 'gpulake[modal]'` / `'gpulake[daytona]'`; no SSH), `ssh` (GPU
   servers you own or may use, reached over SSH: below), and `docker` (a container on this host stands in for the
   rented machine: the whole remote path, for free, for tests and demos).
 
@@ -305,19 +310,19 @@ pool:
 backends:
   runpod:
     provider: runpod
-    api_key_file: ~/.gpucoord/runpod_key      # or RUNPOD_API_KEY
+    api_key_file: ~/.gpulake/runpod_key      # or RUNPOD_API_KEY
     gpu_type: "NVIDIA H100 80GB HBM3"         # RunPod gpuTypeIds (a list tries several); Vast: gpu_name
     slots: 2                                  # at most this many GPUs rented at once
     image: runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04
     keep_warm: 10m                            # a released machine waits this long for its agent's next lease
     spend_limit_usd: 20                       # no new machines once the estimated spend reaches this
     sync_max_mb: 2048                         # largest working directory a job may copy
-  # vast:   {provider: vast, api_key_file: ~/.gpucoord/vast_key, gpu_type: "RTX 3090", slots: 1,
+  # vast:   {provider: vast, api_key_file: ~/.gpulake/vast_key, gpu_type: "RTX 3090", slots: 1,
   #          image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-runtime, max_price_per_hour: 3,
   #          min_reliability: 0.97, min_inet_down_mbps: 200}   # picks the cheapest offer that qualifies
-  # modal:  {provider: modal, token_file: ~/.gpucoord/modal, gpu_type: [L4, A10G, T4], create_wait: 2m,
+  # modal:  {provider: modal, token_file: ~/.gpulake/modal, gpu_type: [L4, A10G, T4], create_wait: 2m,
   #          slots: 1, image: nvidia/cuda:12.8.1-devel-ubuntu24.04}
-  # daytona: {provider: daytona, api_key_file: ~/.gpucoord/daytona, gpu_type: RTX-4090, usd_per_hour: 0.6,
+  # daytona: {provider: daytona, api_key_file: ~/.gpulake/daytona, gpu_type: RTX-4090, usd_per_hour: 0.6,
   #          slots: 1, image: nvidia/cuda:12.8.1-devel-ubuntu24.04}
   # sim:    {provider: docker, gpus: [3], image: my-cuda-image, slots: 1}
   # lovelace: {provider: ssh, host: lovelace.example.edu, user: me, gpus: [4, 5, 6, 7],
@@ -352,7 +357,7 @@ e.g. a lab server you can `ssh` into, that has Docker with the NVIDIA runtime:
     file and a workspace venv) started in 4.3 s, copying 2.7 s; after a package upgrade 3.9 s; nothing changed:
     1.0 s.
 * Images: used if the server has them; otherwise copied from this host (`docker save | ssh docker load`), else
-  pulled there, so no registry is needed. Sandbox images copied there are tagged `gpucoord-cache:<id>`; the
+  pulled there, so no registry is needed. Sandbox images copied there are tagged `gpulake-cache:<id>`; the
   `image_cache` (3) used last are kept, older ones removed unless a container uses them.
 * **Shared servers**: every 10 s (`observe_every`) one SSH call reads all of the server's GPUs (memory,
   utilization, processes) and which container each process runs in. A GPU someone else uses is busy, exactly
@@ -363,7 +368,7 @@ e.g. a lab server you can `ssh` into, that has Docker with the NVIDIA runtime:
   machines; `pass_env` lists names to send anyway).
 * Validated live on a shared 10x L40 server: container ready in 3 s, a 1-GPU and a 2-GPU lease, another user's
   process on a pool GPU making a 2-GPU request wait until it left (`tests/test_backends.py`, opt-in with
-  `GPUCOORD_TEST_SSH_HOST=user@host GPUCOORD_TEST_SSH_GPUS=6,7`).
+  `GPULAKE_TEST_SSH_HOST=user@host GPULAKE_TEST_SSH_GPUS=6,7`).
 
 Modal and Daytona notes:
 
@@ -455,7 +460,7 @@ How a lease on remote GPUs works:
     sandboxes were left behind. 
 * **Logins never leave the sandbox with its filesystem.** `--snapshot` copies and saved environments leave out
   where agents and tools keep credentials, whatever the config: `~/.claude`, `~/.claude.json`, `~/.codex`,
-  `~/.config/gpucoord`, `~/.gpucoord.yaml`, `~/.ssh`, `~/.netrc`, `~/.git-credentials`, `~/.docker`, `~/.aws`,
+  `~/.config/gpulake`, `~/.gpulake.yaml`, `~/.ssh`, `~/.netrc`, `~/.git-credentials`, `~/.docker`, `~/.aws`,
   `~/.azure`, `~/.config/gcloud`, `~/.config/gh`, `~/.huggingface`, `~/.cache/huggingface/token`, `~/.kaggle`,
   `~/.npmrc`, `~/.pypirc` (for root and every user in `/home`). `snapshot_exclude` adds patterns; package caches
   (`~/.cache/pip`, apt lists) and Docker's per-container files are left out too.
@@ -464,7 +469,7 @@ How a lease on remote GPUs works:
   a machine can always be given back.
   ```yaml
   image: sandbox
-  registry: {repo: ghcr.io/me/gpucoord-sandbox, pull_username: me, pull_password_file: ~/.gpucoord/registry_pull}
+  registry: {repo: ghcr.io/me/gpulake-sandbox, pull_username: me, pull_password_file: ~/.gpulake/registry_pull}
   ```
 * Agents may be limited to some backends (`policy.agents.<pattern>.backends: [runpod, vast]`), e.g. to keep
   graders local. `gpurun gpus` lists only the GPUs the asking agent may use; give a backend `gpu_name`,
@@ -522,16 +527,16 @@ lease kept a GPU from everyone else while none of its jobs ran.
 
 ```bash
 .venv/bin/pytest tests/test_core.py                         # scheduler/policy/enforcement, fake clock
-GPUCOORD_IT=1 GPUCOORD_IT_GPUS=4,5 .venv/bin/pytest -s tests/test_integration.py   # real Docker + GPUs
+GPULAKE_IT=1 GPULAKE_IT_GPUS=4,5 .venv/bin/pytest -s tests/test_integration.py   # real Docker + GPUs
 .venv/bin/pytest tests/test_integrations.py                 # Claude Code / Codex templates + installer
-GPUCOORD_HARBOR_PYTHON=/path/to/harbor/.venv/bin/python [GPUCOORD_HARBOR_E2E=1] \
+GPULAKE_HARBOR_PYTHON=/path/to/harbor/.venv/bin/python [GPULAKE_HARBOR_E2E=1] \
     .venv/bin/pytest tests/test_harbor.py                   # Harbor environment (+ oracle job end to end)
 ```
 
 ### Stress test against a running service
 
 ```bash
-.venv/bin/python tests/stress/stress.py -c ~/.gpucoord.yaml --out /some/dir \
+.venv/bin/python tests/stress/stress.py -c ~/.gpulake.yaml --out /some/dir \
     --sandboxes 16 --networks 4 --duration 900 --load-agents 100 --load-iters 30 [--light] [--no-faults]
 ```
 

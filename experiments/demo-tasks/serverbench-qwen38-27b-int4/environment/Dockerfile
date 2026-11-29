@@ -1,4 +1,4 @@
-# serverbench-qwen38-27b-int4: ServerBench's qwen3_8_27b_int4_standard task on 1x H200, run through gpucoord.
+# serverbench-qwen38-27b-int4: ServerBench's qwen3_8_27b_int4_standard task on 1x H200, run through gpulake.
 # The packages, the AgentX pin, the checkpoint and the corpus are ServerBench's (serverbench/environments/
 # evolve-agent{,-int4}, serverbench/artifacts/agentx/aiperf-pin.json); this sandbox has no GPU and no internet.
 FROM nvidia/cuda:12.8.1-devel-ubuntu24.04

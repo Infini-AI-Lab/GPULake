@@ -7,7 +7,7 @@ ServerBench (github.com/Infini-AI-Lab/Server-Bench), the harness resumes the sam
 sandbox, with a continuation message that states the time left, until less than `min_left_s` remains.
 
     agents:
-      - import_path: gpucoord_harbor.agents:KeepGoingClaudeCode   # or gpucoord_harbor.agents:KeepGoingCodex
+      - import_path: gpulake_harbor.agents:KeepGoingClaudeCode   # or gpulake_harbor.agents:KeepGoingCodex
         model_name: anthropic/claude-sonnet-5-5
         kwargs: {budget_s: 18000, min_left_s: 1200}
 

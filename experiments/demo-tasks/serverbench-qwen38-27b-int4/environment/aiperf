@@ -1,7 +1,7 @@
 #!/bin/sh
 # `aiperf` on PATH: the pinned AgentX in /opt/agentx/venv (ServerBench's /opt/agentx/bin/aiperf), plus one thing:
 # AgentX memory-maps its replay dataset (6-7 GB per run) under TMPDIR. A GPU job's /tmp is the container's disk, so
-# put it in /dev/shm (RAM; 32 GB in gpucoord job containers) when that has room. AGENTX_TMPDIR overrides.
+# put it in /dev/shm (RAM; 32 GB in gpulake job containers) when that has room. AGENTX_TMPDIR overrides.
 if [ -n "$AGENTX_TMPDIR" ]; then
   mkdir -p "$AGENTX_TMPDIR" && export TMPDIR="$AGENTX_TMPDIR"
 elif [ "$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2{print $4}')" -gt 12000000 ] 2>/dev/null; then

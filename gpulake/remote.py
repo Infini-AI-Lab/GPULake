@@ -41,9 +41,9 @@ from .config import parse_duration
 from .inventory import GpuInfo
 from .runner import DROP_ENV, MachineUnavailable, RunnerError, Sandbox, sh
 
-log = logging.getLogger("gpucoord.remote")
+log = logging.getLogger("gpulake.remote")
 
-WORK = "/gpucoord"   # job scripts, logs and exit codes on a machine
+WORK = "/gpulake"   # job scripts, logs and exit codes on a machine
 # Environment the sandbox has that would break the machine's own toolchain.
 REMOTE_DROP_ENV = DROP_ENV | {"PATH", "LD_LIBRARY_PATH", "HOME", "CUDA_HOME", "CUDA_PATH", "VIRTUAL_ENV",
                               "CONDA_PREFIX", "PYTHONHOME", "NVIDIA_DRIVER_CAPABILITIES", "LIBRARY_PATH"}
@@ -65,7 +65,7 @@ IMAGE_ENV = ("if [ -r /proc/1/environ ]; then tr '\\0' '\\n' < /proc/1/environ |
              "  case \"$kv\" in PATH=*|LD_LIBRARY_PATH=*|LIBRARY_PATH=*|CUDA_HOME=*|CUDA_PATH=*|CUDA_VERSION=*|"
              "NVIDIA_*|CONDA_*|VIRTUAL_ENV=*|PYTHONPATH=*|LANG=*|LC_ALL=*) printf 'export %s\\n' \"$(printf %s \"$kv\" | "
              "sed \"s/=\\(.*\\)/='\\1'/\")\";; esac\n"
-             "done > /tmp/.gpucoord-image-env; . /tmp/.gpucoord-image-env; fi\n"
+             "done > /tmp/.gpulake-image-env; . /tmp/.gpulake-image-env; fi\n"
              "export PATH=\"$PATH:/usr/local/cuda/bin:/usr/local/nvidia/bin\"\n")
 
 
@@ -208,7 +208,7 @@ class RunPod(_Http):
 
     async def _registry_auth(self, user, password) -> str:
         """RunPod pulls private images with a stored credential: create it once (named after its content)."""
-        name = "gpucoord-" + hashlib.sha256(f"{user}:{password}".encode()).hexdigest()[:12]
+        name = "gpulake-" + hashlib.sha256(f"{user}:{password}".encode()).hexdigest()[:12]
         _, d = await self.req("GET", f"{self.API}/containerregistryauth")
         for a in d or []:
             if a.get("name") == name:
@@ -368,11 +368,11 @@ class DockerMachines:
 
     async def _used(self, prefix):
         rc, out, _ = await sh("docker", "ps", "-a", "--filter", f"name={prefix}", "--format",
-                              '{{.Label "gpucoord.machine.gpus"}}')
+                              '{{.Label "gpulake.machine.gpus"}}')
         return {g for line in out.split() for g in line.split(",") if g}
 
     async def create(self, name, gpus, image, pubkey, pull_auth=None):
-        args = ["docker", "run", "-d", "--init", "--name", name, "--label", "gpucoord.machine=1",
+        args = ["docker", "run", "-d", "--init", "--name", name, "--label", "gpulake.machine=1",
                 "--shm-size", str(self.cfg.get("shm_size", "8g"))]
         if self.free_gpus:
             used = await self._used(name.rsplit("-", 1)[0])
@@ -384,7 +384,7 @@ class DockerMachines:
             pick = [g for g in self.free_gpus if g not in used][:gpus]
             if len(pick) < gpus:
                 raise RunnerError(f"no free local GPU for a {gpus}-GPU machine")
-            args += ["--gpus", f'"device={",".join(pick)}"', "--label", f"gpucoord.machine.gpus={','.join(pick)}"]
+            args += ["--gpus", f'"device={",".join(pick)}"', "--label", f"gpulake.machine.gpus={','.join(pick)}"]
         rc, out, err = await sh(*args, "--entrypoint", "sleep", image, "infinity", timeout=300)
         if rc != 0:
             raise RunnerError(f"docker run failed: {err.strip() or out.strip()}")
@@ -402,7 +402,7 @@ class DockerMachines:
         return DockerExec(mid, user="0")
 
     async def snapshot(self, mid, tag, ttl=None):
-        ref = f"gpucoord-env:{tag}"
+        ref = f"gpulake-env:{tag}"
         rc, _, err = await sh("docker", "commit", "--pause=false", mid, ref, timeout=1800)
         if rc != 0:
             raise RunnerError(f"docker commit failed: {err.strip()[-200:]}")
@@ -429,7 +429,7 @@ class SshHostConn:
         self.user = cfg.get("user") or ""
         self.port = cfg.get("port")
         self.key = os.path.expanduser(cfg["ssh_key"]) if cfg.get("ssh_key") else ""
-        cm = os.path.join(state_dir or os.path.expanduser("~/.gpucoord"), "ssh")
+        cm = os.path.join(state_dir or os.path.expanduser("~/.gpulake"), "ssh")
         os.makedirs(cm, mode=0o700, exist_ok=True)
         self.opts = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
                      "-o", "ServerAliveCountMax=4", "-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR",
@@ -484,7 +484,7 @@ nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,n
 while IFS=, read -r u pid mem; do pid=$(echo $pid); c=$(grep -oE '(docker-|/docker/)[0-9a-f]{64}' /proc/$pid/cgroup 2>/dev/null |
   grep -oE '[0-9a-f]{64}' | head -1); [ -r /proc/$pid ] || c='?'; echo "$u,$pid,$mem,${c:--}"; done
 echo '#ours'
-docker ps --no-trunc --filter label=gpucoord.machine=1 --filter name=%s --format '{{.ID}} {{.Names}}'
+docker ps --no-trunc --filter label=gpulake.machine=1 --filter name=%s --format '{{.ID}} {{.Names}}'
 """
 
 
@@ -519,7 +519,7 @@ class SshHost:
     async def _host(self, cmd, timeout=120, stdin_file=None):
         return await self.conn.run(cmd, timeout=timeout, stdin_file=stdin_file)
 
-    CACHE_REPO = "gpucoord-cache"   # sandbox images copied here (by id) are tagged gpucoord-cache:<id>, newest kept
+    CACHE_REPO = "gpulake-cache"   # sandbox images copied here (by id) are tagged gpulake-cache:<id>, newest kept
 
     async def _ensure_image(self, image: str, pull_auth):
         await self._get_image(image, pull_auth)
@@ -581,8 +581,8 @@ class SshHost:
             raise RunnerError(f"no free GPU: {self.conn.target} GPU {busy} in use by someone else")
         await self._ensure_image(image, pull_auth)
         dev = ",".join(map(str, phys))
-        args = ["docker", "run", "-d", "--init", "--name", name, "--label", "gpucoord.machine=1",
-                "--label", f"gpucoord.machine.gpus={dev}", "--gpus", f'"device={dev}"',   # quoted: "4,5" is one value
+        args = ["docker", "run", "-d", "--init", "--name", name, "--label", "gpulake.machine=1",
+                "--label", f"gpulake.machine.gpus={dev}", "--gpus", f'"device={dev}"',   # quoted: "4,5" is one value
                 "--shm-size", str(self.cfg.get("shm_size", "16g")), *map(str, self.cfg.get("docker_args") or []),
                 "--entrypoint", "sleep", image, "infinity"]
         await self._host(f"docker rm -f {shlex.quote(name)} >/dev/null 2>&1", timeout=60)   # a leftover of a crash
@@ -606,7 +606,7 @@ class SshHost:
 
     async def snapshot(self, mid, tag, ttl=None):
         """The machine container's filesystem as an image on the server (a later machine starts from it)."""
-        ref = f"gpucoord-env:{tag}"
+        ref = f"gpulake-env:{tag}"
         rc, out, err = await self._host(f"docker commit --pause=false {shlex.quote(mid)} {ref}", timeout=1800)
         if rc != 0:
             raise RunnerError(f"docker commit on {self.conn.target} failed: {(err or out).strip()[-200:]}")
@@ -737,7 +737,7 @@ class DaytonaTransport(Transport):
     async def run(self, cmd, stdin=None, stdin_file=None, stdout_file=None, timeout=120):
         import secrets as _s
         tag = _s.token_hex(6)
-        fin, fout = f"/tmp/.gpucoord-in-{tag}", f"/tmp/.gpucoord-out-{tag}"
+        fin, fout = f"/tmp/.gpulake-in-{tag}", f"/tmp/.gpulake-out-{tag}"
         try:
             if stdin_file is not None or stdin is not None:
                 await self.sb.fs.upload_file(stdin_file if stdin_file else
@@ -771,7 +771,7 @@ class Modal:
     def __init__(self, cfg):
         import re as _re
         self.cfg = cfg
-        text = open(os.path.expanduser(cfg.get("token_file", "~/.gpucoord/modal"))).read()
+        text = open(os.path.expanduser(cfg.get("token_file", "~/.gpulake/modal"))).read()
         tid, ts = _re.search(r"--token-id\s+(\S+)", text), _re.search(r"--token-secret\s+(\S+)", text)
         parts = text.split()
         self.tid, self.ts = (tid.group(1), ts.group(1)) if tid and ts else (parts[0], parts[1])
@@ -783,7 +783,7 @@ class Modal:
         async with self._lock:
             if self._client is None:
                 self._client = await modal.Client.from_credentials.aio(self.tid, self.ts)
-                self._app = await modal.App.lookup.aio(self.cfg.get("app", "gpucoord"), create_if_missing=True,
+                self._app = await modal.App.lookup.aio(self.cfg.get("app", "gpulake"), create_if_missing=True,
                                                        client=self._client)
         return modal, self._client, self._app
 
@@ -820,7 +820,7 @@ class Modal:
                 sb = await asyncio.wait_for(modal.Sandbox.create.aio(
                     "sleep", "infinity", app=app, image=img, gpu=str(t) + (f":{gpus}" if gpus > 1 else ""),
                     client=client, timeout=int(parse_duration(self.cfg.get("max_lifetime", "24h"))),
-                    tags={"gpucoord": name}, **kw), wait)
+                    tags={"gpulake": name}, **kw), wait)
             except asyncio.TimeoutError:
                 tried.append(str(t))
                 log.info("%s: no %s free on Modal within %.0fs", self.cfg.get("_name", "modal"), t, wait)
@@ -863,7 +863,7 @@ class Modal:
         modal, client, app = await self._c()
         out = []
         async for sb in modal.Sandbox.list.aio(app_id=app.app_id, client=client):
-            if str((await sb.get_tags.aio()).get("gpucoord", "")).startswith(prefix):
+            if str((await sb.get_tags.aio()).get("gpulake", "")).startswith(prefix):
                 out.append(sb.object_id)
         return out
 
@@ -874,7 +874,7 @@ class Daytona:
 
     def __init__(self, cfg):
         self.cfg = cfg
-        self.key = open(os.path.expanduser(cfg.get("api_key_file", "~/.gpucoord/daytona"))).read().strip()
+        self.key = open(os.path.expanduser(cfg.get("api_key_file", "~/.gpulake/daytona"))).read().strip()
         self._c = None
 
     async def client(self):
@@ -889,7 +889,7 @@ class Daytona:
             raise RunnerError("Daytona pulls private images through registries configured in its dashboard; "
                               "pull credentials are not passed per sandbox")
         # GPU sandboxes must be ephemeral (deleted when stopped); no auto-stop: the backend gives it back itself
-        common = dict(labels={"gpucoord": name}, os_user=self.cfg.get("os_user", "root"), auto_stop_interval=0,
+        common = dict(labels={"gpulake": name}, os_user=self.cfg.get("os_user", "root"), auto_stop_interval=0,
                       auto_delete_interval=0, ephemeral=True)
         if image.startswith(self.SNAP):   # a sandbox's filesystem saved earlier (snapshot()), with its resources
             params = d.CreateSandboxFromSnapshotParams(snapshot=image[len(self.SNAP):], **common)
@@ -947,7 +947,7 @@ class Daytona:
         async for sb in c.list():
             st = str(getattr(sb.state, "value", sb.state)).lower()
             if st not in ("destroyed", "destroying") and \
-                    str((getattr(sb, "labels", None) or {}).get("gpucoord", "")).startswith(prefix):
+                    str((getattr(sb, "labels", None) or {}).get("gpulake", "")).startswith(prefix):
                 out.append(sb.id)
         return out
 
@@ -963,10 +963,10 @@ SSH_LAYER = r'''
 FROM {base}
 USER root
 RUN set -e; if ! command -v sshd >/dev/null 2>&1 && ! [ -x /usr/sbin/sshd ]; then \
-      command -v apt-get >/dev/null || {{ echo "gpucoord: no sshd and no apt-get in this image" >&2; exit 1; }}; \
+      command -v apt-get >/dev/null || {{ echo "gpulake: no sshd and no apt-get in this image" >&2; exit 1; }}; \
       . /etc/os-release; added=""; \
       if ! ls /etc/apt/sources.list.d/* >/dev/null 2>&1 && ! [ -s /etc/apt/sources.list ]; then \
-        mkdir -p /etc/apt/sources.list.d; added=/etc/apt/sources.list.d/gpucoord-tmp.list; \
+        mkdir -p /etc/apt/sources.list.d; added=/etc/apt/sources.list.d/gpulake-tmp.list; \
         if [ "$ID" = ubuntu ]; then for s in "" -updates -security; do \
           echo "deb http://archive.ubuntu.com/ubuntu $VERSION_CODENAME$s main universe" >> $added; done; \
         else echo "deb http://deb.debian.org/debian $VERSION_CODENAME main" > $added; fi; fi; \
@@ -1005,11 +1005,11 @@ class Registry:
     """Where sandbox images go so rented machines can run them (backend option `image: sandbox`).
 
     registry:
-      repo: ghcr.io/me/gpucoord-sandbox      # images are pushed as <repo>:<image id prefix>
+      repo: ghcr.io/me/gpulake-sandbox      # images are pushed as <repo>:<image id prefix>
       push_username: me                       # optional: else this host's own docker login is used
-      push_password_file: ~/.gpucoord/registry_push
+      push_password_file: ~/.gpulake/registry_push
       pull_username: me                       # what the provider uses to pull (a read-only token)
-      pull_password_file: ~/.gpucoord/registry_pull
+      pull_password_file: ~/.gpulake/registry_pull
     """
 
     def __init__(self, cfg: dict, state_dir: str, name: str):
@@ -1050,7 +1050,7 @@ class Registry:
                 if p.returncode != 0:
                     raise RunnerError(f"registry login to {self.host} failed: {err.decode(errors='replace').strip()}")
             rc, user, _ = await sh("docker", "image", "inspect", "-f", "{{.Config.User}}", image_id)
-            base = f"gpucoord-sandbox-base:{image_id.split(':')[-1][:16]}"   # (FROM needs a name, not an id)
+            base = f"gpulake-sandbox-base:{image_id.split(':')[-1][:16]}"   # (FROM needs a name, not an id)
             rc, _, err = await sh("docker", "tag", image_id, base)
             if rc != 0:
                 raise RunnerError(f"docker tag {image_id[:19]} failed: {err.strip()}")
@@ -1087,7 +1087,7 @@ SNAPSHOT_EXCLUDE = ["proc", "sys", "dev", "run/secrets", "etc/hosts", "etc/hostn
 # Where agents and tools keep logins (the agent's Claude / Codex tokens, the coordinator token, cloud and git
 # credentials, SSH keys): never copied to a machine or baked into an image, whatever the config says.
 SECRET_PATHS = [f"{h}/{p}" for h in ("root", "home/*") for p in (
-    ".claude", ".claude.json", ".codex", ".config/gpucoord", ".gpucoord.yaml", ".ssh", ".netrc", ".git-credentials",
+    ".claude", ".claude.json", ".codex", ".config/gpulake", ".gpulake.yaml", ".ssh", ".netrc", ".git-credentials",
     ".docker", ".aws", ".azure", ".config/gcloud", ".config/gh", ".huggingface", ".cache/huggingface/token",
     ".kaggle", ".npmrc", ".pypirc")]
 _SIG = "%y %m %s %T@ %C@ "   # type, mode, size, mtime, ctime: an entry changed if any of these did
@@ -1322,7 +1322,7 @@ class PodBackend:
             if shutil.which("ssh-keygen") is None:
                 raise SystemExit(f"backend {self.name!r}: machines are reached over SSH, but ssh-keygen is not "
                                  f"installed here (install openssh-client, or set ssh_key to an ed25519 key file)")
-            os.system(f"ssh-keygen -q -t ed25519 -N '' -C gpucoord-{self.name} -f {shlex.quote(key)}")
+            os.system(f"ssh-keygen -q -t ed25519 -N '' -C gpulake-{self.name} -f {shlex.quote(key)}")
         self.pubkey = open(key + ".pub").read().strip()
         return key
 
@@ -2070,11 +2070,11 @@ class PodBackend:
             with open(os.path.join(d, "del"), "wb") as f:
                 f.write("\0".join(p for p, sig in now.items() if sig == "D").encode())
             rc, user, _ = await sh("docker", "image", "inspect", "-f", "{{.Config.User}}", sb.image)
-            base = f"gpucoord-env-base:{os.path.basename(d)}"   # (FROM needs a name, not an id)
+            base = f"gpulake-env-base:{os.path.basename(d)}"   # (FROM needs a name, not an id)
             await sh("docker", "tag", sb.image, base)
             with open(os.path.join(d, "Dockerfile"), "w") as f:
-                f.write(f"FROM {base}\nUSER root\nADD env.tar /\nCOPY del /tmp/.gpucoord-del\n"
-                        f"RUN cd / && xargs -0 rm -rf -- < /tmp/.gpucoord-del; rm -f /tmp/.gpucoord-del\n"
+                f.write(f"FROM {base}\nUSER root\nADD env.tar /\nCOPY del /tmp/.gpulake-del\n"
+                        f"RUN cd / && xargs -0 rm -rf -- < /tmp/.gpulake-del; rm -f /tmp/.gpulake-del\n"
                         f"USER {user.strip() or 'root'}\n")
             rc, out, err = await sh("docker", "build", "-q", d, timeout=3600)
             await sh("docker", "rmi", base)   # only the name
@@ -2318,7 +2318,7 @@ class PodBackend:
             if rc != 0 or size > self.sync_max:
                 self._trees.pop((m.id, d), None)   # the machine's copy differs from the sandbox's: send it whole
                 with open(self.log_path(job_id), "a") as f:
-                    f.write(f"\n[gpucoord] files the job wrote were NOT copied back to the sandbox: "
+                    f.write(f"\n[gpulake] files the job wrote were NOT copied back to the sandbox: "
                             f"{'%d MiB, over the limit' % (size >> 20) if rc == 0 else err.strip()[-200:]}\n")
                 return
             cmd = ["docker", "exec", "-i"] + (["-u", rj.user] if rj.user else []) + \

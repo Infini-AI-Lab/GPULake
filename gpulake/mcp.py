@@ -197,7 +197,7 @@ async def handle_rpc(c: Coordinator, p: Principal, msg: dict) -> dict | None:
         return {"jsonrpc": "2.0", "id": id_, "result": {
             "protocolVersion": want if want in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "gpucoord", "version": "0.1.0"},
+            "serverInfo": {"name": "gpulake", "version": "0.1.0"},
             "instructions": INSTRUCTIONS}}
     if method == "ping":
         return {"jsonrpc": "2.0", "id": id_, "result": {}}

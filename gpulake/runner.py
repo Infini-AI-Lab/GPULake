@@ -36,10 +36,10 @@ def container_of_pid(pid: int) -> str | None:
         return None
     return m.group(1) if m else None
 
-log = logging.getLogger("gpucoord.runner")
+log = logging.getLogger("gpulake.runner")
 
-JOB_PREFIX = "gpucoord-j"
-DROP_ENV = {"GPU_COORD_TOKEN", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "HOSTNAME", "PWD",
+JOB_PREFIX = "gpulake-j"
+DROP_ENV = {"GPULAKE_TOKEN", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "HOSTNAME", "PWD",
             "OLDPWD", "SHLVL", "_", "TERM", "SSH_AUTH_SOCK", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"}
 
 
@@ -132,7 +132,7 @@ def _sandbox_from_inspect(c: dict) -> Sandbox:
 
 
 class DockerRunner:
-    def __init__(self, rcfg: dict, log_dir: str, on_exit, instance: str = "gpucoord"):
+    def __init__(self, rcfg: dict, log_dir: str, on_exit, instance: str = "gpulake"):
         from .config import parse_duration
         # Several coordinators may share a Docker host: job containers are named and labelled per
         # instance so one never adopts or removes another's jobs.
@@ -157,8 +157,8 @@ class DockerRunner:
         unknown = sorted({c for c in cids.values() if c and c != GONE and c not in self._cid_lease})
         if unknown:
             rc, out, _ = await sh("docker", "inspect", "--type", "container", "-f",
-                                  '{{.Id}} {{index .Config.Labels "gpucoord.instance"}} '
-                                  '{{index .Config.Labels "gpucoord.lease"}}', *unknown)
+                                  '{{.Id}} {{index .Config.Labels "gpulake.instance"}} '
+                                  '{{index .Config.Labels "gpulake.lease"}}', *unknown)
             for line in out.splitlines():
                 parts = line.split()
                 if len(parts) == 3 and parts[1] == self.instance and parts[2].isdigit():
@@ -197,7 +197,7 @@ class DockerRunner:
             rc, out, _ = await sh("docker", "inspect", "--type", "container", *ids)
             if rc == 0:
                 for c in json.loads(out):
-                    if ((c.get("Config") or {}).get("Labels") or {}).get("gpucoord.job"):
+                    if ((c.get("Config") or {}).get("Labels") or {}).get("gpulake.job"):
                         continue
                     sb = _sandbox_from_inspect(c)
                     for a in sb.ips:
@@ -221,8 +221,8 @@ class DockerRunner:
         img = self.snapshot_image(job_id)
         t0 = time.monotonic()
         rc, out, err = await sh("docker", "commit", "--pause=false",
-                                "--change", f"LABEL gpucoord.snapshot={self.instance}",
-                                "--change", f"LABEL gpucoord.snapshot.job={job_id}",
+                                "--change", f"LABEL gpulake.snapshot={self.instance}",
+                                "--change", f"LABEL gpulake.snapshot.job={job_id}",
                                 sb.id, img, timeout=float(self.cfg.get("snapshot_timeout", 1200)))
         if rc != 0:
             raise RunnerError("snapshot of the sandbox failed: " + (err.strip() or out.strip() or f"rc {rc}"))
@@ -267,9 +267,9 @@ class DockerRunner:
                     continue
                 f.write(f"{k}={v}\n")
         args = ["docker", "run", "-d", "--init", "--name", name,
-                "--label", f"gpucoord.job={job_id}", "--label", f"gpucoord.lease={lease_id}",
-                "--label", f"gpucoord.instance={self.instance}",
-                "--label", f"gpucoord.sandbox={sb.name}",
+                "--label", f"gpulake.job={job_id}", "--label", f"gpulake.lease={lease_id}",
+                "--label", f"gpulake.instance={self.instance}",
+                "--label", f"gpulake.sandbox={sb.name}",
                 "--gpus", '"device=' + ",".join(gpu_uuids) + '"',
                 "--volumes-from", sb.id, "--network", f"container:{sb.net_owner or sb.id}",
                 "--shm-size", str(self.cfg.get("shm_size", "32g")),
@@ -330,7 +330,7 @@ class DockerRunner:
     async def prune_snapshots(self, keep=()):
         """Remove snapshot images of jobs that no longer run (e.g. left over from a crash).
         keep: ids of queued jobs whose snapshot was taken at submit time."""
-        rc, out, _ = await sh("docker", "image", "ls", "--filter", f"label=gpucoord.snapshot={self.instance}",
+        rc, out, _ = await sh("docker", "image", "ls", "--filter", f"label=gpulake.snapshot={self.instance}",
                               "--format", "{{.Repository}}:{{.Tag}}")
         for img in out.split():
             tag = img.rsplit(":j", 1)[-1]
@@ -356,9 +356,9 @@ class DockerRunner:
         await sh("docker", "stop", "-t", str(self.stop_timeout), name, timeout=self.stop_timeout + 30)
 
     async def list_job_containers(self) -> dict[int, tuple[str, bool]]:
-        rc, out, _ = await sh("docker", "ps", "-a", "--filter", "label=gpucoord.job",
-                              "--filter", f"label=gpucoord.instance={self.instance}",
-                              "--format", '{{.Names}}\t{{.Label "gpucoord.job"}}\t{{.State}}')
+        rc, out, _ = await sh("docker", "ps", "-a", "--filter", "label=gpulake.job",
+                              "--filter", f"label=gpulake.instance={self.instance}",
+                              "--format", '{{.Names}}\t{{.Label "gpulake.job"}}\t{{.State}}')
         res = {}
         for line in out.splitlines():
             parts = line.split("\t")

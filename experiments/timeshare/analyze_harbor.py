@@ -113,7 +113,7 @@ def main():
                          alpha=0.8, label="our jobs")
         if any(not s["lease_id"] and s["util"] for s in win):
             ax0.fill_between(xs, [0 if s["lease_id"] else (s["util"] or 0) for s in win], step="post", color="#9D9D9D",
-                             alpha=0.7, label="another user (outside gpucoord)")
+                             alpha=0.7, label="another user (outside gpulake)")
             ax0.legend(loc="upper left", fontsize=7, frameon=False)
     ax0.set_ylabel("SM util %", fontsize=8)
     ax0.set_ylim(0, 105)

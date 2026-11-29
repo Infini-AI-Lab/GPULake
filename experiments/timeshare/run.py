@@ -1,8 +1,8 @@
-"""Time-sharing experiment: N emulated agents share one GPU through gpucoord under different usage policies.
+"""Time-sharing experiment: N emulated agents share one GPU through gpulake under different usage policies.
 
     python3 experiments/timeshare/run.py --gpu 4 --agents 1,4,8 --policies hold,batch,submit --out DIR
 
-Starts its own coordinator (instance gpucoord-ts, port 17075) whose pool is just --gpu, then for every
+Starts its own coordinator (instance gpulake-ts, port 17075) whose pool is just --gpu, then for every
 (policy, N): N sandbox containers (no GPUs) each run agent_emu.py on its own workload. The same seed gives the
 same workloads to every policy, so the policies are compared on identical work. Per run it saves the agents'
 events and the coordinator's usage report (gpuctl report) to DIR/<policy>-n<N>/.
@@ -26,9 +26,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BIN = os.path.join(ROOT, ".venv", "bin")
 IMAGE = os.environ.get("TS_IMAGE", "gt-infer:1")   # any image with python3
-INSTANCE = os.environ.get("TS_INSTANCE", "gpucoord-ts")   # override to run two experiments at once
+INSTANCE = os.environ.get("TS_INSTANCE", "gpulake-ts")   # override to run two experiments at once
 PORT = int(os.environ.get("TS_PORT", "17075"))
-SOCK = os.path.expanduser(os.environ.get("TS_SOCK", "~/.gpucoord/ts.sock"))
+SOCK = os.path.expanduser(os.environ.get("TS_SOCK", "~/.gpulake/ts.sock"))
 
 
 def sh(*a, check=True, **kw):
@@ -101,7 +101,7 @@ def run_one(cfg, out, policy, n, a):
             sh("docker", "rm", "-f", name, check=False)
             args = gpuctl(cfg, "docker-args", "--user", user, "--agent", f"a{k}", "--container", name).stdout.split()
             sh("docker", "run", "-d", *args, "-v", f"{ws}:/work", "-v", f"{HERE}:/exp:ro", "-w", "/work",
-               "--label", "gpucoord-ts.run=" + user, IMAGE, "sleep", "infinity")
+               "--label", "gpulake-ts.run=" + user, IMAGE, "sleep", "infinity")
             names.append(name)
         t0 = time.time()
         for k, name in enumerate(names):
@@ -162,7 +162,7 @@ def main():
     finally:
         daemon.terminate()
         daemon.wait(15)
-        for c in sh("docker", "ps", "-aq", "--filter", f"label=gpucoord.instance={INSTANCE}").stdout.split():
+        for c in sh("docker", "ps", "-aq", "--filter", f"label=gpulake.instance={INSTANCE}").stdout.split():
             sh("docker", "rm", "-f", c, check=False)
 
 

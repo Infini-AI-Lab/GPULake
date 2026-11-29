@@ -13,7 +13,7 @@ from .config import ensure_dirs, load_config
 from .coordinator import Coordinator
 from .store import Store
 
-log = logging.getLogger("gpucoord")
+log = logging.getLogger("gpulake")
 
 
 async def serve(cfg: dict, inventory=None, runner=None):
@@ -77,7 +77,7 @@ async def serve(cfg: dict, inventory=None, runner=None):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="gpu-coordinatord")
-    ap.add_argument("-c", "--config", default=os.environ.get("GPUCOORD_CONFIG"))
+    ap.add_argument("-c", "--config", default=os.environ.get("GPULAKE_CONFIG"))
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,

@@ -8,9 +8,9 @@ import time
 
 import pytest
 
-from gpucoord import remote
-from gpucoord.coordinator import Principal
-from gpucoord.runner import FakeRunner, RunnerError, Sandbox
+from gpulake import remote
+from gpulake.coordinator import Principal
+from gpulake.runner import FakeRunner, RunnerError, Sandbox
 from test_backends import FakeProvider, IMG, OkTransport, _two_locals_held, backend, coordinator, lease, settle
 
 LOST = remote.LOST
@@ -198,7 +198,7 @@ async def test_a_local_gpu_that_falls_off_the_bus_is_not_scheduled(tmp_path):
 
 async def test_a_machine_killed_mid_job_is_detected_end_to_end(tmp_path):
     """Real remote path (docker provider): the machine container is removed while the job runs."""
-    from gpucoord.runner import DockerRunner
+    from gpulake.runner import DockerRunner
     name = f"gctest-chaos-{os.getpid()}"
     subprocess.run(["docker", "run", "-d", "--name", name, "--entrypoint", "sleep", IMG, "infinity"], check=True,
                    capture_output=True)

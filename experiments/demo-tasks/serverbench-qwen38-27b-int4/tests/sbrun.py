@@ -108,7 +108,7 @@ def run(src: Path, ev: Path, *, tests: Path, duration: int, port: int, final=Fal
         keep_server=False):
     """The report, and (keep_server) the still-running Server for further checks, else None."""
     ev.mkdir(parents=True, exist_ok=True)
-    report = {"schema": "gpucoord.serverbench_full_test/1", "task": TASK, "source": str(src),
+    report = {"schema": "gpulake.serverbench_full_test/1", "task": TASK, "source": str(src),
               "window_seconds": duration, "final_seed_space": final, "status": "failed"}
     used = gpu_used_mib()
     if used > BUSY_CARD_MIB:

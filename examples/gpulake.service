@@ -1,0 +1,22 @@
+# systemd user unit for gpu-coordinatord.
+#   cp examples/gpulake.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#   systemctl --user enable --now gpulake        # loginctl enable-linger $USER keeps it up after logout
+#   tail -f ~/.gpulake/daemon.log      (the user journal may not be readable on shared hosts)
+[Unit]
+Description=gpulake coordinator: one GPU pool for sandboxed coding agents
+After=docker.service network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/gpulake/.venv/bin/gpu-coordinatord -c %h/.gpulake.yaml
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=append:%h/.gpulake/daemon.log
+StandardError=append:%h/.gpulake/daemon.log
+# Leases/jobs are in SQLite and job containers are re-attached on start, so restarts are safe.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

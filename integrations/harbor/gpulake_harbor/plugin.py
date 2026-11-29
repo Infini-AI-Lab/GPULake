@@ -1,14 +1,14 @@
-"""Harbor job plugin: makes gpucoord trials time-correct.
+"""Harbor job plugin: makes gpulake trials time-correct.
 
-    harbor run -c job.yaml --plugin gpucoord_harbor:GpucoordPlugin
+    harbor run -c job.yaml --plugin gpulake_harbor:GpulakePlugin
 
 Harbor's `[verifier] timeout_sec` covers the whole verification. Without this plugin a verifier that
-waits in gpucoord's queue (busy pool) spends its test budget waiting and can end in VerifierTimeoutError.
+waits in gpulake's queue (busy pool) spends its test budget waiting and can end in VerifierTimeoutError.
 With it:
   * AGENT_END: the agent's leases are released at once (GPUs go back to the pool before artifact
     collection, and the agent's leftover jobs are stopped);
   * VERIFICATION_START (emitted *before* Harbor starts the verifier timer): the verifier's GPUs are
-    leased, waiting in the queue as long as needed (`gpucoord_verifier_wait_s`); the test command then
+    leased, waiting in the queue as long as needed (`gpulake_verifier_wait_s`); the test command then
     runs on the granted lease.
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ from harbor.trial.hooks import TrialEvent, TrialHookEvent
 from .environment import ENVIRONMENTS
 
 
-class GpucoordPlugin(BaseJobPlugin):
+class GpulakePlugin(BaseJobPlugin):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
 

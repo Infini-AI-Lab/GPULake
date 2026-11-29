@@ -4,12 +4,12 @@ import json
 
 import pytest
 
-from gpucoord import mcp
-from gpucoord.config import deep_merge, load_config
-from gpucoord.coordinator import ApiError, Coordinator, Principal
-from gpucoord.inventory import FakeInventory
-from gpucoord.runner import FakeRunner, Sandbox
-from gpucoord.store import Store
+from gpulake import mcp
+from gpulake.config import deep_merge, load_config
+from gpulake.coordinator import ApiError, Coordinator, Principal
+from gpulake.inventory import FakeInventory
+from gpulake.runner import FakeRunner, Sandbox
+from gpulake.store import Store
 
 H = 3600.0
 
@@ -151,7 +151,7 @@ async def test_expiry_stops_jobs():
 
 
 def j_name(j):
-    return "gpucoord-j" + j["job_id"][1:]
+    return "gpulake-j" + j["job_id"][1:]
 
 
 async def test_idle_reclaim_unless_gpu_busy():
@@ -246,7 +246,7 @@ async def test_foreground_job_stopped_when_client_detaches():
     clock.advance(16)
     await c.tick()
     await asyncio.sleep(0)
-    assert runner.stopped == [f"gpucoord-j{jid}"]
+    assert runner.stopped == [f"gpulake-j{jid}"]
 
 
 async def test_ownership_and_job_requires_sandbox():
@@ -666,10 +666,10 @@ async def test_snapshot_choice_precedence():
     used, j = await run({"runner": {"snapshot": True}})                      # deployment default
     assert used and j["snapshot"] is True
     assert (await run({"runner": {"snapshot": True}}, snapshot=False))[0] is False   # per job wins
-    assert (await run(sb_env=["GPU_COORD_SNAPSHOT=1"]))[0] is True           # sandbox container env
-    assert (await run({"runner": {"snapshot": True}}, sb_env=["GPU_COORD_SNAPSHOT=0"]))[0] is False
-    assert (await run(env={"GPU_COORD_SNAPSHOT": "yes"}))[0] is True        # caller's env (gpurun forwards it)
-    assert (await run(sb_env=["GPU_COORD_SNAPSHOT=1"], snapshot=False))[0] is False
+    assert (await run(sb_env=["GPULAKE_SNAPSHOT=1"]))[0] is True           # sandbox container env
+    assert (await run({"runner": {"snapshot": True}}, sb_env=["GPULAKE_SNAPSHOT=0"]))[0] is False
+    assert (await run(env={"GPULAKE_SNAPSHOT": "yes"}))[0] is True        # caller's env (gpurun forwards it)
+    assert (await run(sb_env=["GPULAKE_SNAPSHOT=1"], snapshot=False))[0] is False
     used, j = await run(snapshot=True, cwd="/opt/x")                         # outside the shared mounts
     assert used and "NOT copied back" in j["warnings"][0]
 
@@ -843,14 +843,14 @@ async def test_usage_report_held_vs_job_vs_util():
     assert a1["held_gpu_s"] == pytest.approx(110) and a1["job_gpu_s"] == pytest.approx(40)
     assert a2["submitted_jobs"] == 1 and a2["used_pct_of_held"] == pytest.approx(100)
     assert a2["queue_wait_s"]["max"] == pytest.approx(10)        # waited for a1's release
-    from gpucoord.report import format_report
+    from gpulake.report import format_report
     assert "held but idle" in format_report(r)
 
 
 async def test_process_that_exits_before_attribution_is_not_foreign():
     """NVML lists a short-lived process (e.g. nvcc -arch=native's GPU probe in our own job); it exits before
     its cgroup is read. That is not foreign use, and must not make the GPU sit out a settle period."""
-    from gpucoord.runner import GONE
+    from gpulake.runner import GONE
     c, clock, inv, runner = make(pool=(0,))
     p = SB()
     v = c.annotate(p, c.request(p, 1, 1, "bench"))

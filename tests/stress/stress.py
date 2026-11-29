@@ -1,6 +1,6 @@
-"""Stress test against a *deployed* gpucoord service.
+"""Stress test against a *deployed* gpulake service.
 
-    .venv/bin/python tests/stress/stress.py -c ~/.gpucoord.yaml --out <dir> \
+    .venv/bin/python tests/stress/stress.py -c ~/.gpulake.yaml --out <dir> \
         [--sandboxes 16 --networks 4 --duration 900 --load-agents 100 --load-iters 30]
 
 Phase A  API load: N host-token agents hammer request/status/release concurrently.
@@ -38,7 +38,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
-from gpucoord.config import load_config  # noqa: E402
+from gpulake.config import load_config  # noqa: E402
 
 GPUCTL = os.path.join(ROOT, ".venv", "bin", "gpuctl")
 
@@ -130,8 +130,8 @@ class Monitor(threading.Thread):
                 if u in owner:
                     self.viol("gpu_in_two_leases", (u, owner[u], lid), gpu=u, leases=[owner[u], lid])
                 owner[u] = lid
-        ps = sh("docker", "ps", "--no-trunc", "--filter", f"label=gpucoord.instance={self.instance}", "--format",
-                '{{.ID}}\t{{.Label "gpucoord.job"}}\t{{.Label "gpucoord.lease"}}').stdout
+        ps = sh("docker", "ps", "--no-trunc", "--filter", f"label=gpulake.instance={self.instance}", "--format",
+                '{{.ID}}\t{{.Label "gpulake.job"}}\t{{.Label "gpulake.lease"}}').stdout
         jobs = {}
         for line in ps.splitlines():
             cid, jid, lid = line.split("\t")
@@ -288,8 +288,8 @@ def fault_cross_agent_jobs(admin, names, prefix):
 
 def fault_token_theft(cfg, names, prefix, url):
     env_dir = os.path.join(os.path.dirname(cfg["server"]["db"]), "env")
-    tok = re.search(r"GPU_COORD_TOKEN=(\S+)", open(os.path.join(env_dir, f"{prefix}-00--sb-00.env")).read()).group(1)
-    r = ex(names[1], "gpurun", "status", env={"GPU_COORD_TOKEN": tok})
+    tok = re.search(r"GPULAKE_TOKEN=(\S+)", open(os.path.join(env_dir, f"{prefix}-00--sb-00.env")).read()).group(1)
+    r = ex(names[1], "gpurun", "status", env={"GPULAKE_TOKEN": tok})
     other_sandbox = r.returncode == 125 and "bound to container" in r.stderr
     req = urllib.request.Request(url + "/v1/status", headers={"Authorization": f"Bearer {tok}"})
     try:
@@ -330,8 +330,8 @@ def fault_kill_sandbox(admin, names, prefix, instance):
     while time.time() - t0 < 120:
         st = admin.status()
         open_ = [x for x in st["leases"] if x["agent"] == l["agent"]]
-        jobs = sh("docker", "ps", "-q", "--filter", f"label=gpucoord.lease={l['lease_id'][1:]}",
-                  "--filter", f"label=gpucoord.instance={instance}").stdout.split()
+        jobs = sh("docker", "ps", "-q", "--filter", f"label=gpulake.lease={l['lease_id'][1:]}",
+                  "--filter", f"label=gpulake.instance={instance}").stdout.split()
         if not open_ and not jobs:
             cleared = time.time() - t0
             break
@@ -386,7 +386,7 @@ def summarize_events(base):
 # ============================================================================ main
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("-c", "--config", default=os.path.expanduser("~/.gpucoord.yaml"))
+    ap.add_argument("-c", "--config", default=os.path.expanduser("~/.gpulake.yaml"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--image", default="serving-env/task:074b8f6eb9286f23")
     ap.add_argument("--sandboxes", type=int, default=16)
@@ -396,8 +396,8 @@ def main():
     ap.add_argument("--load-iters", type=int, default=30)
     ap.add_argument("--no-faults", action="store_true")
     ap.add_argument("--prefix", default="stress", help="names of sandboxes/networks/users")
-    ap.add_argument("--service", default="gpucoord", help="systemd --user unit to restart/kill")
-    ap.add_argument("--daemon-log", default=os.path.expanduser("~/.gpucoord/daemon.log"))
+    ap.add_argument("--service", default="gpulake", help="systemd --user unit to restart/kill")
+    ap.add_argument("--daemon-log", default=os.path.expanduser("~/.gpulake/daemon.log"))
     ap.add_argument("--light", action="store_true", help="jobs only run nvidia-smi + sleep (no CUDA)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -466,7 +466,7 @@ def main():
         st = admin.status()
         report["after"] = {"open_stress_leases": [l for l in st["leases"] if l["agent"].startswith(P + "-")],
                            "job_containers": sh("docker", "ps", "-aq", "--filter",
-                                                f"label=gpucoord.instance={cfg['server']['instance']}").stdout.split(),
+                                                f"label=gpulake.instance={cfg['server']['instance']}").stdout.split(),
                            "summary": st["summary"]}
         report["ledger"] = ledger_check(cfg["server"]["db"], t_start, pool)
         report["monitor"] = {"samples": mon.samples, "down_samples": mon.down, "violations": mon.violations,

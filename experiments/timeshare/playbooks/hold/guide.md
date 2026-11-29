@@ -1,4 +1,4 @@
-# gpucoord quick reference
+# gpulake quick reference
 
 | Command | What it does |
 |---|---|

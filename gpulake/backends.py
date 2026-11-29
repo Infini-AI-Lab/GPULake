@@ -3,8 +3,8 @@
 The coordinator talks to one inventory (gpus()) and one runner (start / stop / signal / logs ...). Backends
 implements both and routes each call to the backend that owns the GPU or the job:
 
-  local            this host's GPUs (NVML) and Docker job containers next to the sandbox (gpucoord.runner)
-  <name>           a remote backend from `backends:` in the config (gpucoord.remote): machines rented from
+  local            this host's GPUs (NVML) and Docker job containers next to the sandbox (gpulake.runner)
+  <name>           a remote backend from `backends:` in the config (gpulake.remote): machines rented from
                    RunPod or Vast.ai, sandboxes on Modal or Daytona, GPU servers you own reached over SSH (ssh),
                    or local containers standing in (docker)
 
@@ -258,7 +258,7 @@ class Backends:
 
 
 def build(cfg: dict, local_inventory, local_runner, on_exit) -> Backends:
-    """Backends from the config's `backends:` map (name -> settings; see gpucoord.remote)."""
+    """Backends from the config's `backends:` map (name -> settings; see gpulake.remote)."""
     import os
     remotes = []
     state_dir = os.path.dirname(cfg["server"]["db"])

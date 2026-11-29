@@ -1,8 +1,8 @@
-"""gpucoord.timeline: data extraction from a coordinator database, and the page renders."""
+"""gpulake.timeline: data extraction from a coordinator database, and the page renders."""
 import json
 
-from gpucoord.store import Store
-from gpucoord.timeline import load, render
+from gpulake.store import Store
+from gpulake.timeline import load, render
 
 U0, U1 = "GPU-aaaa", "GPU-bbbb"
 

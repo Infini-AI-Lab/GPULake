@@ -10,7 +10,7 @@
 # Pick a GPU nobody else is using (nvidia-smi shows no processes on it).
 set -euo pipefail
 GPU=${1:?gpu index}
-IMG=${2:-gpucoord-demo/serve-ming-tts:dev}
+IMG=${2:-gpulake-demo/serve-ming-tts:dev}
 TASK=$(cd "$(dirname "$0")/../serve-ming-tts" && pwd)
 OUT=${OUT:-$(mktemp -d)}
 echo "outputs in $OUT"

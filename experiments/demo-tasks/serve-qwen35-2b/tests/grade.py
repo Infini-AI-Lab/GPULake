@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Grader for serve-qwen35-2b. Runs on one GPU (a gpucoord verifier lease), no network.
+"""Grader for serve-qwen35-2b. Runs on one GPU (a gpulake verifier lease), no network.
 
   1. start `bash /app/serve.sh` (its own process group), wait for GET /health (at most 10 min)
   2. warm up with 8 short requests (not timed)

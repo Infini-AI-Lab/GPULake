@@ -1,7 +1,7 @@
-# Using GPUs through gpucoord: guide for coding agents
+# Using GPUs through gpulake: guide for coding agents
 
 You are working in a sandbox **without GPUs**. GPUs live on a shared server and are handed out by
-**gpucoord**, a coordinator that many agents (and people) share. This guide covers everything you need:
+**gpulake**, a coordinator that many agents (and people) share. This guide covers everything you need:
 getting GPUs, running work on them, giving them back, and what to do when things go wrong.
 
 ## 1. How it works
@@ -54,7 +54,7 @@ You have two interfaces. Use whichever your harness gives you; both talk to the 
    blocks everyone else, from the moment you hold it.
 2. **Ask for what you need.** Use the fewest GPUs that work, and a realistic duration. `hours` is a hard
    limit, so add a margin of about 30%, but don't ask for 2 h to run a 5-minute test.
-3. **Run every GPU command through gpucoord** (`gpurun <lease> -- <cmd>` or `gpu_run`). There are no
+3. **Run every GPU command through gpulake** (`gpurun <lease> -- <cmd>` or `gpu_run`). There are no
    GPUs in your sandbox, so `python train.py` run directly will not see any.
 4. **Release as soon as you are done**, even if the work failed: `gpurun release <lease>` or
    `gpu_release`. Before you finish your task, run `gpurun status` and release anything still open.

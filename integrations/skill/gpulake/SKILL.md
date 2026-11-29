@@ -1,9 +1,9 @@
 ---
-name: gpucoord
-description: Run anything that needs a GPU (CUDA kernels, PyTorch/Triton code, model training or inference, SGLang/vLLM servers, GPU benchmarks or tests) from a GPU-less sandbox by leasing GPUs from the shared gpucoord coordinator with `gpurun` or the gpu_* MCP tools. Use whenever a task needs a GPU, nvidia-smi, or CUDA, and whenever you hold or queue GPU leases.
+name: gpulake
+description: Run anything that needs a GPU (CUDA kernels, PyTorch/Triton code, model training or inference, SGLang/vLLM servers, GPU benchmarks or tests) from a GPU-less sandbox by leasing GPUs from the shared gpulake coordinator with `gpurun` or the gpu_* MCP tools. Use whenever a task needs a GPU, nvidia-smi, or CUDA, and whenever you hold or queue GPU leases.
 ---
 
-# gpucoord: GPUs for sandboxed agents
+# gpulake: GPUs for sandboxed agents
 
 Your sandbox has **no GPUs**. You borrow them from a shared coordinator as **leases** (N GPUs × T
 hours), and run GPU commands as **jobs**. A job runs in a container with your sandbox's image, your

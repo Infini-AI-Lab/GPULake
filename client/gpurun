@@ -22,11 +22,11 @@
   gpurun jobs                                           your recent jobs
   gpurun mcp                                            stdio MCP server (gpu_* tools) for agent harnesses
   --snapshot / --no-snapshot (run, batch, submit)       job starts from a snapshot of this sandbox's filesystem
-                                                        (default: $GPU_COORD_SNAPSHOT, else the server's);
+                                                        (default: $GPULAKE_SNAPSHOT, else the server's);
                                                         for submit it is taken at submit time
 
-Needs GPU_COORD_URL and GPU_COORD_TOKEN in the environment, or in /etc/gpucoord/env or
-~/.config/gpucoord/env (KEY=VALUE lines; GPU_COORD_ENV_FILE overrides the path).
+Needs GPULAKE_URL and GPULAKE_TOKEN in the environment, or in /etc/gpulake/env or
+~/.config/gpulake/env (KEY=VALUE lines; GPULAKE_ENV_FILE overrides the path).
 """
 import argparse
 import http.client
@@ -46,13 +46,13 @@ def die(msg, code=ERR):
     sys.exit(code)
 
 
-ENV_FILES = ("~/.config/gpucoord/env", "/etc/gpucoord/env")
+ENV_FILES = ("~/.config/gpulake/env", "/etc/gpulake/env")
 
 
 def _env_file():
-    """KEY=VALUE file with GPU_COORD_URL / GPU_COORD_TOKEN. Some agent harnesses (e.g. Codex) strip
+    """KEY=VALUE file with GPULAKE_URL / GPULAKE_TOKEN. Some agent harnesses (e.g. Codex) strip
     variables named *TOKEN* from the commands they run, so the launcher also writes this file."""
-    for p in [os.environ.get("GPU_COORD_ENV_FILE")] + list(ENV_FILES):
+    for p in [os.environ.get("GPULAKE_ENV_FILE")] + list(ENV_FILES):
         if p and os.path.isfile(os.path.expanduser(p)):
             try:
                 lines = open(os.path.expanduser(p)).read().splitlines()
@@ -63,12 +63,12 @@ def _env_file():
 
 
 def cfg():
-    url, tok = os.environ.get("GPU_COORD_URL"), os.environ.get("GPU_COORD_TOKEN")
+    url, tok = os.environ.get("GPULAKE_URL"), os.environ.get("GPULAKE_TOKEN")
     if not url or not tok:
         f = _env_file()
-        url, tok = url or f.get("GPU_COORD_URL"), tok or f.get("GPU_COORD_TOKEN")
+        url, tok = url or f.get("GPULAKE_URL"), tok or f.get("GPULAKE_TOKEN")
     if not url or not tok:
-        die("GPU_COORD_URL and GPU_COORD_TOKEN must be set (or written to /etc/gpucoord/env)")
+        die("GPULAKE_URL and GPULAKE_TOKEN must be set (or written to /etc/gpulake/env)")
     return url.rstrip("/"), tok
 
 
@@ -318,7 +318,7 @@ def mcp_bridge():
 
     For agent harnesses that start MCP servers as local processes (e.g. Harbor's task/agent
     `mcp_servers` with transport stdio): no token in any config file, it comes from the environment
-    or /etc/gpucoord/env like every other gpurun command.
+    or /etc/gpulake/env like every other gpurun command.
     """
     import threading
     url, tok = cfg()
@@ -360,7 +360,7 @@ def mcp_bridge():
                     text = str(e)
                 break
             except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
-                text = "cannot reach gpucoord at %s: %s" % (url, e)
+                text = "cannot reach gpulake at %s: %s" % (url, e)
                 if isinstance(getattr(e, "reason", e), ConnectionRefusedError) and attempt < 15:
                     time.sleep(2)  # never reached the server: safe to retry (coordinator restarting)
                     continue

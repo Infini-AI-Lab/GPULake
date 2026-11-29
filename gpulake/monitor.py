@@ -1,8 +1,8 @@
 """Live GPU monitor: a web page that shows, every few seconds, who holds each GPU, what it runs, the queue,
 every agent's state and GPU budget, and a live timeline.
 
-    python -m gpucoord.monitor RUN_DIR             # a harbor_demo output dir (coord.db, coord.yaml, jobs/)
-    python -m gpucoord.monitor coord.db --harbor-jobs jobs --config coord.yaml
+    python -m gpulake.monitor RUN_DIR             # a harbor_demo output dir (coord.db, coord.yaml, jobs/)
+    python -m gpulake.monitor coord.db --harbor-jobs jobs --config coord.yaml
     gpuctl monitor                                  # the configured coordinator
 
 It reads the coordinator's SQLite database read-only (the daemon keeps running and writing), so it can be
@@ -489,7 +489,7 @@ function renderGpus() {
         `<span>lease left <b>${fmtDur(left)}</b></span>` +
         (memPct != null ? `<span>memory <b>${(lt.mem / 1024).toFixed(1)} / ${(g.mem_total / 1024).toFixed(0)} GiB</b><div class="meter"><i style="width:${memPct.toFixed(1)}%"></i></div></span>` : "") + `</div>`;
     } else if (lt && (lt.util > 0 || lt.mem > 1024)) {
-      holderHtml = `<div class="holder" style="color:var(--warn)">In use outside gpucoord</div><div class="sub">another user's process; the coordinator waits for it to finish</div>`;
+      holderHtml = `<div class="holder" style="color:var(--warn)">In use outside gpulake</div><div class="sub">another user's process; the coordinator waits for it to finish</div>`;
       detail = memPct != null ? `<div class="facts"><span>memory <b>${(lt.mem / 1024).toFixed(1)} / ${(g.mem_total / 1024).toFixed(0)} GiB</b><div class="meter"><i style="width:${memPct.toFixed(1)}%"></i></div></span></div>` : "";
     } else {
       const q = D.leases.filter(l => l.state === "queued").length;

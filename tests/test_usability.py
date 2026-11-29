@@ -7,8 +7,8 @@ import os
 
 import pytest
 
-from gpucoord.coordinator import ApiError
-from gpucoord.runner import Sandbox
+from gpulake.coordinator import ApiError
+from gpulake.runner import Sandbox
 from test_core import P, make
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

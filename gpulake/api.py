@@ -11,7 +11,7 @@ from . import mcp
 from .config import load_config, parse_duration
 from .coordinator import ApiError, Coordinator, as_hours, parse_id
 
-log = logging.getLogger("gpucoord.api")
+log = logging.getLogger("gpulake.api")
 COORD = web.AppKey("coord", Coordinator)
 
 

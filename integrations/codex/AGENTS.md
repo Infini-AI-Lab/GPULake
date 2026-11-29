@@ -1,7 +1,7 @@
-## GPUs (gpucoord)
+## GPUs (gpulake)
 
-This sandbox has no GPUs; it shares GPUs with other agents through the `gpucoord` skill
-($CODEX_HOME/skills/gpucoord/SKILL.md; full guide in guide.md next to it). Hold a GPU only
+This sandbox has no GPUs; it shares GPUs with other agents through the `gpulake` skill
+($CODEX_HOME/skills/gpulake/SKILL.md; full guide in guide.md next to it). Hold a GPU only
 while something runs on it:
 
 - Do CPU work (edits, builds, `nvcc`, CPU checks) without any GPU. Compile for the GPU that

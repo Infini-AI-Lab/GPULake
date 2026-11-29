@@ -1,7 +1,7 @@
-# Demo tasks: agents optimizing GPU serving through gpucoord
+# Demo tasks: agents optimizing GPU serving through gpulake
 
 Harbor tasks where a coding agent, in a GPU-less sandbox with no internet, builds a fast inference server
-and gets its GPU time from gpucoord. Graded on throughput, gated by correctness.
+and gets its GPU time from gpulake. Graded on throughput, gated by correctness.
 
 Agents see their clock with `timeleft` (in both images). It counts from the sandbox's start (Harbor's
 `sleep infinity` PID 1) against `TASK_TIME_LIMIT_S` = 5 h, and saves the start time to `/app/.cache` so it also
@@ -21,7 +21,7 @@ margin. Three changes:
   `/app/NOTES.md`, profile, change, measure, publish or restore), how to spend the GPU budget over the whole run,
   and that nothing wakes the agent between turns. The Qwen brief also states the dev-accuracy noise (31-35/50
   for engines built here, baseline 33) that made agents nervous.
-- **Continuation.** `harbor_demo.py` runs the agents as `gpucoord_harbor.agents:KeepGoingClaudeCode` /
+- **Continuation.** `harbor_demo.py` runs the agents as `gpulake_harbor.agents:KeepGoingClaudeCode` /
   `KeepGoingCodex` (`--no-keep-going` for Harbor's own): when a session ends with time left, the harness resumes
   the same session (`claude --continue`, `codex exec resume --last`) with a message stating the time left, until
   less than 20 minutes remain (see `integrations/harbor/README.md`).
@@ -29,7 +29,7 @@ margin. Three changes:
 **Who used the GPU when:** after each run, `harbor_demo.py` writes `OUT/timeline.html`. The page has one lane
 per GPU (which trial's lease held it, when its jobs ran, verifier leases hatched, NVML utilization underneath),
 one lane per trial (waiting, holding, running) and a table of every lease. For any coordinator database, run
-`python -m gpucoord.timeline coord.db -o timeline.html --harbor-jobs OUT/jobs`, or use `gpuctl timeline` for the
+`python -m gpulake.timeline coord.db -o timeline.html --harbor-jobs OUT/jobs`, or use `gpuctl timeline` for the
 configured one.
 
 | task | model | status |
@@ -43,7 +43,7 @@ configured one.
 The agent gets the weights, transformers' implementation, a naive baseline server
 (`environment/baseline/server.py`: HuggingFace `generate()` over static batches) and installed kernels
 (flash-attn, flashinfer, flash-linear-attention, causal-conv1d, triton). No serving frameworks, no network.
-5 h in total, 30 GPU-minutes through gpucoord. Full contract and rules: [instruction.md](serve-qwen35-2b/instruction.md).
+5 h in total, 30 GPU-minutes through gpulake. Full contract and rules: [instruction.md](serve-qwen35-2b/instruction.md).
 
 **Contract:** `bash /app/serve.sh` on one GPU, `GET /health`, OpenAI-style `POST /v1/completions` with
 pre-templated prompts, greedy, `ignore_eos` and `return_token_ids`.
@@ -83,7 +83,7 @@ dev and bench data. It takes ~4 GPU-minutes with the baseline engine.
 `tools/make_qwen35_reference.sh <gpu>` remeasures and writes `tests/reference.json` and
 `environment/bench/data/baseline.json`.
 
-- **Oracle through Harbor 0.25 + gpucoord** (`harbor_demo.py --oracle-tasks serve-qwen35-2b
+- **Oracle through Harbor 0.25 + gpulake** (`harbor_demo.py --oracle-tasks serve-qwen35-2b
   --agent-timeout 0 --agent-gpu-hours 0.75`):
   - reward 0.994: 34/50, 1903 tok/s (with the likelihood check, since removed);
   - the verifier leased the GPU (0.061 GPU-h);
@@ -119,7 +119,7 @@ The agent gets the Ming-3.0-tts-0.5B weights (MIT), Ming's reference inference c
 pinned commit), and a baseline server (`environment/baseline/server.py`): Ming's `MingTTS.synthesize`
 behind `POST /v1/audio/speech`, one request at a time at batch size 1. Also torch 2.6, transformers 4.46.3
 (Ming's pins) and flash-attn 2.7.4. No serving frameworks (vLLM-Omni is Ming's own accelerated path, so it
-is excluded), no network. 5 h in total, 30 GPU-minutes through gpucoord. Full contract and rules:
+is excluded), no network. 5 h in total, 30 GPU-minutes through gpulake. Full contract and rules:
 [instruction.md](serve-ming-tts/instruction.md).
 
 **Model, per 80 ms of audio:**
@@ -184,7 +184,7 @@ All gates passed in both runs. No duration ratio fell outside 0.5-2× (mean 0.99
 ~0.004 between runs and similarity by ~0.004, both well inside the margins (+0.02, −0.05). The WER margin
 also covers one bad clip in the 50 held-out (~+0.01).
 
-**Oracle through Harbor 0.25 + gpucoord** (`harbor_demo.py --oracle-tasks serve-ming-tts --agent-timeout 0
+**Oracle through Harbor 0.25 + gpulake** (`harbor_demo.py --oracle-tasks serve-ming-tts --agent-timeout 0
 --agent-gpu-hours 0.75`):
 - reward 1.028;
 - the verifier leased one GPU for 0.395 GPU-h (1.5 GPU-h requested; 24 min of grading);
@@ -211,7 +211,7 @@ The verifier needs ~25 min on the baseline engine and less on a faster one, insi
 
 [ServerBench](https://github.com/Infini-AI-Lab/Server-Bench)'s `qwen3_8_27b_int4_standard` task, imported as it is
 and re-targeted from 2x L40 to **1x H200**, with the agent in a GPU-less sandbox that gets its GPU time from
-gpucoord. The agent builds a serving system for RedHatAI/Qwen3.8-27B-INT4 (compressed-tensors W4A16, hybrid Gated
+gpulake. The agent builds a serving system for RedHatAI/Qwen3.8-27B-INT4 (compressed-tensors W4A16, hybrid Gated
 DeltaNet + attention, 1M-token context) from ServerBench's correctness-first starter; the objective is ServerBench's
 **dollars_per_dollar**: the token value ($0.0898/M input, $2.657/M output) of the requests in an 1800 s AgentX
 `inferencex-agentx-mvp` replay of real coding-agent sessions that meet both p90 bars, over the window's GPU cost
@@ -226,7 +226,7 @@ The task itself was created and is maintained with ServerBench's own `taskctl` (
 qwen3_8_27b_int4_standard_1xH200 --from-demo qwen3_8_27b_int4_standard_2xL40 ...`, then `taskctl set`), in a
 ServerBench checkout on branch `h200-27b-int4`.
 
-**What is gpucoord's:** the sandbox has no GPU, so ServerBench's in-container `./full-test` becomes `full-test`
+**What is gpulake's:** the sandbox has no GPU, so ServerBench's in-container `./full-test` becomes `full-test`
 run as a GPU job (`gpurun submit -g 1 -t 75m -- full-test --duration 900`; `environment/sbrun.py`, the same stages
 and pass rule as ServerBench's `lifecycle/full_test.py`), the verdict runs in the verifier's GPU job
 (`tests/grade.py`, on the same `sbrun.py`, with the workload seed drawn from the verdict's odd space), versions are
@@ -269,7 +269,7 @@ it is, so compiled extensions may stay in it).
 **Costs to know:** every 1800 s AgentX measurement takes about an hour of GPU time: the server's cold start (SGLang:
 5 min), AgentX loading the corpus (3 min), its warmup (each live session's previous turn replayed with its whole
 context before the window opens: 18 min at 16 sessions, 25 min at 32), then the window. AgentX memory-maps 6-7 GB of
-dataset per run; the image's `aiperf` wrapper puts it in `/dev/shm` (32 GB in gpucoord job containers) rather than
+dataset per run; the image's `aiperf` wrapper puts it in `/dev/shm` (32 GB in gpulake job containers) rather than
 the container's disk. The image is ~40 GB (the checkpoint and the corpus are baked in).
 
 ```bash

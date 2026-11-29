@@ -1,4 +1,4 @@
-"""Backends: local GPUs and rented machines behind one inventory/runner (gpucoord.backends, gpucoord.remote).
+"""Backends: local GPUs and rented machines behind one inventory/runner (gpulake.backends, gpulake.remote).
 
 The unit tests use a fake provider. test_remote_job_end_to_end runs the real remote path with the docker
 provider (a local container stands in for the rented machine): copy the working directory up, run, stream the
@@ -12,13 +12,13 @@ import time
 
 import pytest
 
-from gpucoord import remote
-from gpucoord.backends import Backends
-from gpucoord.coordinator import Coordinator
-from gpucoord.inventory import FakeInventory
-from gpucoord.runner import RunnerError, Sandbox
-from gpucoord.store import Store
-from gpucoord.config import DEFAULTS, deep_merge
+from gpulake import remote
+from gpulake.backends import Backends
+from gpulake.coordinator import Coordinator
+from gpulake.inventory import FakeInventory
+from gpulake.runner import RunnerError, Sandbox
+from gpulake.store import Store
+from gpulake.config import DEFAULTS, deep_merge
 
 
 class OkTransport(remote.Transport):
@@ -161,7 +161,7 @@ def coordinator(tmp_path, remotes):
 
 
 async def test_scheduler_keeps_a_lease_on_one_backend_and_prefers_local(tmp_path):
-    from gpucoord.coordinator import Principal
+    from gpulake.coordinator import Principal
     P = lambda a: Principal("u", a, "t-" + a, None)  # noqa: E731
     p = FakeProvider()
     c = coordinator(tmp_path, [backend(tmp_path, p)])
@@ -196,7 +196,7 @@ needs_docker = pytest.mark.skipif(
 @pytest.mark.parametrize("streams", [True, False], ids=["followed-log", "polled-log"])
 async def test_remote_job_end_to_end(tmp_path, monkeypatch, streams):
     """polled-log: a transport that cannot follow a growing log (Daytona's SDK) gets it in polled pieces."""
-    from gpucoord.runner import DockerRunner
+    from gpulake.runner import DockerRunner
     monkeypatch.setattr(remote.DockerExec, "streams", streams)
     name = f"gctest-sb-{os.getpid()}"
     subprocess.run(["docker", "run", "-d", "--name", name, "--entrypoint", "sleep", IMG, "infinity"], check=True,
@@ -262,14 +262,14 @@ async def test_remote_job_end_to_end(tmp_path, monkeypatch, streams):
 
 def test_remote_env_drops_logins_and_host_paths():
     env = {"MY_SETTING": "1", "CLAUDE_CODE_OAUTH_TOKEN": "x", "ANTHROPIC_API_KEY": "x", "OPENAI_API_KEY": "x",
-           "CODEX_HOME": "x", "GPU_COORD_TOKEN": "x", "HF_TOKEN": "x", "AWS_SECRET_ACCESS_KEY": "x", "PATH": "/x",
+           "CODEX_HOME": "x", "GPULAKE_TOKEN": "x", "HF_TOKEN": "x", "AWS_SECRET_ACCESS_KEY": "x", "PATH": "/x",
            "TASK_TIME_LIMIT_S": "60", "GITHUB_TOKEN": "x"}
     assert remote.remote_env(env) == {"MY_SETTING": "1", "TASK_TIME_LIMIT_S": "60"}
     assert remote.remote_env(env, allow=["HF_TOKEN"])["HF_TOKEN"] == "x"
 
 
 async def test_backends_allowed_per_agent_and_warm_machines_preferred(tmp_path):
-    from gpucoord.coordinator import Principal
+    from gpulake.coordinator import Principal
     P = lambda a: Principal("u", a, "t-" + a, None)  # noqa: E731
     p = FakeProvider()
     c = coordinator(tmp_path, [backend(tmp_path, p)])
@@ -317,8 +317,8 @@ async def test_orphan_sweep_spares_a_machine_being_created(tmp_path):
 
 @needs_docker
 async def test_remote_snapshot_is_the_live_directory_at_submit_time(tmp_path):
-    from gpucoord.backends import Backends
-    from gpucoord.runner import DockerRunner
+    from gpulake.backends import Backends
+    from gpulake.runner import DockerRunner
     name = f"gctest-sb2-{os.getpid()}"
     vol = f"gctest-vol-{os.getpid()}"
     subprocess.run(["docker", "run", "-d", "--name", name, "-v", f"{vol}:/app", "--entrypoint", "sleep", IMG,
@@ -356,7 +356,7 @@ async def test_sandbox_image_machine_gets_the_sandboxs_changes_like_a_local_snap
     """A machine on the sandbox's own image (an owned server's default) gives a --snapshot job what a local one
     gets: the agent's installs and edits outside the workspace, its workspace venv. Each job copies only what
     changed since the machine last got it, and what the agent removed is removed there."""
-    from gpucoord.runner import DockerRunner
+    from gpulake.runner import DockerRunner
     sent = []
     real_tar = remote.tar_paths
 
@@ -424,9 +424,9 @@ async def test_sandbox_image_machine_gets_the_sandboxs_changes_like_a_local_snap
 @pytest.fixture(autouse=True)
 def _no_saved_envs_left():
     yield
-    out = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}", "gpucoord-env"],
+    out = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}", "gpulake-env"],
                          capture_output=True, text=True).stdout.split()
-    mine = [r for r in out if r.startswith(f"gpucoord-env:gctest{os.getpid()}")]
+    mine = [r for r in out if r.startswith(f"gpulake-env:gctest{os.getpid()}")]
     if mine:
         subprocess.run(["docker", "rmi", *mine], capture_output=True)
 
@@ -435,7 +435,7 @@ async def test_agents_next_machine_starts_from_its_saved_environment(tmp_path, m
     """A machine given back is saved (here: docker commit, as on an owned server; Modal and Daytona use their
     snapshots); the same agent's next machine starts from it, with what its jobs installed there and its
     working directory already in place. Another agent gets the plain image. Saved environments expire."""
-    from gpucoord.runner import DockerRunner
+    from gpulake.runner import DockerRunner
     sent = []
     real_tar = remote.tar_paths
 
@@ -472,7 +472,7 @@ async def test_agents_next_machine_starts_from_its_saved_environment(tmp_path, m
         (code, out, m1) = await job(1, 21, "a1", "mkdir -p /opt/tool && echo built > /opt/tool/v && cat in.txt")
         assert code == (0, None) and out == "data\n" and not m1.env
         e = b.envs["u/a1"]
-        assert e["kind"] == "machine" and e["ref"].startswith("gpucoord-env:") and e["base"] == IMG
+        assert e["kind"] == "machine" and e["ref"].startswith("gpulake-env:") and e["base"] == IMG
         assert subprocess.run(["docker", "image", "inspect", e["ref"]], capture_output=True).returncode == 0
 
         sent.clear()
@@ -502,7 +502,7 @@ async def test_agents_next_machine_starts_from_its_saved_environment(tmp_path, m
 async def test_large_sandbox_changes_go_to_the_registry_for_providers_without_snapshots(tmp_path):
     """RunPod / Vast can't save a machine. A large set of sandbox changes (--snapshot) is baked into an image in
     the registry instead (secrets left out); the agent's next machine pulls it and only later changes are sent."""
-    from gpucoord.runner import DockerRunner
+    from gpulake.runner import DockerRunner
     if subprocess.run(["docker", "image", "inspect", "registry:2"], capture_output=True).returncode != 0:
         pytest.skip("needs registry:2")
 
@@ -580,7 +580,7 @@ async def test_large_sandbox_changes_go_to_the_registry_for_providers_without_sn
 
 def test_secrets_never_leave_with_a_snapshot():
     import fnmatch
-    for p in ["root/.claude/.credentials.json", "home/agent/.codex/auth.json", "root/.config/gpucoord/env",
+    for p in ["root/.claude/.credentials.json", "home/agent/.codex/auth.json", "root/.config/gpulake/env",
               "root/.ssh/id_ed25519", "home/u/.cache/huggingface/token", "root/.git-credentials"]:
         parts = p.split("/")
         assert any(fnmatch.fnmatch("/".join(parts[:i]), pat) for pat in remote.SECRET_PATHS
@@ -589,8 +589,8 @@ def test_secrets_never_leave_with_a_snapshot():
 
 async def test_submitted_job_requeued_when_its_machine_fails(tmp_path):
     """A rented machine that fails to start does not fail the job: it waits in the queue, in its place."""
-    from gpucoord.coordinator import Principal
-    from gpucoord.runner import FakeRunner
+    from gpulake.coordinator import Principal
+    from gpulake.runner import FakeRunner
     p = FakeProvider(fail="no RTX 4090 available")
     cloud = backend(tmp_path, p)
     c = coordinator(tmp_path, [cloud])
@@ -626,8 +626,8 @@ async def test_shutdown_gives_back_machines_without_jobs(tmp_path):
 
 
 async def test_agents_choose_backend_and_gpu_type_or_let_the_scheduler_pick(tmp_path):
-    from gpucoord.coordinator import Principal
-    from gpucoord.coordinator import ApiError
+    from gpulake.coordinator import Principal
+    from gpulake.coordinator import ApiError
     P = lambda a: Principal("u", a, "t-" + a, None)  # noqa: E731
     p = FakeProvider()
     cloud = backend(tmp_path, p, gpu_name="NVIDIA GeForce RTX 4090", compute_cap="8.9", memory_gib=24)
@@ -658,7 +658,7 @@ async def test_agents_choose_backend_and_gpu_type_or_let_the_scheduler_pick(tmp_
 @needs_docker
 async def test_machine_runs_the_sandbox_image_pushed_through_a_registry(tmp_path):
     """image: sandbox -> the sandbox's own image is pushed to the registry and the machine runs it."""
-    from gpucoord.runner import DockerRunner
+    from gpulake.runner import DockerRunner
     if subprocess.run(["docker", "image", "inspect", "registry:2"], capture_output=True).returncode != 0:
         pytest.skip("needs registry:2")
     tag, reg, name = f"gctest-sbimg:{os.getpid()}", f"gctest-reg-{os.getpid()}", f"gctest-sb3-{os.getpid()}"
@@ -759,7 +759,7 @@ async def test_daytona_transport_moves_stdin_and_stdout_through_files(tmp_path):
     assert rc == 0 and out.read_bytes() == big.read_bytes()   # binary-safe both ways
     rc, o, _ = await t.run("read x; echo got-$x; exit 4", stdin="abc\n")
     assert (rc, o.strip()) == (4, "got-abc")
-    assert not [f for f in os.listdir("/tmp") if f.startswith(".gpucoord-in-") or f.startswith(".gpucoord-out-")]
+    assert not [f for f in os.listdir("/tmp") if f.startswith(".gpulake-in-") or f.startswith(".gpulake-out-")]
 
 
 async def test_modal_waits_a_bounded_time_per_gpu_type_then_falls_back():
@@ -795,7 +795,7 @@ async def test_modal_waits_a_bounded_time_per_gpu_type_then_falls_back():
     p._c = _c
     t0 = time.monotonic()
     mid, cost = await p.create("gc-modal-L1", 1, "img", "", None)
-    assert (mid, made) == ("sb-1", [("A10G", {"gpucoord": "gc-modal-L1"})]) and time.monotonic() - t0 < 5
+    assert (mid, made) == ("sb-1", [("A10G", {"gpulake": "gc-modal-L1"})]) and time.monotonic() - t0 < 5
     assert cost == remote.MODAL_PRICES["A10G"]
     p.cfg["gpu_type"] = ["L4"]
     with pytest.raises(RunnerError, match="no free L4"):
@@ -811,14 +811,14 @@ class SlowBootProvider(FakeProvider):
 
 
 def _two_locals_held(c):
-    from gpucoord.coordinator import Principal
+    from gpulake.coordinator import Principal
     other = Principal("u", "other", "t-o", None)
     return [c.request(other, 1, 1, "") for _ in range(2)], other
 
 
 async def _cloud_job(tmp_path):
-    from gpucoord.coordinator import Principal
-    from gpucoord.runner import FakeRunner
+    from gpulake.coordinator import Principal
+    from gpulake.runner import FakeRunner
     p = SlowBootProvider()
     cloud = backend(tmp_path, p, keep_warm=0)
     c = coordinator(tmp_path, [cloud])
@@ -867,7 +867,7 @@ async def test_stopping_a_job_while_its_machine_boots_cancels_it(tmp_path):
 
 # ---------------------------------------------------------------- no local GPUs (a laptop / CPU server)
 def cloud_only_coordinator(tmp_path, remotes):
-    from gpucoord.inventory import NoGpuInventory
+    from gpulake.inventory import NoGpuInventory
     cfg = deep_merge(DEFAULTS, {"pool": {"initial": ["cloud:0", "cloud:1"], "settle": "0s"},
                                 "server": {"db": str(tmp_path / "c.db"), "log_dir": str(tmp_path), "local_gpus": False},
                                 "policy": {"claim_deadline": 0}})
@@ -882,7 +882,7 @@ def cloud_only_coordinator(tmp_path, remotes):
 
 
 async def test_a_server_without_local_gpus_schedules_rented_ones(tmp_path):
-    from gpucoord.coordinator import Principal
+    from gpulake.coordinator import Principal
     a = Principal("u", "a", "t-a", None)
     c = cloud_only_coordinator(tmp_path, [backend(tmp_path, FakeProvider())])
     assert not c.has_local_gpus()
@@ -896,7 +896,7 @@ async def test_a_server_without_local_gpus_schedules_rented_ones(tmp_path):
 
 
 def test_no_nvml_means_no_local_gpus(monkeypatch):
-    from gpucoord import inventory
+    from gpulake import inventory
 
     def broken():
         raise RuntimeError("NVML Shared Library Not Found")
@@ -909,7 +909,7 @@ def test_no_nvml_means_no_local_gpus(monkeypatch):
 
 async def test_remote_job_syncs_extra_directories_up_and_back(tmp_path):
     """A grader on a rented machine: its /tests go up, the reward it writes under /logs/verifier comes back."""
-    from gpucoord.runner import DockerRunner
+    from gpulake.runner import DockerRunner
     name = f"gctest-sync-{os.getpid()}"
     subprocess.run(["docker", "run", "-d", "--name", name, "--entrypoint", "sleep", IMG, "infinity"], check=True,
                    capture_output=True)
@@ -946,8 +946,8 @@ async def test_remote_job_syncs_extra_directories_up_and_back(tmp_path):
 
 async def test_job_on_a_lease_whose_machine_fails_runs_on_other_gpus_same_lease(tmp_path):
     """Seen live: a grader's lease got RunPod, which had no instances; the job failed instead of moving on."""
-    from gpucoord.coordinator import Principal
-    from gpucoord.runner import FakeRunner
+    from gpulake.coordinator import Principal
+    from gpulake.runner import FakeRunner
     cloud = backend(tmp_path, FakeProvider(fail="There are no longer any instances available"))
     c = coordinator(tmp_path, [cloud])
     local = FakeRunner(on_exit=c.on_job_exit)
@@ -1037,7 +1037,7 @@ async def test_owned_server_machine_gets_exactly_the_leased_gpus_and_never_a_bus
     srv.used = {4: 0, 7: 0, 9: 5000}
     mid, cost = await b.provider.create("gc-own-L3", 2, "img", "", slots=["own:0", "own:1"])
     run = next(c for c in srv.cmds if c.startswith("docker run"))
-    assert "--gpus '\"device=4,7\"'" in run and "gpucoord.machine.gpus=4,7" in run and (mid, cost) == ("gc-own-L3", 0.0)
+    assert "--gpus '\"device=4,7\"'" in run and "gpulake.machine.gpus=4,7" in run and (mid, cost) == ("gc-own-L3", 0.0)
     with pytest.raises(RunnerError, match="no free GPU"):
         await b.provider.create("gc-own-L4", 1, "img", "", slots=["own:2"])
     st = await b.provider.status(mid)
@@ -1045,7 +1045,7 @@ async def test_owned_server_machine_gets_exactly_the_leased_gpus_and_never_a_bus
 
 
 async def test_coordinator_never_grants_an_owned_gpu_someone_else_uses(tmp_path):
-    from gpucoord.coordinator import Principal
+    from gpulake.coordinator import Principal
     b = owned_backend(tmp_path, FakeServer())
     await b._observe()
     cfg = deep_merge(DEFAULTS, {"pool": {"initial": ["own:0", "own:1", "own:2"], "settle": "0s"},
@@ -1067,18 +1067,18 @@ async def test_coordinator_never_grants_an_owned_gpu_someone_else_uses(tmp_path)
     await settle(b)
 
 
-# A real server: GPUCOORD_TEST_SSH_HOST=user@host GPUCOORD_TEST_SSH_GPUS=8,9 (two idle GPUs there; Docker with
-# the NVIDIA runtime; GPUCOORD_TEST_SSH_IMAGE: an image there with CUDA PyTorch).
-SSH_HOST = os.environ.get("GPUCOORD_TEST_SSH_HOST")
+# A real server: GPULAKE_TEST_SSH_HOST=user@host GPULAKE_TEST_SSH_GPUS=8,9 (two idle GPUs there; Docker with
+# the NVIDIA runtime; GPULAKE_TEST_SSH_IMAGE: an image there with CUDA PyTorch).
+SSH_HOST = os.environ.get("GPULAKE_TEST_SSH_HOST")
 
 
 @needs_docker
-@pytest.mark.skipif(not SSH_HOST, reason="set GPUCOORD_TEST_SSH_HOST=user@host (and GPUCOORD_TEST_SSH_GPUS)")
+@pytest.mark.skipif(not SSH_HOST, reason="set GPULAKE_TEST_SSH_HOST=user@host (and GPULAKE_TEST_SSH_GPUS)")
 async def test_owned_server_over_ssh_end_to_end(tmp_path):
-    from gpucoord.runner import DockerRunner
+    from gpulake.runner import DockerRunner
     user, _, host = SSH_HOST.rpartition("@")
-    phys = [int(x) for x in os.environ.get("GPUCOORD_TEST_SSH_GPUS", "0,1").split(",")]
-    img = os.environ.get("GPUCOORD_TEST_SSH_IMAGE", "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime")
+    phys = [int(x) for x in os.environ.get("GPULAKE_TEST_SSH_GPUS", "0,1").split(",")]
+    img = os.environ.get("GPULAKE_TEST_SSH_IMAGE", "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime")
     inst = f"gctest{os.getpid()}"
     name = f"gctest-sb-{os.getpid()}"
     subprocess.run(["docker", "run", "-d", "--name", name, "--entrypoint", "sleep", IMG, "infinity"], check=True,

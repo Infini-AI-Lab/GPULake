@@ -67,8 +67,8 @@ def print_status(s):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="gpuctl", description="GPU coordinator admin")
-    ap.add_argument("-c", "--config", default=os.environ.get("GPUCOORD_CONFIG"))
+    ap = argparse.ArgumentParser(prog="gpuctl", description="gpulake admin (the coordinator daemon: gpu-coordinatord)")
+    ap.add_argument("-c", "--config", default=os.environ.get("GPULAKE_CONFIG"))
     ap.add_argument("--json", action="store_true")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
@@ -177,7 +177,7 @@ def main(argv=None):
         path = os.path.join(env_dir, f"{a.user}--{a.agent}.env")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
-            f.write(f"GPU_COORD_URL={r['url']}\nGPU_COORD_TOKEN={r['token']}\n")
+            f.write(f"GPULAKE_URL={r['url']}\nGPULAKE_TOKEN={r['token']}\n")
         args = [f"--env-file {path}", f"-v {CLIENT}:/usr/local/bin/gpurun:ro"]
         if a.container:
             args.insert(0, f"--name {a.container}")

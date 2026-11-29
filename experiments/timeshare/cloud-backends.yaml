@@ -4,7 +4,7 @@
 backends:
   runpod:
     provider: runpod
-    api_key_file: ~/.gpucoord/runpod_key
+    api_key_file: ~/.gpulake/runpod_key
     gpu_type: ["NVIDIA GeForce RTX 4090", "NVIDIA RTX 6000 Ada Generation", "NVIDIA L40S", "NVIDIA L4"]
     gpu_name: NVIDIA GeForce RTX 4090
     compute_cap: "8.9"
@@ -19,7 +19,7 @@ backends:
     spend_limit_usd: 1.5
   vast:
     provider: vast
-    api_key_file: ~/.gpucoord/vast_api
+    api_key_file: ~/.gpulake/vast_api
     gpu_type: RTX 4090
     gpu_name: NVIDIA GeForce RTX 4090
     compute_cap: "8.9"

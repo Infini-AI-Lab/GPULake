@@ -108,7 +108,7 @@ def format_report(r: dict) -> str:
     lines = [f"window {f(w['from'])} .. {f(w['to'])} ({w['seconds'] / 60:.1f} min)" + (f", user {r['user']}" if r["user"] else ""),
              f"pool {p['gpus']} GPU(s): held {p['held_pct']}%  running jobs {p['job_pct']}%  "
              f"held but idle {p['idle_held_pct']}%  SM util while leased {p['sm_util_mean']}%  "
-             f"busy outside gpucoord {p['outside_pct']}%  "
+             f"busy outside gpulake {p['outside_pct']}%  "
              + (f"queue wait mean {q['mean']}s p90 {q['p90']}s max {q['max']}s (n={q['n']})" if q["n"] else "no requests"),
              "", f"{'gpu':>4} {'held%':>6} {'job%':>6} {'idle%':>6} {'util%':>6} {'active%':>8} {'outside%':>9}"]
     for g in r["gpus"]:

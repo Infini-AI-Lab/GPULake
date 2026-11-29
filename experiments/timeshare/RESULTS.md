@@ -85,7 +85,7 @@ for real kernels). Scheduling metrics only; [results/e1-sleep/](results/e1-sleep
 and 4 for Codex (gpt-6.1-sol), all trials at once, one GPU (an idle H200 lent for the demo). Same tasks,
 two playbooks:
 
-* **share** (gpucoord's default instructions): compile on the CPU, submit each GPU step as a short job
+* **share** (gpulake's default instructions): compile on the CPU, submit each GPU step as a short job
   (`gpurun submit`), freeze candidates in `runs/vN/`.
 * **hold**: request one GPU lease for the whole session at the start, run every GPU command on it, release at
   the end.
@@ -102,7 +102,7 @@ two playbooks:
 
 With all 8: share solved 8/8 with every session done in 5.6 min. In the hold run, the 8th agent
 (cuda-radix-partition) queued behind the others' session-long leases; when the GPU came free another user's job
-(outside gpucoord) had started on it, which the coordinator respects, so the agent timed out after 45 min without
+(outside gpulake) had started on it, which the coordinator respects, so the agent timed out after 45 min without
 a GPU (reward 0). That run is in [results/e2/compare.md](results/e2/compare.md) too.
 
 Observations from the agents' actual behavior (share run): every GPU step of all 8 agents went through
@@ -155,7 +155,7 @@ MTP head as a one-token draft.
 
 ![e3](results/e3/timeline.png)
 
-The live monitor (`python -m gpucoord.monitor RUN_DIR`) during the run, 9 minutes in:
+The live monitor (`python -m gpulake.monitor RUN_DIR`) during the run, 9 minutes in:
 
 ![monitor](results/e3/monitor.png)
 
@@ -188,7 +188,7 @@ The live monitor (`python -m gpucoord.monitor RUN_DIR`) during the run, 9 minute
   15 s (later gaps in a started response are fine; reproduced with the sidecar image). `gpurun` long-polls of
   up to 300 s were cut, and a verifier queued behind another user's job gave up after ~9 min instead of its
   4 h. Fix: waiting API calls send their headers within 5 s and a space every 5 s until the JSON body
-  (`gpucoord/api.py`, `tests/test_api_keepalive.py`); through the real sidecar a 37 s queue wait now succeeds.
+  (`gpulake/api.py`, `tests/test_api_keepalive.py`); through the real sidecar a 37 s queue wait now succeeds.
 
 ## E4: holding vs sharing two GPUs, and a dedicated baseline (Qwen3.5-2B serving)
 
@@ -311,7 +311,7 @@ could use the local GPU), so not a controlled comparison. 3 of 4 tasks solved; t
 
 * **Grader on a rented GPU (fixed).** With agents unrestricted, a grader asked for a GPU while the local one
   was busy and got RunPod; its reward file under /logs never came back. Graders now ask for `--backend local`
-  (Harbor plugin, `gpucoord_verifier_backend`), and the demo policy pins `*.verify` to local.
+  (Harbor plugin, `gpulake_verifier_backend`), and the demo policy pins `*.verify` to local.
 * **A job waited for a Vast.ai boot while the local GPU was free** (the agent noticed, stopped it, and resubmitted
   with `--backend local`; its `gpurun stop` did nothing on a starting job and the job stayed `starting`).
   Now such a job moves to a GPU ready now, and stop / release cancel a job waiting for its machine.

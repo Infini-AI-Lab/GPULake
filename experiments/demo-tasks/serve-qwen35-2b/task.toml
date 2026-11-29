@@ -9,14 +9,14 @@ artifacts = [
 ]
 
 [task]
-name = "gpucoord-demo/serve-qwen35-2b"
+name = "gpulake-demo/serve-qwen35-2b"
 description = "Build the fastest OpenAI-style /v1/completions server for Qwen/Qwen3.5-2B on one H200 (no serving frameworks, no internet). Reward = throughput speedup over a HuggingFace-generate baseline, gated by accuracy on 50 held-out MATH-500 problems; outputs and code are audited by hand."
-keywords = ["gpucoord", "llm-serving", "throughput", "qwen3.5", "gpu"]
+keywords = ["gpulake", "llm-serving", "throughput", "qwen3.5", "gpu"]
 
 [metadata]
 difficulty = "medium"
 category = "llm-serving"
-tags = ["gpucoord-demo", "llm-serving", "throughput"]
+tags = ["gpulake-demo", "llm-serving", "throughput"]
 
 [verifier]
 # start (<= 10 min) + accuracy (<= 15 min) + throughput (<= 25 min)
@@ -25,7 +25,7 @@ network_mode = "no-network"
 
 [agent]
 timeout_sec = 18000.0
-# The agent reaches its LLM API and nothing else (gpucoord's environment adds the coordinator).
+# The agent reaches its LLM API and nothing else (gpulake's environment adds the coordinator).
 network_mode = "allowlist"
 allowed_hosts = ["api.anthropic.com", "api.openai.com", "chatgpt.com", "auth.openai.com"]
 
@@ -33,6 +33,6 @@ allowed_hosts = ["api.anthropic.com", "api.openai.com", "chatgpt.com", "auth.ope
 build_timeout_sec = 3600.0
 cpus = 16
 memory_mb = 98304
-# The verifier leases one GPU; the agent leases GPUs from gpucoord (its budget: 60 GPU-minutes).
+# The verifier leases one GPU; the agent leases GPUs from gpulake (its budget: 60 GPU-minutes).
 gpus = 1
 network_mode = "no-network"

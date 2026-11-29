@@ -40,14 +40,14 @@ Harbor's installed agents read their credentials from the environment of the `ha
 Without these variables Harbor falls back to `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`.
 
 ```bash
-cd ~/gpucoord
+cd ~/gpulake
 # export only in this shell; never write the token to a file or a job config
 export CLAUDE_CODE_OAUTH_TOKEN=$(python3 -c "import json;print(json.load(open('$HOME/.claude/.credentials.json'))['claudeAiOauth']['accessToken'])")
 export CLAUDE_FORCE_OAUTH=1
 export CODEX_FORCE_AUTH_JSON=1
 
-PYTHONPATH=~/gpucoord/integrations/harbor ~/Quantization-Bench/.venv/bin/harbor run \
-    -c integrations/harbor/examples/job-agents.yaml -y --plugin gpucoord_harbor:GpucoordPlugin
+PYTHONPATH=~/gpulake/integrations/harbor ~/Quantization-Bench/.venv/bin/harbor run \
+    -c integrations/harbor/examples/job-agents.yaml -y --plugin gpulake_harbor:GpulakePlugin
 ```
 
 The agents and models are set in the job config:

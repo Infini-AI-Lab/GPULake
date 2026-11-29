@@ -8,7 +8,7 @@ HTML page:
 - a table of every lease.
 Hover any bar for details; drag across the chart to zoom, double-click to reset.
 
-    python -m gpucoord.timeline coord.db -o timeline.html [--harbor-jobs JOBS_DIR] [--json data.json]
+    python -m gpulake.timeline coord.db -o timeline.html [--harbor-jobs JOBS_DIR] [--json data.json]
     gpuctl timeline -o timeline.html            # the configured coordinator's database
 
 --harbor-jobs labels each trial with its Harbor job (e.g. demo-claude-code / demo-codex): lease agents are

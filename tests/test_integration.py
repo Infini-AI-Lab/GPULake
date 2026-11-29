@@ -1,6 +1,6 @@
 """End-to-end test with real Docker + NVML.
 
-Run with:  GPUCOORD_IT=1 GPUCOORD_IT_GPUS=4,5 pytest -s tests/test_integration.py
+Run with:  GPULAKE_IT=1 GPULAKE_IT_GPUS=4,5 pytest -s tests/test_integration.py
 It starts a daemon on port 17071, a sandbox container on its own bridge network
 (no GPUs, workspace bind-mounted at /work), and drives `gpurun` from inside it.
 """
@@ -16,13 +16,13 @@ import urllib.request
 
 import pytest
 
-pytestmark = pytest.mark.skipif(os.environ.get("GPUCOORD_IT") != "1", reason="set GPUCOORD_IT=1")
+pytestmark = pytest.mark.skipif(os.environ.get("GPULAKE_IT") != "1", reason="set GPULAKE_IT=1")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-IMAGE = os.environ.get("GPUCOORD_IT_IMAGE", "gt-infer:1")
-GPUS = os.environ.get("GPUCOORD_IT_GPUS", "4,5").split(",")
+IMAGE = os.environ.get("GPULAKE_IT_IMAGE", "gt-infer:1")
+GPUS = os.environ.get("GPULAKE_IT_GPUS", "4,5").split(",")
 PORT = 17071
-SB, NET = "gpucoord-it-sb", "gpucoord-it-net"
+SB, NET = "gpulake-it-sb", "gpulake-it-net"
 
 
 def sh(*a, check=True, **kw):
@@ -36,20 +36,20 @@ def ex(*cmd, timeout=120):
 
 @pytest.fixture(scope="module")
 def env():
-    tmp = tempfile.mkdtemp(prefix="gpucoord-it-")
+    tmp = tempfile.mkdtemp(prefix="gpulake-it-")
     ws = os.path.join(tmp, "ws")
     os.makedirs(ws)
     cfg = os.path.join(tmp, "config.yaml")
     sock = f"{tmp}/admin.sock"
     if len(sock) > 100:  # unix socket path limit
-        sock = os.path.expanduser(f"~/.gpucoord/it-{os.getpid()}.sock")
+        sock = os.path.expanduser(f"~/.gpulake/it-{os.getpid()}.sock")
         os.makedirs(os.path.dirname(sock), exist_ok=True)
     with open(cfg, "w") as f:
         json.dump({
             "server": {"listen": [f"127.0.0.1:{PORT}", f"10.100.0.1:{PORT}"],
                        "public_url": f"http://10.100.0.1:{PORT}",
                        "admin_socket": sock, "db": f"{tmp}/db.sqlite",
-                       "log_dir": f"{tmp}/logs", "tick": "1s", "instance": "gpucoord-it"},
+                       "log_dir": f"{tmp}/logs", "tick": "1s", "instance": "gpulake-it"},
             # Other people use this box; our test jobs need no GPU memory, so don't wait for idle GPUs.
             "pool": {"initial": [int(g) for g in GPUS], "settle": "5s", "respect_foreign": False},
             "runner": {"attach_grace": "5s", "stop_timeout": 5, "shm_size": "1g"},
@@ -83,7 +83,7 @@ def env():
        IMAGE, "sleep", "infinity")
     yield {"tmp": tmp, "ws": ws, "gpuctl": gpuctl, "cfg": cfg, "restart": restart_daemon}
     sh("docker", "rm", "-f", SB, SB + "-hard", check=False)
-    for c in sh("docker", "ps", "-aq", "--filter", "label=gpucoord.instance=gpucoord-it").stdout.split():
+    for c in sh("docker", "ps", "-aq", "--filter", "label=gpulake.instance=gpulake-it").stdout.split():
         sh("docker", "rm", "-f", c, check=False)
     sh("docker", "network", "rm", NET, check=False)
     procs[-1].terminate()
@@ -215,8 +215,8 @@ MCP_IN_SANDBOX = r"""
 import json, os, urllib.request as u
 def rpc(i, method, params=None):
     b = json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params or {}}).encode()
-    r = u.Request(os.environ["GPU_COORD_URL"] + "/mcp", data=b, method="POST", headers={
-        "Authorization": "Bearer " + os.environ["GPU_COORD_TOKEN"], "Content-Type": "application/json",
+    r = u.Request(os.environ["GPULAKE_URL"] + "/mcp", data=b, method="POST", headers={
+        "Authorization": "Bearer " + os.environ["GPULAKE_TOKEN"], "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream"})
     return json.load(u.urlopen(r, timeout=120))
 def tool(i, name, args):
@@ -249,8 +249,8 @@ def test_gpuctl_pool_and_status(env):
 
 
 def test_token_from_other_sandbox_rejected(env):
-    r = sh("docker", "run", "--rm", "--network", NET, "-e", "GPU_COORD_URL=http://10.100.0.1:17071",
-           "-e", "GPU_COORD_TOKEN=" + sh("docker", "exec", SB, "printenv", "GPU_COORD_TOKEN").stdout.strip(),
+    r = sh("docker", "run", "--rm", "--network", NET, "-e", "GPULAKE_URL=http://10.100.0.1:17071",
+           "-e", "GPULAKE_TOKEN=" + sh("docker", "exec", SB, "printenv", "GPULAKE_TOKEN").stdout.strip(),
            "-v", f"{ROOT}/client/gpurun:/usr/local/bin/gpurun:ro", IMAGE, "gpurun", "status", check=False)
     assert r.returncode == 125 and "bound to container" in r.stderr
 
@@ -280,13 +280,13 @@ def test_hardened_sandbox_settings_are_mirrored(env):
                                 capture_output=True, text=True))["lease_id"]
     code = (
         "import json,os,urllib.request as u\n"
-        "h={'Authorization':'Bearer '+os.environ['GPU_COORD_TOKEN'],'Content-Type':'application/json'}\n"
+        "h={'Authorization':'Bearer '+os.environ['GPULAKE_TOKEN'],'Content-Type':'application/json'}\n"
         "b=json.dumps({'argv':['sh','-c','id -u; grep CapEff /proc/self/status; touch /x 2>&1 || echo ro; touch /tmp/y && echo tmp-ok'],"
         "'user':'0:0','cwd':'/work'}).encode()\n"
-        "j=json.load(u.urlopen(u.Request(os.environ['GPU_COORD_URL']+'/v1/leases/%s/jobs','POST',h) if False else "
-        "u.Request(os.environ['GPU_COORD_URL']+'/v1/leases/%s/jobs',data=b,headers=h,method='POST')))\n"
-        "j=json.load(u.urlopen(u.Request(os.environ['GPU_COORD_URL']+'/v1/jobs/'+j['job_id']+'?wait_s=30',headers=h)))\n"
-        "print(u.urlopen(u.Request(os.environ['GPU_COORD_URL']+'/v1/jobs/'+j['job_id']+'/logs',headers=h)).read().decode())\n"
+        "j=json.load(u.urlopen(u.Request(os.environ['GPULAKE_URL']+'/v1/leases/%s/jobs','POST',h) if False else "
+        "u.Request(os.environ['GPULAKE_URL']+'/v1/leases/%s/jobs',data=b,headers=h,method='POST')))\n"
+        "j=json.load(u.urlopen(u.Request(os.environ['GPULAKE_URL']+'/v1/jobs/'+j['job_id']+'?wait_s=30',headers=h)))\n"
+        "print(u.urlopen(u.Request(os.environ['GPULAKE_URL']+'/v1/jobs/'+j['job_id']+'/logs',headers=h)).read().decode())\n"
     ) % (lease, lease)
     r = subprocess.run(["docker", "exec", hard, "python3", "-c", code], capture_output=True, text=True, timeout=60)
     out = r.stdout
@@ -328,9 +328,9 @@ def test_gpus_handed_over_only_after_old_job_dies(env):
 
 
 def test_sandbox_token_rejected_from_host(env):
-    tok = sh("docker", "exec", SB, "printenv", "GPU_COORD_TOKEN").stdout.strip()
+    tok = sh("docker", "exec", SB, "printenv", "GPULAKE_TOKEN").stdout.strip()
     r = subprocess.run([os.path.join(ROOT, "client", "gpurun"), "status"], capture_output=True, text=True,
-                       env=dict(os.environ, GPU_COORD_URL=f"http://127.0.0.1:{PORT}", GPU_COORD_TOKEN=tok))
+                       env=dict(os.environ, GPULAKE_URL=f"http://127.0.0.1:{PORT}", GPULAKE_TOKEN=tok))
     assert r.returncode == 125 and "belongs to a sandbox" in r.stderr
 
 
@@ -338,7 +338,7 @@ def test_docker_args_keeps_token_off_command_line(env):
     out = sh(*env["gpuctl"], "docker-args", "--user", "it", "--agent", "args-check").stdout
     assert "gct_" not in out and "--env-file" in out
     path = out.split("--env-file")[1].split()[0]
-    assert oct(os.stat(path).st_mode & 0o777) == "0o600" and "GPU_COORD_TOKEN=gct_" in open(path).read()
+    assert oct(os.stat(path).st_mode & 0o777) == "0o600" and "GPULAKE_TOKEN=gct_" in open(path).read()
     sh(*env["gpuctl"], "token", "revoke", "--user", "it", "--agent", "args-check")
     assert not os.path.exists(path)
 
@@ -392,7 +392,7 @@ def test_mcp_stdio_bridge(env):
                        capture_output=True, text=True, timeout=60)
     out = {o["id"]: o for o in map(json.loads, r.stdout.splitlines())}
     assert set(out) == {1, 2, 3, 4}, r.stdout + r.stderr          # no reply to the notification
-    assert out[1]["result"]["serverInfo"]["name"] == "gpucoord"
+    assert out[1]["result"]["serverInfo"]["name"] == "gpulake"
     assert "gpu_request" in {t["name"] for t in out[2]["result"]["tools"]}
     assert json.loads(out[3]["result"]["content"][0]["text"])["agent"] == "it/agent-1"
     assert out[4]["result"]["isError"] is True
@@ -414,10 +414,10 @@ def test_retry_denied_waits_for_own_leases(env):
     assert "retrying" in r.stderr
     # the job container carries the sandbox label (Harbor teardown waits on it)
     j = jout(ex("gpurun", "--detach", g["lease_id"], "--", "sleep", "30"))
-    names = sh("docker", "ps", "--filter", f"label=gpucoord.sandbox={SB}", "--format", "{{.Names}}").stdout.split()
+    names = sh("docker", "ps", "--filter", f"label=gpulake.sandbox={SB}", "--format", "{{.Names}}").stdout.split()
     assert len(names) == 1, names
     ex("gpurun", "release", g["lease_id"])
-    wait_for(lambda: not sh("docker", "ps", "-q", "--filter", f"label=gpucoord.sandbox={SB}").stdout.strip(), 60)
+    wait_for(lambda: not sh("docker", "ps", "-q", "--filter", f"label=gpulake.sandbox={SB}").stdout.strip(), 60)
     assert j["job_id"]
 
 
@@ -442,7 +442,7 @@ def test_foreign_process_on_leased_gpu(env):
     wait_for(lambda: "context ready" in ex("gpurun", "logs", j).stdout, 60)
     time.sleep(4)                                   # a few ticks with our own context on the GPU
     assert nforeign() == base, view()               # own job: not foreign
-    fname = "gpucoord-it-foreign"
+    fname = "gpulake-it-foreign"
     sh("docker", "rm", "-f", fname, check=False)
     sh("docker", "run", "-d", "--rm", "--name", fname, "--gpus", f"device={uuid}",
        "-v", f"{ROOT}/tests/cuda_ctx.py:/c.py:ro", IMAGE, "python3", "/c.py", "120")
@@ -450,8 +450,8 @@ def test_foreign_process_on_leased_gpu(env):
         wait_for(lambda: nforeign() == base + 1, 60)
         # the agent is told on its next call of any kind (here: a job view, which doesn't show the lease)
         r = ex("python3", "-c", "import json,os,urllib.request as u;"
-               "q=u.Request(os.environ['GPU_COORD_URL']+'/v1/jobs/" + j + "',"
-               "headers={'Authorization':'Bearer '+os.environ['GPU_COORD_TOKEN']});"
+               "q=u.Request(os.environ['GPULAKE_URL']+'/v1/jobs/" + j + "',"
+               "headers={'Authorization':'Bearer '+os.environ['GPULAKE_TOKEN']});"
                "print(json.dumps(json.load(u.urlopen(q))))")
         notices = json.loads(r.stdout).get("notices") or []
         if base == 0:
@@ -487,12 +487,12 @@ def test_snapshot_job_sees_changes_outside_the_workspace(env):
     assert open(os.path.join(env["ws"], "from-job.txt")).read() == "ws\n"
     assert ex("test", "-e", "/opt/from-job.txt").returncode != 0
     # sandbox default via env, and the job view records it; the snapshot image is removed afterwards
-    j = jout(subprocess.run(["docker", "exec", "-e", "GPU_COORD_SNAPSHOT=1", SB, "gpurun", "--detach", lease, "--",
+    j = jout(subprocess.run(["docker", "exec", "-e", "GPULAKE_SNAPSHOT=1", SB, "gpurun", "--detach", lease, "--",
                              "cat", "/opt/snapcheck.txt"], capture_output=True, text=True, timeout=300))
     assert j["snapshot"] is True and j["snapshot_s"] >= 0, j
     wait_for(lambda: "patched" in ex("gpurun", "logs", j["job_id"]).stdout, 60)
     wait_for(lambda: not sh("docker", "image", "ls", "-q", "--filter",
-                            "label=gpucoord.snapshot=gpucoord-it").stdout.strip(), 60)
+                            "label=gpulake.snapshot=gpulake-it").stdout.strip(), 60)
     jout(ex("gpurun", "release", lease))
     ex("rm", "-f", "/opt/snapcheck.txt")
 

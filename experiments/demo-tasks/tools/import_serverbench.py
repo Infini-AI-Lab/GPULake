@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Import a ServerBench task into a gpucoord demo task (serverbench-qwen38-27b-int4), or check that it is in step.
+"""Import a ServerBench task into a gpulake demo task (serverbench-qwen38-27b-int4), or check that it is in step.
 
 ServerBench (https://github.com/Infini-AI-Lab/Server-Bench) owns the task: its starter (demo/), its packaged
 evaluator (tests/final_verdict, tests/replay-verify), its data (contract.yaml; reference.yaml without the private

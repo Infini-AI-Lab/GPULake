@@ -2,8 +2,8 @@
   "mcpServers": {
     "gpu": {
       "type": "http",
-      "url": "${GPU_COORD_URL}/mcp",
-      "headers": { "Authorization": "Bearer ${GPU_COORD_TOKEN}" }
+      "url": "${GPULAKE_URL}/mcp",
+      "headers": { "Authorization": "Bearer ${GPULAKE_TOKEN}" }
     }
   }
 }

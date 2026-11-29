@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Grader for serve-ming-tts. Runs on one GPU (a gpucoord verifier lease), no network.
+"""Grader for serve-ming-tts. Runs on one GPU (a gpulake verifier lease), no network.
 
   1. start `bash /app/serve.sh` (its own process group), wait for GET /health (at most 10 min), warm up
   2. held-out set: 50 sentences (never shown to the agent), all at once

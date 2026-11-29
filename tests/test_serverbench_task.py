@@ -1,4 +1,4 @@
-"""The ServerBench task imported as a gpucoord demo task (experiments/demo-tasks/serverbench-qwen38-27b-int4)."""
+"""The ServerBench task imported as a gpulake demo task (experiments/demo-tasks/serverbench-qwen38-27b-int4)."""
 import json
 import os
 import subprocess

@@ -20,7 +20,7 @@ What makes agents share well:
    the GPU is free and gives it back when it exits; the agent keeps working and collects the result with
    `gpurun job J --wait`. No lease is held while the agent thinks. With `--snapshot` the job runs the sandbox
    as it was at submit time, so the agent can keep editing.
-2. **The playbook** in the agents' instructions and skill (`integrations/skill/gpucoord/SKILL.md`,
+2. **The playbook** in the agents' instructions and skill (`integrations/skill/gpulake/SKILL.md`,
    `integrations/{claude-code/CLAUDE.md,codex/AGENTS.md}`): compile and check on the CPU, submit each GPU step
    as a short job with an honest time limit, freeze the candidate in its own directory, put several
    measurements in one job, keep one or two jobs in flight.

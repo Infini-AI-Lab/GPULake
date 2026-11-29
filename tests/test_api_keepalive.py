@@ -5,8 +5,8 @@ import json
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from gpucoord import api
-from gpucoord.coordinator import ApiError
+from gpulake import api
+from gpulake.coordinator import ApiError
 
 
 async def _client(monkeypatch, delay, fail=False, none=False):

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Grader for serverbench-qwen38-27b-int4: ServerBench's final verdict for qwen3_8_27b_int4_standard_1xH200, run in
-a gpucoord verifier GPU job (one H200, the graded /app, no network).
+a gpulake verifier GPU job (one H200, the graded /app, no network).
 
 1. Cold-start `bash /app/serve.sh` (900 s to GET /health), the protocol and near-maximum-context probes, the AgentX
    `inferencex-agentx-mvp` replay for 1800 s at the load /app/concurrency.json declares, on a seed from the

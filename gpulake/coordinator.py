@@ -18,9 +18,9 @@ from .inventory import resolve
 from .policy import Decision, Policy, usage
 from .runner import GpuFault, MachineUnavailable, GONE, RunnerError, Sandbox
 
-LOST = "machine lost: "   # (gpucoord.remote.LOST) a job error meaning the machine failed, not the job
+LOST = "machine lost: "   # (gpulake.remote.LOST) a job error meaning the machine failed, not the job
 
-log = logging.getLogger("gpucoord")
+log = logging.getLogger("gpulake")
 
 OPEN = "('queued','granted')"
 
@@ -42,7 +42,7 @@ class Principal:
 
 
 def _proc_info(pid: int) -> str:
-    if pid >= 1 << 32:   # a process on an owned server (gpucoord.remote PodBackend.ns_pid)
+    if pid >= 1 << 32:   # a process on an owned server (gpulake.remote PodBackend.ns_pid)
         return f"pid {pid & 0xffffffff} on a remote server"
     def rd(name):
         try:
@@ -213,7 +213,7 @@ class Coordinator:
 
     async def authenticate(self, token: str | None, remote: str | None) -> Principal:
         if not token:
-            raise ApiError(401, "missing bearer token (GPU_COORD_TOKEN)")
+            raise ApiError(401, "missing bearer token (GPULAKE_TOKEN)")
         r = self.store.one("SELECT * FROM tokens WHERE hash=?", _hash(token))
         now = self.clock()
         if not r or r["revoked"] or (r["expires"] and r["expires"] < now):
@@ -452,7 +452,7 @@ class Coordinator:
         self.store.update_job(jid, lease_id=nl)
         try:
             with open(self.runner.log_path(jid), "a") as f:
-                f.write(f"\n[gpucoord] {why}: J{jid} is rerun from the start on a new machine or other GPUs "
+                f.write(f"\n[gpulake] {why}: J{jid} is rerun from the start on a new machine or other GPUs "
                         f"(attempt {n + 1})\n")
         except Exception:
             pass
@@ -1358,10 +1358,10 @@ class Coordinator:
                 self.schedule()
 
     def _snapshot_choice(self, snapshot, env, sb) -> bool:
-        if snapshot is None:  # per job > the sandbox's GPU_COORD_SNAPSHOT > runner.snapshot
-            sv = (env or {}).get("GPU_COORD_SNAPSHOT")  # the caller's environment (gpurun forwards it) ...
+        if snapshot is None:  # per job > the sandbox's GPULAKE_SNAPSHOT > runner.snapshot
+            sv = (env or {}).get("GPULAKE_SNAPSHOT")  # the caller's environment (gpurun forwards it) ...
             if sv is None:                               # ... else the sandbox container's
-                sv = dict(e.split("=", 1) for e in sb.env if "=" in e).get("GPU_COORD_SNAPSHOT")
+                sv = dict(e.split("=", 1) for e in sb.env if "=" in e).get("GPULAKE_SNAPSHOT")
             snapshot = (sv.strip().lower() in ("1", "true", "yes", "on")) if sv is not None \
                 else bool(self.cfg["runner"].get("snapshot", False))
         return bool(snapshot)
@@ -1758,7 +1758,7 @@ class Coordinator:
         snap = bool(self.cfg["runner"].get("snapshot", False))
         sb = self._sb_cache.get(p.container, (0, None))[1] if p.container else None
         if sb is not None:
-            sv = dict(e.split("=", 1) for e in sb.env if "=" in e).get("GPU_COORD_SNAPSHOT")
+            sv = dict(e.split("=", 1) for e in sb.env if "=" in e).get("GPULAKE_SNAPSHOT")
             if sv is not None:
                 snap = sv.strip().lower() in ("1", "true", "yes", "on")
         return {"agent": f"{p.user}/{p.agent}", "sandbox": p.container,

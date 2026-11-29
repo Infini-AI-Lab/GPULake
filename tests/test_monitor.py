@@ -1,12 +1,12 @@
-"""gpucoord.monitor: the live state (open leases, recent samples, budget, Harbor results) and the HTTP server."""
+"""gpulake.monitor: the live state (open leases, recent samples, budget, Harbor results) and the HTTP server."""
 import json
 import threading
 import time
 import urllib.request
 from http.server import ThreadingHTTPServer
 
-from gpucoord import monitor
-from gpucoord.store import Store
+from gpulake import monitor
+from gpulake.store import Store
 
 U0 = "GPU-aaaa"
 

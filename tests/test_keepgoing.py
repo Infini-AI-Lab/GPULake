@@ -6,7 +6,7 @@ import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location(
-    "keepgoing", os.path.join(ROOT, "integrations", "harbor", "gpucoord_harbor", "keepgoing.py"))
+    "keepgoing", os.path.join(ROOT, "integrations", "harbor", "gpulake_harbor", "keepgoing.py"))
 kg = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(kg)
 

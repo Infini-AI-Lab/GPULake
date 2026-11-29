@@ -1,4 +1,4 @@
-"""Checks of gpucoord_harbor that need Harbor installed but no Docker/GPUs. Run by tests/test_harbor.py
+"""Checks of gpulake_harbor that need Harbor installed but no Docker/GPUs. Run by tests/test_harbor.py
 with the Python that has Harbor:  <harbor-python> tests/harbor_unit.py"""
 import json
 import sys
@@ -12,26 +12,26 @@ from harbor.models.task.config import EnvironmentConfig, NetworkMode, NetworkPol
 from harbor.models.trial.paths import TrialPaths  # noqa: E402
 from harbor.utils.scripts import build_execution_command  # noqa: E402
 
-from gpucoord_harbor import GpucoordDockerEnvironment as Env  # noqa: E402
+from gpulake_harbor import GpulakeDockerEnvironment as Env  # noqa: E402
 
 
 def make(policy=None, **kw):
     tmp = Path(tempfile.mkdtemp())
     (tmp / "environment").mkdir()
     (tmp / "environment/Dockerfile").write_text("FROM python:3.12-slim\n")
-    cfg = tmp / "gpucoord.yaml"
+    cfg = tmp / "gpulake.yaml"
     cfg.write_text(json.dumps({"server": {"public_url": "http://10.9.8.7:7070", "admin_socket": str(tmp / "a.sock")}}))
     tp = TrialPaths(tmp / "trial")
     tp.mkdir()
     return Env(environment_dir=tmp / "environment", environment_name="t", session_id="task__abc__env",
                trial_paths=tp, task_env_config=EnvironmentConfig(gpus=2), network_policy=policy,
-               gpucoord_config=str(cfg), **kw)
+               gpulake_config=str(cfg), **kw)
 
 
 def main():
     e = make()
     assert e.capabilities.gpus is True                           # tasks with gpus = N are accepted
-    assert e._gc_verifier_gpus == 2 and make(gpucoord_verifier_gpus=0)._gc_verifier_gpus == 0
+    assert e._gc_verifier_gpus == 2 and make(gpulake_verifier_gpus=0)._gc_verifier_gpus == 0
     assert e._docker_compose_paths[-1] == e._gc_override         # our override is applied last
     assert e._effective_gpus == 0                                 # the sandbox itself never reserves GPUs
     if hasattr(e, "auto_mounting"):                               # Harbor >= 0.25: /logs must be bind-mounted
@@ -56,20 +56,20 @@ def main():
     main_svc = json.loads(e._gc_override.read_text())["services"]["main"]
     assert main_svc["volumes"][:2] == ["/work", "/tests"]
     assert main_svc["volumes"][2].endswith("client/gpurun:/usr/local/bin/gpurun:ro")
-    assert main_svc["environment"]["GPU_COORD_URL"] == "http://10.9.8.7:7070"
+    assert main_svc["environment"]["GPULAKE_URL"] == "http://10.9.8.7:7070"
     assert "deploy" not in main_svc and "devices" not in main_svc
-    assert main_svc["environment"]["GPU_COORD_SNAPSHOT"] == "0"
+    assert main_svc["environment"]["GPULAKE_SNAPSHOT"] == "0"
     import shutil as _sh
     if _sh.which("claude"):                                       # host CLI mounts (optional kwarg)
-        cl = make(gpucoord_agent_clis=["claude"])
+        cl = make(gpulake_agent_clis=["claude"])
         cl._gc_image_workdir = lambda: "/work"
         cl._gc_write_override()
         vols = json.loads(cl._gc_override.read_text())["services"]["main"]["volumes"]
         assert any(v.endswith(":/usr/local/bin/claude:ro") for v in vols), vols
-        sn = make(gpucoord_snapshot=True)
+        sn = make(gpulake_snapshot=True)
     sn._gc_image_workdir = lambda: "/work"
     sn._gc_write_override()
-    assert json.loads(sn._gc_override.read_text())["services"]["main"]["environment"]["GPU_COORD_SNAPSHOT"] == "1"
+    assert json.loads(sn._gc_override.read_text())["services"]["main"]["environment"]["GPULAKE_SNAPSHOT"] == "1"
     # network policies always let the coordinator through
     host = "10.9.8.7"
     assert e._gc_policy(NetworkPolicy()).network_mode == NetworkMode.PUBLIC
@@ -81,11 +81,11 @@ def main():
     if getattr(off, "_enable_egress_control", False):          # Harbor >= 0.2x: egress sidecar
         assert off._env_vars.egress_control_initial_network_mode == "allowlist"
         assert off._env_vars.egress_control_initial_allowed_hosts == host
-    from gpucoord_harbor import GpucoordPlugin
-    from gpucoord_harbor.environment import ENVIRONMENTS
+    from gpulake_harbor import GpulakePlugin
+    from gpulake_harbor.environment import ENVIRONMENTS
     last = make()
     assert ENVIRONMENTS[last._gc_trial] is last                   # plugin hooks find the trial's env
-    assert callable(GpucoordPlugin().on_job_start)
+    assert callable(GpulakePlugin().on_job_start)
     print("harbor unit checks ok")
 
 

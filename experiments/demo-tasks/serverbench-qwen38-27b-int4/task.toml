@@ -9,14 +9,14 @@ artifacts = [
 ]
 
 [task]
-name = "gpucoord-demo/serverbench-qwen38-27b-int4"
-description = "ServerBench's qwen3_8_27b_int4_standard task on 1x H200 (https://github.com/Infini-AI-Lab/Server-Bench): build the serving system for RedHatAI/Qwen3.8-27B-INT4 that earns the most latency-qualified token value per dollar of GPU time on a replay of real coding-agent sessions (AgentX inferencex-agentx-mvp, 1800 s), with replay-fidelity, EOS and held-out-answer correctness as hard gates. The sandbox has no GPU: GPU time comes from gpucoord."
-keywords = ["gpucoord", "serverbench", "llm-serving", "dollars_per_dollar", "agentx"]
+name = "gpulake-demo/serverbench-qwen38-27b-int4"
+description = "ServerBench's qwen3_8_27b_int4_standard task on 1x H200 (https://github.com/Infini-AI-Lab/Server-Bench): build the serving system for RedHatAI/Qwen3.8-27B-INT4 that earns the most latency-qualified token value per dollar of GPU time on a replay of real coding-agent sessions (AgentX inferencex-agentx-mvp, 1800 s), with replay-fidelity, EOS and held-out-answer correctness as hard gates. The sandbox has no GPU: GPU time comes from gpulake."
+keywords = ["gpulake", "serverbench", "llm-serving", "dollars_per_dollar", "agentx"]
 
 [metadata]
 difficulty = "hard"
 category = "llm-serving"
-tags = ["gpucoord-demo", "serverbench", "llm-serving"]
+tags = ["gpulake-demo", "serverbench", "llm-serving"]
 serverbench_task = "qwen3_8_27b_int4_standard_1xH200"
 objective = "dollars_per_dollar"
 
@@ -27,7 +27,7 @@ network_mode = "no-network"
 
 [agent]
 timeout_sec = 28800.0
-# The agent reaches its LLM API and nothing else (gpucoord's environment adds the coordinator).
+# The agent reaches its LLM API and nothing else (gpulake's environment adds the coordinator).
 network_mode = "allowlist"
 allowed_hosts = ["api.anthropic.com", "api.openai.com", "chatgpt.com", "auth.openai.com"]
 
@@ -35,6 +35,6 @@ allowed_hosts = ["api.anthropic.com", "api.openai.com", "chatgpt.com", "auth.ope
 build_timeout_sec = 5400.0
 cpus = 16
 memory_mb = 131072
-# The verifier leases one GPU; the agent leases GPUs from gpucoord (its budget: harbor_demo.py --agent-gpu-hours).
+# The verifier leases one GPU; the agent leases GPUs from gpulake (its budget: harbor_demo.py --agent-gpu-hours).
 gpus = 1
 network_mode = "no-network"

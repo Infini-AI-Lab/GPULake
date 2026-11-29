@@ -1,7 +1,7 @@
 [project]
-name = "gpucoord"
+name = "gpulake"
 version = "0.1.0"
-description = "GPU coordinator for sandboxed coding agents"
+description = "One GPU pool for sandboxed coding agents: local GPUs, your servers and rented GPUs behind one lease API"
 requires-python = ">=3.10"
 dependencies = ["aiohttp>=3.9", "pyyaml", "nvidia-ml-py"]
 
@@ -11,15 +11,15 @@ modal = ["modal>=1.0"]       # provider: modal
 daytona = ["daytona"]         # provider: daytona
 
 [project.scripts]
-gpu-coordinatord = "gpucoord.daemon:main"
-gpuctl = "gpucoord.gpuctl:main"
+gpu-coordinatord = "gpulake.daemon:main"
+gpuctl = "gpulake.gpuctl:main"
 
 [build-system]
 requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["gpucoord"]
+packages = ["gpulake"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

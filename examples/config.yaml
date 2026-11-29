@@ -1,10 +1,10 @@
-# gpu-coordinatord config. Everything here is optional; see gpucoord/config.py for defaults.
+# gpu-coordinatord config. Everything here is optional; see gpulake/config.py for defaults.
 server:
   listen: ["127.0.0.1:7070", "10.100.0.1:7070"]   # 10.100.0.1 = docker0 on this host
-  public_url: http://10.100.0.1:7070               # what sandboxes get as GPU_COORD_URL
-  admin_socket: ~/.gpucoord/admin.sock               # gpuctl; keep it short (<100 bytes)
-  db: ~/.gpucoord/gpucoord.db
-  log_dir: ~/.gpucoord/logs
+  public_url: http://10.100.0.1:7070               # what sandboxes get as GPULAKE_URL
+  admin_socket: ~/.gpulake/admin.sock               # gpuctl; keep it short (<100 bytes)
+  db: ~/.gpulake/gpulake.db
+  log_dir: ~/.gpulake/logs
 
 pool:
   # GPUs the coordinator manages (indices or UUIDs). Seeds the pool on first start only;

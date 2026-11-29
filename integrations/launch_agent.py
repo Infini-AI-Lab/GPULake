@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch Claude Code or Codex in a Docker sandbox that can lease GPUs from gpucoord.
+"""Launch Claude Code or Codex in a Docker sandbox that can lease GPUs from gpulake.
 
     integrations/launch_agent.py --agent claude --name alice-task7 --workspace ~/work/task7 \
         --image my-agent-image [--prompt "..."] [--cli-from-host] [--auth-from-host] [--keep]
@@ -7,7 +7,7 @@
 Steps:
   1. `gpuctl docker-args` mints a token bound to this container. It goes in a 0600 env file, plus the
      read-only `gpurun` client.
-  2. Starts the sandbox: no GPUs, workspace at /work, this repo read-only at /opt/gpucoord.
+  2. Starts the sandbox: no GPUs, workspace at /work, this repo read-only at /opt/gpulake.
   3. Runs integrations/install_in_sandbox.py inside it: skill, guide, CLAUDE.md / AGENTS.md, MCP server
      "gpu", settings / config.toml.
   4. Runs the agent: headless with --prompt (claude -p / codex exec), otherwise interactive.
@@ -53,11 +53,11 @@ def host_cli(name):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--agent", choices=["claude", "codex"], required=True)
-    ap.add_argument("--name", required=True, help="container name = gpucoord agent name (unique per sandbox)")
+    ap.add_argument("--name", required=True, help="container name = gpulake agent name (unique per sandbox)")
     ap.add_argument("--workspace", required=True, help="host dir mounted at /work")
     ap.add_argument("--image", required=True)
-    ap.add_argument("--user", default=os.environ.get("USER", "agent"), help="gpucoord user (budgets are per user)")
-    ap.add_argument("-c", "--config", default=os.path.expanduser("~/.gpucoord.yaml"))
+    ap.add_argument("--user", default=os.environ.get("USER", "agent"), help="gpulake user (budgets are per user)")
+    ap.add_argument("-c", "--config", default=os.path.expanduser("~/.gpulake.yaml"))
     ap.add_argument("--network", help="docker network to put the sandbox on (created if missing)")
     ap.add_argument("--prompt", help="run headless with this prompt; otherwise start an interactive session")
     ap.add_argument("--model", help="model for the agent CLI")
@@ -85,7 +85,7 @@ def main():
     for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
         if os.environ.get(k):
             extra += ["-e", k]
-    run("docker", "run", "-d", *args, *extra, "-v", f"{ws}:/work", "-w", "/work", "-v", f"{REPO}:/opt/gpucoord:ro",
+    run("docker", "run", "-d", *args, *extra, "-v", f"{ws}:/work", "-w", "/work", "-v", f"{REPO}:/opt/gpulake:ro",
         "-e", "IS_SANDBOX=1",  # lets Claude Code skip permission prompts as root inside the container
         *a.docker_args, "--entrypoint", "sleep", a.image, "infinity", stdout=subprocess.DEVNULL)
     try:
@@ -100,7 +100,7 @@ def main():
                         if a.agent == "claude" else (os.path.expanduser("~/.codex/auth.json"), f"{home}/.codex/auth.json"))
             run("docker", "exec", a.name, "mkdir", "-p", os.path.dirname(dst))
             run("docker", "cp", src, f"{a.name}:{dst}", stdout=subprocess.DEVNULL)
-        run("docker", "exec", a.name, "python3", "/opt/gpucoord/integrations/install_in_sandbox.py", a.agent)
+        run("docker", "exec", a.name, "python3", "/opt/gpulake/integrations/install_in_sandbox.py", a.agent)
 
         if a.agent == "claude":
             cmd = ["claude", "--dangerously-skip-permissions"]

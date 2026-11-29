@@ -13,21 +13,21 @@ DEFAULTS: dict = {
         # Addresses the REST + MCP API binds to. Sandboxes reach the host through the
         # docker0 gateway IP (works from any user-defined bridge network too).
         "listen": ["127.0.0.1:7070", "10.100.0.1:7070"],
-        # URL handed to sandboxes (GPU_COORD_URL).
+        # URL handed to sandboxes (GPULAKE_URL).
         "public_url": "http://10.100.0.1:7070",
         # Host-only admin API (gpuctl). File permissions are the auth.
-        "admin_socket": "~/.gpucoord/admin.sock",
-        "db": "~/.gpucoord/gpucoord.db",
-        "log_dir": "~/.gpucoord/logs",
+        "admin_socket": "~/.gpulake/admin.sock",
+        "db": "~/.gpulake/gpulake.db",
+        "log_dir": "~/.gpulake/logs",
         # This host's GPUs (NVML): "auto" uses them if there are any; false for a laptop or CPU server that
         # only schedules rented GPUs (`backends:`); true to refuse to start without them.
         "local_gpus": "auto",
         "tick": "2s",
         "sample_every": "5s",   # pool GPU utilization samples for `gpuctl report` (0 = off)
         "sample_keep": "3d",
-        # Name of this coordinator; job containers are "<instance>-j<N>" with label gpucoord.instance.
+        # Name of this coordinator; job containers are "<instance>-j<N>" with label gpulake.instance.
         # Give each coordinator on the same Docker host a different one.
-        "instance": "gpucoord",
+        "instance": "gpulake",
     },
     "pool": {
         # GPUs managed by the coordinator (indices or UUIDs). Only used to seed the pool

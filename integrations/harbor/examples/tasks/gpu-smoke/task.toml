@@ -1,9 +1,9 @@
 schema_version = "1.1"
 
 [task]
-name = "gpucoord/gpu-smoke"
-description = "Smoke test: the agent leases a GPU through gpucoord; the verifier runs on a GPU too."
-keywords = ["gpu", "gpucoord"]
+name = "gpulake/gpu-smoke"
+description = "Smoke test: the agent leases a GPU through gpulake; the verifier runs on a GPU too."
+keywords = ["gpu", "gpulake"]
 
 [verifier]
 timeout_sec = 600.0
@@ -13,6 +13,6 @@ timeout_sec = 600.0
 
 [environment]
 build_timeout_sec = 600.0
-# With GpucoordDockerEnvironment the sandbox gets NO devices; this number is what the
-# verifier leases (`gpucoord_verifier_gpus` overrides it) and tells readers the task needs a GPU.
+# With GpulakeDockerEnvironment the sandbox gets NO devices; this number is what the
+# verifier leases (`gpulake_verifier_gpus` overrides it) and tells readers the task needs a GPU.
 gpus = 1

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Install gpucoord guidance and config for Claude Code and/or Codex *inside* a sandbox container.
+"""Install gpulake guidance and config for Claude Code and/or Codex *inside* a sandbox container.
 
-    python3 /opt/gpucoord/integrations/install_in_sandbox.py [claude] [codex]     (default: both)
+    python3 /opt/gpulake/integrations/install_in_sandbox.py [claude] [codex]     (default: both)
 
-Needs GPU_COORD_URL and GPU_COORD_TOKEN in the environment (set by `gpuctl docker-args`).
+Needs GPULAKE_URL and GPULAKE_TOKEN in the environment (set by `gpuctl docker-args`).
 Idempotent: safe to run again. What it writes:
 
-  /etc/gpucoord/env (or ~/.config/gpucoord/env)    URL + token for gpurun (Codex hides *TOKEN* vars)
-  Claude Code: ~/.claude/skills/gpucoord/{SKILL.md,guide.md}, ~/.claude/CLAUDE.md (appended),
+  /etc/gpulake/env (or ~/.config/gpulake/env)    URL + token for gpurun (Codex hides *TOKEN* vars)
+  Claude Code: ~/.claude/skills/gpulake/{SKILL.md,guide.md}, ~/.claude/CLAUDE.md (appended),
                ~/.claude/settings.json (merged), MCP server "gpu" (user scope, or
-               ~/.claude/gpucoord-mcp.json for --mcp-config if the claude CLI is missing)
-  Codex:       $CODEX_HOME/skills/gpucoord/{SKILL.md,guide.md}, $CODEX_HOME/AGENTS.md (appended),
+               ~/.claude/gpulake-mcp.json for --mcp-config if the claude CLI is missing)
+  Codex:       $CODEX_HOME/skills/gpulake/{SKILL.md,guide.md}, $CODEX_HOME/AGENTS.md (appended),
                $CODEX_HOME/config.toml (sandbox/approval defaults + [mcp_servers.gpu])
 """
 import json
@@ -23,20 +23,20 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 HOME = os.path.expanduser("~")
-MARK = "<!-- gpucoord -->"
+MARK = "<!-- gpulake -->"
 
 
 def say(msg):
-    print(f"[gpucoord-install] {msg}")
+    print(f"[gpulake-install] {msg}")
 
 
 def write_env_file(url, tok):
-    for path in ("/etc/gpucoord/env", os.path.join(HOME, ".config/gpucoord/env")):
+    for path in ("/etc/gpulake/env", os.path.join(HOME, ".config/gpulake/env")):
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as f:
-                f.write(f"GPU_COORD_URL={url}\nGPU_COORD_TOKEN={tok}\n")
+                f.write(f"GPULAKE_URL={url}\nGPULAKE_TOKEN={tok}\n")
             say(f"wrote {path}")
             return
         except OSError:
@@ -46,7 +46,7 @@ def write_env_file(url, tok):
 
 def install_skill(dest):
     os.makedirs(dest, exist_ok=True)
-    shutil.copy(os.path.join(HERE, "skill/gpucoord/SKILL.md"), os.path.join(dest, "SKILL.md"))
+    shutil.copy(os.path.join(HERE, "skill/gpulake/SKILL.md"), os.path.join(dest, "SKILL.md"))
     shutil.copy(os.path.join(REPO, "docs/AGENT_GUIDE.md"), os.path.join(dest, "guide.md"))
     say(f"skill -> {dest}")
 
@@ -75,7 +75,7 @@ def merge(a, b):
 
 def install_claude(url, tok):
     d = os.path.join(HOME, ".claude")
-    install_skill(os.path.join(d, "skills/gpucoord"))
+    install_skill(os.path.join(d, "skills/gpulake"))
     append_block(os.path.join(d, "CLAUDE.md"), os.path.join(HERE, "claude-code/CLAUDE.md"))
     sp = os.path.join(d, "settings.json")
     cur = json.load(open(sp)) if os.path.exists(sp) else {}
@@ -87,7 +87,7 @@ def install_claude(url, tok):
     say(f"settings -> {sp}")
     mcp = {"mcpServers": {"gpu": {"type": "http", "url": f"{url}/mcp",
                                   "headers": {"Authorization": f"Bearer {tok}"}}}}
-    mp = os.path.join(d, "gpucoord-mcp.json")
+    mp = os.path.join(d, "gpulake-mcp.json")
     fd = os.open(mp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(mcp, f, indent=2)
@@ -102,13 +102,13 @@ def install_claude(url, tok):
 
 def install_codex(url, tok):
     home = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
-    install_skill(os.path.join(home, "skills/gpucoord"))
+    install_skill(os.path.join(home, "skills/gpulake"))
     append_block(os.path.join(home, "AGENTS.md"), os.path.join(HERE, "codex/AGENTS.md"))
     cp = os.path.join(home, "config.toml")
     cur = open(cp).read() if os.path.exists(cp) else ""
-    tpl = open(os.path.join(HERE, "codex/config.toml")).read().replace("__GPU_COORD_URL__", url)
+    tpl = open(os.path.join(HERE, "codex/config.toml")).read().replace("__GPULAKE_URL__", url)
     top, table = tpl.split("[mcp_servers.gpu]", 1)
-    # drop a previous gpucoord table, then put top-level keys first (TOML: before any [table])
+    # drop a previous gpulake table, then put top-level keys first (TOML: before any [table])
     cur = re.sub(r"(?ms)^\[mcp_servers\.gpu\]\n.*?(?=^\[|\Z)", "", cur)
     tops = [l for l in top.splitlines() if re.match(r"^\w+\s*=", l)
             and not re.search(rf"(?m)^{l.split('=')[0].strip()}\s*=", cur)]
@@ -120,9 +120,9 @@ def install_codex(url, tok):
 
 def main():
     which = [a for a in sys.argv[1:] if a in ("claude", "codex")] or ["claude", "codex"]
-    url, tok = os.environ.get("GPU_COORD_URL"), os.environ.get("GPU_COORD_TOKEN")
+    url, tok = os.environ.get("GPULAKE_URL"), os.environ.get("GPULAKE_TOKEN")
     if not url or not tok:
-        sys.exit("GPU_COORD_URL and GPU_COORD_TOKEN must be set (see `gpuctl docker-args`)")
+        sys.exit("GPULAKE_URL and GPULAKE_TOKEN must be set (see `gpuctl docker-args`)")
     write_env_file(url.rstrip("/"), tok)
     if "claude" in which:
         install_claude(url.rstrip("/"), tok)

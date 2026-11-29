@@ -1,6 +1,6 @@
-## GPUs (gpucoord)
+## GPUs (gpulake)
 
-This sandbox has no GPUs; it shares GPUs with other agents through the `gpucoord` skill. Hold a GPU only
+This sandbox has no GPUs; it shares GPUs with other agents through the `gpulake` skill. Hold a GPU only
 while something runs on it:
 
 - Do CPU work (edits, builds, `nvcc`, CPU checks) without any GPU. Compile for the GPU that
@@ -27,4 +27,4 @@ while something runs on it:
   editing installed libraries or `pip install` outside it, add `--snapshot`.
 - Before finishing a task, run `gpurun status` and release anything still open.
 
-Full guide: ~/.claude/skills/gpucoord/guide.md
+Full guide: ~/.claude/skills/gpulake/guide.md

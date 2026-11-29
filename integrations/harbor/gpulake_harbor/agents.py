@@ -1,7 +1,7 @@
 """Harbor's Claude Code and Codex agents, resumed until the task's time is up (see keepgoing.py).
 
     agents:
-      - import_path: gpucoord_harbor.agents:KeepGoingClaudeCode      # or gpucoord_harbor.agents:KeepGoingCodex
+      - import_path: gpulake_harbor.agents:KeepGoingClaudeCode      # or gpulake_harbor.agents:KeepGoingCodex
         model_name: anthropic/claude-sonnet-5-5
         kwargs: {budget_s: 18000, min_left_s: 1200}
 """
