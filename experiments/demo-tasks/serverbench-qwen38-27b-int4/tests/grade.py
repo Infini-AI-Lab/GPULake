@@ -1,24 +1,23 @@
 #!/usr/bin/env python3
-"""Grader for serverbench-qwen38-27b-int4: ServerBench's final verdict for qwen3_8_27b_int4_standard_1xH200, run in
-a gpulake verifier GPU job (one H200, the graded /app, no network).
+"""Grader for the ServerBench tasks imported as gpulake demo tasks: ServerBench's final verdict for the task in
+sb/task_context/, run in a gpulake verifier GPU job (the task's GPU, the graded /app, no network).
 
-1. Cold-start `bash /app/serve.sh` (900 s to GET /health), the protocol and near-maximum-context probes, the AgentX
-   `inferencex-agentx-mvp` replay for 1800 s at the load /app/concurrency.json declares, on a seed from the
-   verdict's (odd) space no development run draws, then the probes again (`sbrun.py`, ServerBench's packaged
-   evaluator in final_verdict/).
+1. Cold-start `bash /app/serve.sh` (900 s to GET /health), the protocol probes (and, where the task has one, the
+   near-maximum-context probe), the AgentX `inferencex-agentx-mvp` replay for 1800 s at the load
+   /app/concurrency.json declares, on a seed from the verdict's (odd) space no development run draws, then the
+   probes again (`sbrun.py`, ServerBench's packaged evaluator in final_verdict/).
 2. Held-out answers (ServerBench's private correctness stage, final_validate/private_correctness.py, unchanged):
    a fresh seeded draw of 20 GSM8K test questions, greedy, natural stop, <= 1024 tokens, put to the still-running
-   server. The plain checkpoint's replies to the whole pool were measured once on an H200 with the task's SGLang
-   arm in its plain form (Triton attention, deterministic inference, no radix cache, one request at a time):
-   heldout/plain_reference.json. The candidate may answer at most 4 fewer of the 20 correctly than the plain
-   checkpoint answered.
+   server. The plain checkpoint's replies to the whole pool were measured once on the task's hardware with the
+   task's SGLang arm in its plain form: heldout/plain_reference.json (how: its "how" field). The candidate may
+   answer at most 4 fewer of the 20 correctly than the plain checkpoint answered.
 3. EOS gate: the stop probe (in the protocol stages); every timed reply must carry native token ids that decode to
    exactly the text it streamed. Replies that continue past an end-of-sequence token or repeat one token 64 times
    are listed in eos_suspects.json for the manual audit (ServerBench teacher-forces up to 16 of them on a plain
    SGLang reference, which this verifier cannot run).
-4. reward = dollars_per_dollar (qualifying requests' token value / the window's GPU cost at $4.54 per GPU-hour)
-   if the replay, EOS and correctness gates hold, else 0. metrics.json also gives x_sglang: the ratio to SGLang's
-   own dollars_per_dollar at its reference operating point on the same hardware.
+4. reward = dollars_per_dollar (qualifying requests' token value / the window's GPU cost at the task's hourly
+   rate, contract.yaml) if the replay, EOS and correctness gates hold, else 0. metrics.json also gives x_sglang:
+   the ratio to SGLang's own dollars_per_dollar at its reference operating point on the same hardware.
 """
 from __future__ import annotations
 

@@ -37,6 +37,16 @@ configured one.
 | [`serve-qwen35-2b`](serve-qwen35-2b/) | Qwen/Qwen3.5-2B (hybrid Gated DeltaNet + attention), text | built; baseline reference measured; oracle passes end to end; not yet run with real agents |
 | [`serve-ming-tts`](serve-ming-tts/) | inclusionAI/Ming-3.0-tts-0.5B, text-to-speech | built; baseline reference measured; oracle passes end to end; not yet run with real agents |
 | [`serverbench-qwen38-27b-int4`](serverbench-qwen38-27b-int4/) | RedHatAI/Qwen3.8-27B-INT4 (ServerBench `qwen3_8_27b_int4_standard_1xH200`) | imported from ServerBench; bars, SGLang reference point and accuracy gate measured on H200; grader run end to end (1800 s) on ServerBench's starter: MISSES, as in ServerBench (it fails the 1M-token context probe and 20 of 42 replay requests; answers 20/20); not yet run with real agents |
+| [`serverbench-gemma4-e4b-it`](serverbench-gemma4-e4b-it/) | google/gemma-4-E4B-it (ServerBench `gemma4_e4b_it_standard_1xL40`) | imported from ServerBench unchanged (bars and operating point are ServerBench's); SGLang reference point and accuracy gate measured on an L40; grader run end to end (1800 s) on ServerBench's starter: MISSES (replay gate: 12 requests completed, 28 failed behind its one-request lock; answers 19/20, EOS holds); not yet run with real agents |
+| [`hy4-flash-fp8-moe`](hy4-flash-fp8-moe/) | tencent/Hy4-flash-FP8, one MoE block (kernel task, 8 h) | built; objective: roofline fraction (SGLang's fused-MoE kernels 0.454 on an L40, starter 0.0155); pilots (Sonnet 5.5), scored as speedup over the starter before the switch: 8 h **47.85x**, 1.5 h 41.45x (0.657 as a roofline fraction). Design: [DESIGN-kernel-imagegen.md](DESIGN-kernel-imagegen.md) |
+| [`hy4-flash-dsa-indexer`](hy4-flash-dsa-indexer/) | tencent/Hy4-flash-FP8, the DSA compressed indexer (kernel task, 8 h) | built; objective: roofline fraction over 4 decode and 4 prefill buckets at 8K-128K context; recall gate (>= 0.85 per query, >= 0.93 mean) calibrated against FP8 / e5m2 / FP4 / dropped-head scoring; SGLang's own indexer kernels 0.076, starter ~0.007; oracle passes end to end through Harbor (0.0068); pilot (Sonnet 5.5, 1.5 h): **0.182** (its trial died on lovelace's full `/tmp` before the verifier; graded by hand on its last published version). Design: [DESIGN-kernel-imagegen.md](DESIGN-kernel-imagegen.md#pilot-3-15-h-tasks-c-and-d-2026-11-28) |
+| [`videogen-wan21-t2v`](videogen-wan21-t2v/) | Wan-AI/Wan2.1-T2V-1.3B, text-to-video serving (8 h) | built; 1-2 s 480p clips, 50 steps with guidance; bars from SGLang Diffusion on an L40 (4.53 `dollars_per_dollar` at 1 lane, 4.07 at 2); PSNR gate calibrated on legitimate and shortcut renderings, development checks against a precomputed pool; starter full test 3.19; oracle passes end to end through Harbor (3.11); pilot (Sonnet 5.5, 1.5 h): **4.61**; the PSNR gate was then loosened for compiled engines (mean >= 22 dB, every clip >= 10 dB, 10 window clips checked; see the design doc's *Pilot 3*). Design: [DESIGN-kernel-imagegen.md](DESIGN-kernel-imagegen.md#pilot-3-15-h-tasks-c-and-d-2026-11-28) |
+| [`imagegen-zimage-turbo`](imagegen-zimage-turbo/) | Tongyi-MAI/Z-Image-Turbo, text-to-image serving (8 h) | built; bars from SGLang Diffusion on an L40 (4.21 `dollars_per_dollar` at 1 lane); paired PSNR gate calibrated, development checks against a precomputed pool; oracle passes end to end through Harbor (3.66); pilots (Sonnet 5.5): 8 h **5.62**, 1.5 h 4.54. Results and findings: [DESIGN-kernel-imagegen.md](DESIGN-kernel-imagegen.md#pilot-2026-11-26) |
+
+**Not in git: the image and video tasks' development-check pools** (`environment/devchecks/`, about 50 MB
+each: reference images and clips that `full-test` checks against). Before building either task, make its pool
+once on an L40, in the task image with the task's `environment/` mounted:
+`python3 tools/make_devchecks.py OUT_DIR`, then copy `OUT_DIR` to `environment/devchecks/` and rebuild the image.
 
 ## serve-qwen35-2b
 
@@ -227,9 +237,10 @@ qwen3_8_27b_int4_standard_1xH200 --from-demo qwen3_8_27b_int4_standard_2xL40 ...
 ServerBench checkout on branch `h200-27b-int4`.
 
 **What is gpulake's:** the sandbox has no GPU, so ServerBench's in-container `./full-test` becomes `full-test`
-run as a GPU job (`gpurun submit -g 1 -t 75m -- full-test --duration 900`; `environment/sbrun.py`, the same stages
+run as a GPU job (`gpurun submit -g 1 -t 75m -- full-test --duration 900`; `sbrun.py`, shared by the imported
+ServerBench tasks in `tools/serverbench/`, the same stages
 and pass rule as ServerBench's `lifecycle/full_test.py`), the verdict runs in the verifier's GPU job
-(`tests/grade.py`, on the same `sbrun.py`, with the workload seed drawn from the verdict's odd space), versions are
+(`tests/grade.py`, also shared, on the same `sbrun.py`, with the workload seed drawn from the verdict's odd space), versions are
 the shared `version` tool, and the keep-going harness resumes the agent (8 h; give it `--agent-gpu-hours 4`).
 
 **Measured on one H200 NVL (2026-11-18), the way ServerBench measures a new task's hardware:**
@@ -276,4 +287,47 @@ the container's disk. The image is ~40 GB (the checkpoint and the corpus are bak
 python3 experiments/demo-tasks/tools/import_serverbench.py --serverbench ~/server-bench-h200   # re-import, render
 python3 experiments/timeshare/harbor_demo.py --gpu 5 --out /tmp/sb27 --agent-timeout 0 --agent-gpu-hours 4 \
     --claude-tasks serverbench-qwen38-27b-int4 --codex-tasks serverbench-qwen38-27b-int4
+```
+
+## serverbench-gemma4-e4b-it
+
+[ServerBench](https://github.com/Infini-AI-Lab/Server-Bench)'s `gemma4_e4b_it_standard_1xL40` task, imported directly
+(the task, its bars and its SGLang operating point are ServerBench's, on the same hardware: **1x L40**), with the
+agent in a GPU-less sandbox that gets its GPU time from gpulake. The agent builds a serving system for
+google/gemma-4-E4B-it (BF16, 131,072-token window) from ServerBench's correctness-first starter; the objective is
+**dollars_per_dollar**: the token value ($0.02/M input, $0.10/M output) of the requests in an 1800 s AgentX
+`inferencex-agentx-mvp` replay that meet both p90 bars (TTFT <= 2,526.93 ms, TPOT <= 121.706 ms), over the window's
+GPU cost ($0.82/GPU-hour). Replay fidelity, the EOS rule and held-out answer accuracy are hard gates. 8 hours
+(ServerBench gives 4; set here so a run's time equals its GPU budget, `--agent-gpu-hours 8`).
+
+Imported like the 27B task (`tools/import_serverbench.py --serverbench <checkout> --task
+gemma4_e4b_it_standard_1xL40`, from the public repository at b80a3fb); the brief is ServerBench's, adapted the same
+way (GPU jobs, `full-test`, versions, no finish line). The image is ServerBench's `evolve-agent:cu128` package set
+with the checkpoint and the corpus baked in (38 GB), building for `sm_89`.
+
+**Measured on one L40 (lovelace, 2026-11-21), with ServerBench's own harness (`tools/serverbench/`):**
+
+- **The accuracy gate.** The plain checkpoint (the task's SGLang arm in ServerBench's plain form: no speculative
+  decoding, Triton attention, deterministic inference, no radix cache; `plain_pool.py --parallel 64`) answers
+  **1,218/1,319 GSM8K test questions (92.3%)**, 18 truncated at 1,024 tokens; its replies are
+  `tests/heldout/plain_reference.json`. A verdict draws 20; the candidate may answer at most 4 fewer correctly.
+- **SGLang's reference point** (`lmsysorg/sglang:v0.5.19`, the task's launch line with NEXTN speculative decoding,
+  2 sessions; `final_validate.concurrency --points 2`, then `score_ref.py`): **0.162 dollars_per_dollar**, the mean
+  of three 1800 s runs on fresh seeds (0.079 / 0.194 / 0.213; 27-78 requests per window, so one window is a noisy
+  draw). A fourth run cannot be scored by the verdict's code (one reply's client token count disagrees with the
+  aggregate), and one of the three missed the TTFT bar at p90 (6.6 s) yet still earned 0.213 from the requests that
+  met both bars.
+- **The grader, end to end** (the task image on one L40, one GPU, `--shm-size 32g`, no network, as gpulake's
+  verifier job runs it) on ServerBench's starter, published as it is at one session: cold start 12 s, probes pass
+  before and after the window, held-out answers 19/20 (the plain checkpoint: 20/20; holds), EOS gate holds, but the
+  replay gate fails: 12 requests completed and 28 failed in the window (the starter serves one request at a time,
+  so requests queue behind long prefills until the client gives up). **MISSES, reward 0**: the starter is the floor.
+- A 900 s `full-test` costs about 25 GPU-minutes plus the server's cold start (probes ~3 min on each side, warmup
+  under a minute at 2 sessions).
+
+```bash
+python3 experiments/demo-tasks/tools/import_serverbench.py --check     # in step, briefs rendered
+python3 experiments/timeshare/harbor_demo.py --gpu none --backends lovelace.yaml --out /tmp/gemma-sonnet \
+    --agents claude-code=anthropic/claude-sonnet-5-5 --tasks serverbench-gemma4-e4b-it --attempts 4 \
+    --agent-timeout 0 --agent-gpu-hours 8 --effort high    # four agents, one L40 (lovelace.yaml: one slot)
 ```

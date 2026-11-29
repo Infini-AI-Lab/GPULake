@@ -1,0 +1,105 @@
+{
+ "plain_reference": {
+  "what": "the plain checkpoint's replies to every question of the GSM8K test pool, which grade.py compares a candidate with (ServerBench's private correctness stage asks a live plain reference instead)",
+  "how": "lmsysorg/sglang:v0.5.19 with the task's SGLang arm in ServerBench's plain form (private_correctness.plain_reference_serve_extra: no speculative decoding, Triton attention, --enable-deterministic-inference, no radix cache), on one L40 (lovelace), 2026-11-21; batched (--max-running-requests 64) instead of one request at a time",
+  "serve_extra": "--reasoning-parser gemma4 --tool-call-parser gemma4 --mem-fraction-static 0.85 --attention-backend triton --max-running-requests 64 --enable-deterministic-inference --disable-radix-cache",
+  "prompt": "Solve the following problem. Reason step by step, then give the final answer as a number on its own last line, in the form '#### <number>'.\n\n{question}",
+  "max_tokens": 1024,
+  "n": 1319,
+  "correct": 1218,
+  "accuracy": 0.9234,
+  "truncated": 18,
+  "gate": "a fresh draw of 20 questions per verdict; the candidate may answer at most floor(0.2 * 20) = 4 fewer correctly than these replies do on the same 20"
+ },
+ "sglang": {
+  "what": "SGLang's own dollars_per_dollar at its reference operating point (the task's SGLang arm from reference.yaml, with the draft model at a local path) under this task's bars: 1800 s runs on fresh seeds on one L40 (lovelace, 2026-11-21), each re-scored with the verdict's code (scenario.score). Runs the verdict's scorer cannot score (c2-s2: one reply's client token count disagrees with the aggregate) are kept but left out of the mean",
+  "image": "lmsysorg/sglang:v0.5.19",
+  "concurrency": 2,
+  "runs": 3,
+  "dollars_per_dollar": 0.162,
+  "min": 0.0792,
+  "max": 0.2125,
+  "per_run": [
+   {
+    "label": "c2-s1",
+    "random_seed": 6938080101030359762,
+    "ttft_p90_ms": 2150.371957899998,
+    "tpot_p90_ms": 83.41301559900246,
+    "requests": 78.0,
+    "replay_fidelity": {
+     "holds": true,
+     "osl_mismatch_count": 0,
+     "osl_mismatch_diff_pct_avg": 0.0,
+     "request_count": 78.0,
+     "error_request_count": 0,
+     "error_summary": [],
+     "rule": "replay_fidelity",
+     "why": ""
+    },
+    "gross_dollars_per_dollar": 0.2175,
+    "dollars_per_dollar": 0.1943,
+    "why": ""
+   },
+   {
+    "label": "c2-s2",
+    "random_seed": 3258464221841874010,
+    "ttft_p90_ms": 1907.001184,
+    "tpot_p90_ms": 109.45498529682651,
+    "requests": 46.0,
+    "replay_fidelity": {
+     "holds": true,
+     "osl_mismatch_count": 0,
+     "osl_mismatch_diff_pct_avg": -0.024154589371980676,
+     "request_count": 46.0,
+     "error_request_count": 0,
+     "error_summary": [],
+     "rule": "replay_fidelity",
+     "why": ""
+    },
+    "gross_dollars_per_dollar": 0.1733,
+    "dollars_per_dollar": null,
+    "why": "per-request client output tokens and aggregate disagree or are missing"
+   },
+   {
+    "label": "c2-s3",
+    "random_seed": 8293814263220210434,
+    "ttft_p90_ms": 1598.5113134,
+    "tpot_p90_ms": 104.66678006808495,
+    "requests": 27.0,
+    "replay_fidelity": {
+     "holds": true,
+     "osl_mismatch_count": 0,
+     "osl_mismatch_diff_pct_avg": 0.0,
+     "request_count": 27.0,
+     "error_request_count": 0,
+     "error_summary": [],
+     "rule": "replay_fidelity",
+     "why": ""
+    },
+    "gross_dollars_per_dollar": 0.095,
+    "dollars_per_dollar": 0.0792,
+    "why": ""
+   },
+   {
+    "label": "c2-s4",
+    "random_seed": 4630680011621750418,
+    "ttft_p90_ms": 6645.1040913,
+    "tpot_p90_ms": 62.22044408091069,
+    "requests": 78.0,
+    "replay_fidelity": {
+     "holds": true,
+     "osl_mismatch_count": 0,
+     "osl_mismatch_diff_pct_avg": 0.0,
+     "request_count": 78.0,
+     "error_request_count": 0,
+     "error_summary": [],
+     "rule": "replay_fidelity",
+     "why": ""
+    },
+    "gross_dollars_per_dollar": 0.2584,
+    "dollars_per_dollar": 0.2125,
+    "why": ""
+   }
+  ]
+ }
+}

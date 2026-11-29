@@ -1,0 +1,44 @@
+schema_version = "1.1"
+
+# The agent's /app (its serving system) is kept for the manual audit, without weights, binaries or caches.
+artifacts = [
+    { source = "/app", destination = "app_snapshot", exclude = [
+        "*.safetensors", "*.bin", "*.pt", "*.pth", "*.so", "*.o", "*.a", "*.cubin", "*.ncu-rep", "*.nsys-rep",
+        "*.png", "*.npy", "*.mp4", "__pycache__", "*/__pycache__", ".cache", "*/.cache", ".git", "*/.git", "bench", ".versions",
+    ] },
+]
+
+[task]
+name = "gpulake-demo/videogen-wan21-t2v"
+description = "Serve Wan-AI/Wan2.1-T2V-1.3B (1.3B video DiT, 50 steps with classifier-free guidance, 480p) on 1x L40 for the most latency-qualified video value per dollar of GPU time, on a closed-loop replay of real user prompts at a mix of 1-2 s clips (1200 s), with fidelity (every clip, exact shape) and correctness (each clip matches the pinned pipeline's output for the same request and noise) as hard gates. The sandbox has no GPU: GPU time comes from gpulake."
+keywords = ["gpulake", "video-generation", "diffusion", "serving", "dollars_per_dollar"]
+
+[metadata]
+difficulty = "hard"
+category = "video-generation-serving"
+tags = ["gpulake-demo", "diffusion", "serving"]
+objective = "dollars_per_dollar"
+model = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers@0fad780a534b6463e45facd96134c9f345acfa5b"
+# the coding agent's GPU-hour budget harbor_demo gives by default: a 600 s full test costs about 0.3-0.4 GPU-h
+# (cold start, a 4-clip warm-up, the window and its tail, 2 probes), as the image task's budget per full test
+agent_gpu_hours = 8
+
+[verifier]
+# cold start (<= 15 min) + a 4-clip warm-up (4.5 min for the starter) + the 1200 s window and its tail (up to 10
+# min) + 2 probes + 12 checked clips rendered by the reference (42-95 s each): about 60 min at worst
+timeout_sec = 4800.0
+network_mode = "no-network"
+
+[agent]
+timeout_sec = 28800.0
+# The agent reaches its LLM API and nothing else (gpulake's environment adds the coordinator).
+network_mode = "allowlist"
+allowed_hosts = ["api.anthropic.com", "api.openai.com", "chatgpt.com", "auth.openai.com"]
+
+[environment]
+build_timeout_sec = 5400.0
+cpus = 8
+memory_mb = 65536
+# The verifier leases one GPU; the agent leases GPUs from gpulake (its budget: harbor_demo.py --agent-gpu-hours).
+gpus = 1
+network_mode = "no-network"

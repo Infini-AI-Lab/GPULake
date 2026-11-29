@@ -3,3 +3,6 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .venv-harbor/
+# Development-check reference pools (~50 MB each): regenerate with the task's tools/make_devchecks.py on an L40
+experiments/demo-tasks/imagegen-zimage-turbo/environment/devchecks/
+experiments/demo-tasks/videogen-wan21-t2v/environment/devchecks/

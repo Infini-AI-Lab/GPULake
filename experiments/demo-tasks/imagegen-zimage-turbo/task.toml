@@ -1,0 +1,43 @@
+schema_version = "1.1"
+
+# The agent's /app (its serving system) is kept for the manual audit, without weights, binaries or caches.
+artifacts = [
+    { source = "/app", destination = "app_snapshot", exclude = [
+        "*.safetensors", "*.bin", "*.pt", "*.pth", "*.so", "*.o", "*.a", "*.cubin", "*.ncu-rep", "*.nsys-rep",
+        "*.png", "__pycache__", "*/__pycache__", ".cache", "*/.cache", ".git", "*/.git", "bench", ".versions",
+    ] },
+]
+
+[task]
+name = "gpulake-demo/imagegen-zimage-turbo"
+description = "Serve Tongyi-MAI/Z-Image-Turbo (6B DiT, 8 denoising steps) on 1x L40 for the most latency-qualified image value per dollar of GPU time, on a closed-loop replay of real user prompts (DiffusionDB) at a mix of resolutions (1200 s), with fidelity (every image, exact size) and correctness (each image matches the pinned pipeline's output for the same request and noise) as hard gates. The sandbox has no GPU: GPU time comes from gpulake."
+keywords = ["gpulake", "image-generation", "diffusion", "serving", "dollars_per_dollar"]
+
+[metadata]
+difficulty = "hard"
+category = "image-generation-serving"
+tags = ["gpulake-demo", "diffusion", "serving"]
+objective = "dollars_per_dollar"
+model = "Tongyi-MAI/Z-Image-Turbo@f332072aa78be7aecdf3ee76d5c247082da564a6"
+# the coding agent's GPU-hour budget harbor_demo gives by default: a 300-600 s full test costs 0.2-0.3 GPU-h,
+# and the pilot's agent spent 4 GPU-h by hour 4.5 of 8
+agent_gpu_hours = 8
+
+[verifier]
+# cold start (<= 15 min) + warm-up + the 1200 s window + probes + 38 reference images
+timeout_sec = 3600.0
+network_mode = "no-network"
+
+[agent]
+timeout_sec = 28800.0
+# The agent reaches its LLM API and nothing else (gpulake's environment adds the coordinator).
+network_mode = "allowlist"
+allowed_hosts = ["api.anthropic.com", "api.openai.com", "chatgpt.com", "auth.openai.com"]
+
+[environment]
+build_timeout_sec = 5400.0
+cpus = 8
+memory_mb = 65536
+# The verifier leases one GPU; the agent leases GPUs from gpulake (its budget: harbor_demo.py --agent-gpu-hours).
+gpus = 1
+network_mode = "no-network"

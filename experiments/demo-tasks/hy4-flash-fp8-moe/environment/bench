@@ -1,0 +1,6 @@
+#!/bin/sh
+# bench: a quick partial measurement, as a GPU job: layer 9 only, no extra checks; the timed calls are still
+# checked for correctness. Pick buckets to look at one regime, e.g.
+#   gpurun submit -g 1 -t 10m -p "decode buckets" -- bench --buckets 0,1,2,3
+# Its roofline fraction is not the verdict's (that is `full-test`: both layers, all buckets, all checks).
+exec full-test --layers 9 --no-extra --name bench "$@"

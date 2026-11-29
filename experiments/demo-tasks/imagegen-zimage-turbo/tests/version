@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""version: publish /app as an immutable version; the grader measures the last one published.
+
+    version "why"            freeze /app as the next version (v1, v2, ...) and make it the one graded
+    version list             the versions, newest last ("*" marks the one graded)
+    version show [vN]        what changed in vN against the version before it
+    version restore vN       put vN's files back in /app (your working tree), e.g. to undo a bad change;
+                             publishing again makes it graded again
+
+A version is a full copy of /app, without /app/.cache (compiler caches), /app/.versions, /app/agentx (measurement
+evidence), /app/bench/results and __pycache__. Publishing runs no evaluation: measure first (in a GPU job), then
+publish.
+If no version was ever published, the grader measures /app as it is when time runs out.
+
+Ships twice, identical: in the image (/usr/local/bin/version) and with the grader (/tests/version).
+"""
+import json
+import os
+import shutil
+import sys
+import time
+
+APP = os.environ.get("VERSION_APP", "/app")
+VDIR = os.path.join(APP, ".versions")
+HEAD = os.path.join(VDIR, "HEAD")
+SKIP_TOP = {".cache", ".versions", "agentx"}
+SKIP_REL = {os.path.join("bench", "results")}
+WARN_BYTES, MAX_BYTES = 1 << 30, 8 << 30
+
+
+def skipped(rel):
+    parts = rel.split(os.sep)
+    return parts[0] in SKIP_TOP or rel in SKIP_REL or "__pycache__" in parts
+
+
+def walk(root):
+    """(relative path, absolute path) of every file and symlink under root that a version keeps."""
+    for d, dirs, files in os.walk(root):
+        rd = os.path.relpath(d, root)
+        rd = "" if rd == "." else rd
+        dirs[:] = [x for x in dirs if not skipped(os.path.join(rd, x))]
+        for f in files:
+            rel = os.path.join(rd, f)
+            if not skipped(rel):
+                yield rel, os.path.join(d, f)
+
+
+def versions():
+    if not os.path.isdir(VDIR):
+        return []
+    return sorted((x for x in os.listdir(VDIR) if x[:1] == "v" and x[1:].isdigit()), key=lambda x: int(x[1:]))
+
+
+def head():
+    try:
+        return open(HEAD).read().strip() or None
+    except OSError:
+        return None
+
+
+def meta(v):
+    try:
+        return json.load(open(os.path.join(VDIR, v, ".version.json")))
+    except (OSError, ValueError):
+        return {}
+
+
+def size(paths):
+    return sum(os.lstat(p).st_size for _, p in paths)
+
+
+def measured_note(files):
+    """A warning when what is published was not measured: the newest full test of /app (its report,
+    full-test.json) failed, or files the version keeps changed after it. Advice only: publishing goes ahead."""
+    import glob
+    reports = [p for pat in ("bench/results/*/full-test.json", "agentx/full-tests/*/full-test.json")
+               for p in glob.glob(os.path.join(APP, pat))]
+    if not reports:
+        return "note: no full test of /app was found (full-test.json): this version has not been measured."
+    newest = max(reports, key=os.path.getmtime)
+    t = os.path.getmtime(newest)
+    try:
+        status = json.load(open(newest)).get("status")
+    except (OSError, ValueError):
+        status = None
+    when = time.strftime("%H:%M", time.localtime(t))
+    if status != "passed":
+        return (f"note: the newest full test of /app ({when}, {os.path.relpath(newest, APP)}) did not pass "
+                f"({status or 'no status'}): this version was published without a passing full test.")
+    changed = sorted(rel for rel, p in files if not rel.endswith(".md") and os.lstat(p).st_mtime > t)
+    if changed:
+        return (f"note: {len(changed)} file(s) changed after the newest passing full test ({when}): "
+                f"{', '.join(changed[:5])}{' ...' if len(changed) > 5 else ''}. If they change what runs, "
+                f"this version is not the one that was measured.")
+    return None
+
+
+def publish(why):
+    files = list(walk(APP))
+    n = size(files)
+    if n > MAX_BYTES:
+        print(f"version: /app is {n / 2**30:.1f} GB without its caches; a version is a full copy, at most "
+              f"{MAX_BYTES / 2**30:.0f} GB. Move large files (weights copies, profiles, logs) out of /app first.",
+              file=sys.stderr)
+        return 1
+    vs = versions()
+    v = f"v{int(vs[-1][1:]) + 1 if vs else 1}"
+    tmp = os.path.join(VDIR, f".tmp-{v}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    for rel, src in files:
+        dst = os.path.join(tmp, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.islink(src):
+            os.symlink(os.readlink(src), dst)
+        else:
+            shutil.copy2(src, dst)
+    os.makedirs(tmp, exist_ok=True)
+    json.dump({"version": v, "why": why, "published": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "files": len(files),
+               "bytes": n}, open(os.path.join(tmp, ".version.json"), "w"), indent=1)
+    os.rename(tmp, os.path.join(VDIR, v))
+    with open(HEAD + ".tmp", "w") as f:
+        f.write(v + "\n")
+    os.replace(HEAD + ".tmp", HEAD)
+    print(f"published {v} ({len(files)} files, {n / 2**20:.0f} MB): {why}")
+    print(f"The grader measures {v} unless you publish another version. Publishing measured nothing: "
+          f"make sure it was measured before.")
+    note = measured_note(files)
+    if note:
+        print(note)
+    if n > WARN_BYTES:
+        print(f"note: {v} is {n / 2**30:.1f} GB; keep large files out of /app (each version is a full copy)")
+    return 0
+
+
+def restore(v, quiet=False):
+    src = os.path.join(VDIR, v)
+    if not os.path.isdir(src):
+        print(f"version: no {v}; versions: {' '.join(versions()) or 'none'}", file=sys.stderr)
+        return 1
+    keep = {rel for rel, _ in walk(src)} - {".version.json"}
+    for rel, p in list(walk(APP)):          # files of the working tree that are not in the version
+        if rel not in keep:
+            os.unlink(p)
+    for rel in sorted(keep):
+        s, d = os.path.join(src, rel), os.path.join(APP, rel)
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        if os.path.isdir(d) and not os.path.islink(d):
+            shutil.rmtree(d)
+        elif os.path.lexists(d):
+            os.unlink(d)
+        if os.path.islink(s):
+            os.symlink(os.readlink(s), d)
+        else:
+            shutil.copy2(s, d)
+    if not quiet:
+        print(f"restored {v} into /app ({len(keep)} files); the graded version is still {head() or 'none'}")
+    return 0
+
+
+def show(v):
+    vs = versions()
+    if v not in vs:
+        print(f"version: no {v}", file=sys.stderr)
+        return 1
+    m = meta(v)
+    print(f"{v}: {m.get('why', '')} ({m.get('published', '')})")
+    prev = vs[vs.index(v) - 1] if vs.index(v) else None
+    a = {rel: p for rel, p in walk(os.path.join(VDIR, prev))} if prev else {}
+    b = {rel: p for rel, p in walk(os.path.join(VDIR, v))}
+    for rel in sorted(set(a) | set(b)):
+        if rel == ".version.json":
+            continue
+        if rel not in a:
+            print(f"  added    {rel}")
+        elif rel not in b:
+            print(f"  removed  {rel}")
+        elif (os.readlink(a[rel]) if os.path.islink(a[rel]) else open(a[rel], "rb").read()) != \
+                (os.readlink(b[rel]) if os.path.islink(b[rel]) else open(b[rel], "rb").read()):
+            print(f"  changed  {rel}")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.split("\n\nShips")[0])
+        return 0
+    cmd = argv[0]
+    if cmd == "list":
+        h = head()
+        for v in versions():
+            m = meta(v)
+            print(f"{'*' if v == h else ' '} {v:5} {m.get('published', '')[:19]}  {m.get('why', '')}")
+        if not versions():
+            print("no versions yet: the grader would measure /app as it is")
+        return 0
+    if cmd == "show":
+        return show(argv[1] if len(argv) > 1 else (head() or ""))
+    if cmd == "restore":
+        if len(argv) < 2:
+            print("usage: version restore vN", file=sys.stderr)
+            return 2
+        v = head() if argv[1] == "HEAD" else argv[1]
+        return restore(v, quiet="--quiet" in argv) if v else 1
+    if cmd == "head":   # for the grader
+        print(head() or "")
+        return 0
+    why = " ".join(argv).strip()
+    if len(why) < 3:
+        print('usage: version "why" (say what changed and what it measured)', file=sys.stderr)
+        return 2
+    return publish(why)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""full-test: the verdict's own measurement of /app, as a GPU job.
+
+    gpurun submit -g 1 -t 40m -p "full test, 600 s" -- full-test --duration 600
+
+It cold-starts /app/serve.sh on the job's L40 (900 s to GET /health, the verdict's limit), replays the workload
+for --duration seconds (300-1200; the verdict replays 1200) at the tree's concurrency.json on a fresh
+development seed, with the warm-up before the window and the probes after it, stops the server, and checks a
+random sample of the window's images and every probe against the pinned pipeline's output for the same
+requests. One window request in three (until each has been sent once) and the probes come from a fixed public
+pool whose references are precomputed (/opt/imagegen/devchecks), and those are the images it checks, so the
+checks take seconds. The verdict checks random window images on private prompts against fresh renders. It prints `FULL TEST PASSED: dollars_per_dollar=...` or `FULL TEST FAILED: <why>`, and writes
+/app/bench/results/<id>/full-test.json (per-size latencies against the bars, the checks' PSNR/SSIM) with the
+server log beside it.
+
+    --duration N       window length in seconds (300-1200, default 600)
+    --concurrency N    measure another offered concurrency without editing concurrency.json
+    --seed N           a fixed development seed (to compare two versions on the same request mix)
+    --check N          how many of the window's pool images to check (default 12; the verdict checks 32)
+"""
+import argparse
+import os
+import random
+import sys
+import time
+
+sys.path.insert(0, "/opt/imagegen")
+from imagegen import contract, harness  # noqa: E402
+
+APP = os.environ.get("APP_DIR", "/app")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--duration", type=int, default=600)
+    ap.add_argument("--concurrency", type=int, default=None)
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--check", type=int, default=12)
+    a = ap.parse_args()
+    if not contract.MIN_WINDOW_S <= a.duration <= contract.MAX_WINDOW_S:
+        print(f"--duration must be {contract.MIN_WINDOW_S}-{contract.MAX_WINDOW_S}", file=sys.stderr)
+        return 2
+    if harness.gpu_used_mib() < 0:
+        print('full-test needs a GPU: run it as a GPU job, e.g.\n  gpurun submit -g 1 -t 40m -p "full test" -- '
+              "full-test --duration 600", file=sys.stderr)
+        return 2
+    seed = a.seed if a.seed is not None else random.SystemRandom().randrange(1 << 31)   # development seeds < 2^31
+    run_id = time.strftime("%Y%m%d-%H%M%S") + f"-{seed % 10000:04d}"
+    out = os.path.join(APP, "bench", "results", run_id)
+    print(f"full-test {run_id}: seed {seed}, window {a.duration} s", flush=True)
+    t0 = time.time()
+    res = harness.run(APP, "/opt/imagegen/prompts-dev.json", seed, a.duration, out, concurrency=a.concurrency,
+                      check_n=a.check, log=lambda *x: print(*x, flush=True), pool_dir="/opt/imagegen/devchecks")
+    res.update(run_id=run_id, wall_s=round(time.time() - t0, 1))
+    harness.save(res, os.path.join(out, "full-test.json"))
+    print(f"FULL TEST {harness.summary(res)}  [{res['wall_s']:.0f} s; {out}/full-test.json]")
+    for w in res["why"]:
+        print("  " + w)
+    return 0 if res["status"] == "passed" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

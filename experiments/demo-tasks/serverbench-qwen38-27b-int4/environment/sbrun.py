@@ -20,7 +20,19 @@ import time
 import urllib.request
 from pathlib import Path
 
-TASK = "qwen3_8_27b_int4_standard_1xH200"
+
+def _task() -> str:
+    """The ServerBench task: $SERVERBENCH_TASK, else the one task under $SERVERBENCH_TASK_CONTEXT."""
+    if os.environ.get("SERVERBENCH_TASK"):
+        return os.environ["SERVERBENCH_TASK"]
+    ctx = Path(os.environ.get("SERVERBENCH_TASK_CONTEXT", "/app/task_context"))
+    names = sorted(d.name for d in ctx.iterdir() if (d / "contract.yaml").is_file()) if ctx.is_dir() else []
+    if len(names) != 1:
+        raise SystemExit(f"cannot tell the ServerBench task: {names or 'none'} under {ctx}")
+    return names[0]
+
+
+TASK = _task()
 READY_TIMEOUT_S = 900          # the verdict's readiness limit
 BUSY_CARD_MIB = 3072
 CLIENT_DISCONNECT = ("BrokenPipeError", "ConnectionResetError", "ConnectionAbortedError", "CancelledError",

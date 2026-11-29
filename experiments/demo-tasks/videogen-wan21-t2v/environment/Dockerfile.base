@@ -1,0 +1,18 @@
+# The calibration image: the task image's software and the prepared checkpoint, without the task's own files (used
+# to measure the pipeline before the contract was frozen). Built from this directory: docker build -f Dockerfile.base
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04
+ENV DEBIAN_FRONTEND=noninteractive PIP_BREAK_SYSTEM_PACKAGES=1 PIP_NO_CACHE_DIR=1 \
+    PYTHONUNBUFFERED=1 TORCH_CUDA_ARCH_LIST=8.9
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-pip python3-dev git curl ca-certificates build-essential ninja-build cmake \
+        procps tmux less && \
+    rm -rf /var/lib/apt/lists/*
+RUN pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.8.0
+RUN pip install diffusers==0.37.0 transformers==5.12.1 huggingface-hub==1.30.0 tokenizers==0.22.2 \
+        accelerate==1.14.0 safetensors==0.8.0 pillow==12.3.0 numpy==2.3.5 fastapi==0.141.1 uvicorn==0.52.4 \
+        httpx==0.28.1 sentencepiece==0.2.2 protobuf==7.36.1 ftfy==6.3.1 pytest==9.1.1 && \
+    python3 -c "import importlib.util as u; bad=[m for m in ('sglang','vllm','xformers','flash_attn','sageattention','nunchaku','xdit','para_attn','deepcompressor') if u.find_spec(m)]; assert not bad, bad; import torch, diffusers, transformers, ftfy; from diffusers import WanPipeline; print('torch', torch.__version__, 'diffusers', diffusers.__version__, 'transformers', transformers.__version__)"
+COPY prepare_model.py /opt/videogen/prepare_model.py
+RUN HF_HOME=/tmp/hf python3 /opt/videogen/prepare_model.py /models/target && rm -rf /tmp/hf && \
+    chmod -R a+rX /models/target && du -sh /models/target
+ENV MODEL_PATH=/models/target HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1

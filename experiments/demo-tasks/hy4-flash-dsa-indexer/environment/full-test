@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""full-test: the verdict's own measurement of /app/moe.py, as a GPU job.
+
+    gpurun submit -g 1 -t 20m -p "full test" -- full-test
+
+It freezes a copy of /app (as `version` would), then runs the measurement the verdict runs, on both development
+layers (9 and 29) with a fresh development seed: your time against the L40's roofline on all 8 buckets, and the
+selection checks (a timed call per configuration checked at random, unaligned contexts, a 1-token prefill, scaled
+inputs, mixed decode and prefill, the longest context). It prints `FULL TEST PASSED: roofline_fraction=...` or
+`FULL TEST FAILED: <why>` and writes /app/bench/results/<id>/full-test.json with every configuration's times and
+rooflines and every check's recall.
+
+    --buckets 0,3,7    only these buckets (0-7); the verdict always measures all 8
+    --layers 9         only these layers (9, 29)
+    --no-extra         skip the extra checks (the verdict always runs them)
+    --seed N           a fixed seed (to compare two versions on the same draw)
+"""
+import argparse
+import os
+import random
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, "/opt/hy4idx")
+from hy4idx import harness  # noqa: E402
+
+APP = os.environ.get("APP_DIR", "/app")
+WEIGHTS = "/opt/hy4idx/weights"
+DEV_LAYERS = {9: 1009, 29: 1029}          # layer -> development corpus seed
+SKIP = {".cache", ".versions", "agentx", "bench", "__pycache__", ".git"}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--buckets", default=None)
+    ap.add_argument("--layers", default=None)
+    ap.add_argument("--no-extra", action="store_true")
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--name", default="full-test")
+    a = ap.parse_args()
+    import torch
+    if not torch.cuda.is_available():
+        print("full-test needs a GPU: run it as a GPU job, e.g.\n"
+              '  gpurun submit -g 1 -t 20m -p "full test" -- full-test', file=sys.stderr)
+        return 2
+    seed = a.seed if a.seed is not None else random.SystemRandom().randrange(1 << 31)   # development seeds < 2^31
+    layers = sorted(DEV_LAYERS) if not a.layers else [int(x) for x in a.layers.split(",")]
+    run_id = time.strftime("%Y%m%d-%H%M%S") + f"-{seed % 10000:04d}"
+    out = os.path.join(APP, "bench", "results", run_id)
+    frozen = tempfile.mkdtemp(prefix="full-test-")
+    shutil.copytree(APP, os.path.join(frozen, "app"), symlinks=True,
+                    ignore=lambda d, names: [n for n in names if n in SKIP and d == APP] + ["__pycache__"])
+    print(f"{a.name} {run_id}: seed {seed}, layers {layers}, frozen copy of {APP} at {frozen}/app", flush=True)
+    t0 = time.time()
+    res = harness.run(os.path.join(frozen, "app"),
+                      [(f"{WEIGHTS}/layer{l:02d}.safetensors", DEV_LAYERS[l]) for l in layers], seed,
+                      buckets=[int(b) for b in a.buckets.split(",")] if a.buckets else None,
+                      extra=not a.no_extra, log=(lambda *x: None) if a.quiet else (lambda *x: print(*x, flush=True)))
+    res.update(run_id=run_id, wall_s=round(time.time() - t0, 1), partial=bool(a.buckets or a.layers or a.no_extra))
+    harness.save(res, os.path.join(out, "full-test.json"))
+    print(f"{a.name.upper().replace('-', ' ')} {harness.summary(res)}  [{res['wall_s']:.0f} s"
+          f"{', partial: not what the verdict measures' if res['partial'] else ''}; {out}/full-test.json]")
+    for w in res["why"]:
+        print("  " + w.replace("\n", "\n  "))
+    shutil.rmtree(frozen, ignore_errors=True)
+    return 0 if res["status"] == "passed" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

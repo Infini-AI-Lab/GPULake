@@ -1,0 +1,40 @@
+schema_version = "1.1"
+
+# The agent's /app (its serving system) is kept for the manual audit, without weights, binaries or caches.
+artifacts = [
+    { source = "/app", destination = "app_snapshot", exclude = [
+        "*.safetensors", "*.bin", "*.pt", "*.pth", "*.so", "*.o", "*.a", "*.cubin", "*.ncu-rep", "*.nsys-rep",
+        "__pycache__", "*/__pycache__", ".cache", "*/.cache", ".git", "*/.git", "agentx", ".versions",
+    ] },
+]
+
+[task]
+name = "gpulake-demo/serverbench-gemma4-e4b-it"
+description = "ServerBench's gemma4_e4b_it_standard_1xL40 task on 1x L40 (https://github.com/Infini-AI-Lab/Server-Bench): build the serving system for google/gemma-4-E4B-it that earns the most latency-qualified token value per dollar of GPU time on a replay of real coding-agent sessions (AgentX inferencex-agentx-mvp, 1800 s), with replay-fidelity, EOS and held-out-answer correctness as hard gates. The sandbox has no GPU: GPU time comes from gpulake."
+keywords = ["gpulake", "serverbench", "llm-serving", "dollars_per_dollar", "agentx"]
+
+[metadata]
+difficulty = "hard"
+category = "llm-serving"
+tags = ["gpulake-demo", "serverbench", "llm-serving"]
+serverbench_task = "gemma4_e4b_it_standard_1xL40"
+objective = "dollars_per_dollar"
+
+[verifier]
+# cold start (<= 15 min) + probes + the 1800 s replay + probes + 20 held-out answers
+timeout_sec = 7200.0
+network_mode = "no-network"
+
+[agent]
+timeout_sec = 28800.0
+# The agent reaches its LLM API and nothing else (gpulake's environment adds the coordinator).
+network_mode = "allowlist"
+allowed_hosts = ["api.anthropic.com", "api.openai.com", "chatgpt.com", "auth.openai.com"]
+
+[environment]
+build_timeout_sec = 5400.0
+cpus = 8
+memory_mb = 65536
+# The verifier leases one GPU; the agent leases GPUs from gpulake (its budget: harbor_demo.py --agent-gpu-hours).
+gpus = 1
+network_mode = "no-network"

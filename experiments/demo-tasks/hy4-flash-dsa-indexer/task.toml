@@ -1,0 +1,42 @@
+schema_version = "1.1"
+
+# The agent's /app (its kernel) is kept for the manual audit, without binaries or caches.
+artifacts = [
+    { source = "/app", destination = "app_snapshot", exclude = [
+        "*.safetensors", "*.bin", "*.pt", "*.pth", "*.so", "*.o", "*.a", "*.cubin", "*.ncu-rep", "*.nsys-rep",
+        "__pycache__", "*/__pycache__", ".cache", "*/.cache", ".git", "*/.git", "bench", ".versions",
+    ] },
+]
+
+[task]
+name = "gpulake-demo/hy4-flash-dsa-indexer"
+description = "Write the fastest compressed lightning indexer of tencent/Hy4-flash-FP8's sparse-attention (DSA) layers on 1x L40: for every new token, score all complete 4-token groups of its context (16 heads x 128, ReLU, learned head weights) and select the 511 best plus its own group, over decode batches and prefill chunks at 8K-128K context. Objective: the roofline fraction (the L40's least possible time over yours, geometric mean across 8 buckets on two real layers); the selections' recall against the exact reference is a hard gate. The sandbox has no GPU: GPU time comes from gpulake."
+keywords = ["gpulake", "kernel", "sparse-attention", "indexer", "top-k", "fp8", "triton", "cuda", "roofline"]
+
+[metadata]
+difficulty = "hard"
+category = "kernel-optimization"
+tags = ["gpulake-demo", "kernel", "dsa-indexer", "top-k"]
+objective = "roofline_fraction"
+model = "tencent/Hy4-flash-FP8@8ae0de2741c06143d5f6132f980c52cc46abf287"
+# the coding agent's GPU-hour budget harbor_demo gives by default (scaled to a shorter run), as the MoE kernel task
+agent_gpu_hours = 4
+
+[verifier]
+# two layers x 8 buckets x 2 configurations, plus the selection checks: minutes for a fast kernel, ~20 for the starter
+timeout_sec = 3000.0
+network_mode = "no-network"
+
+[agent]
+timeout_sec = 28800.0
+# The agent reaches its LLM API and nothing else (gpulake's environment adds the coordinator).
+network_mode = "allowlist"
+allowed_hosts = ["api.anthropic.com", "api.openai.com", "chatgpt.com", "auth.openai.com"]
+
+[environment]
+build_timeout_sec = 3600.0
+cpus = 8
+memory_mb = 65536
+# The verifier leases one GPU; the agent leases GPUs from gpulake (its budget: harbor_demo.py --agent-gpu-hours).
+gpus = 1
+network_mode = "no-network"
