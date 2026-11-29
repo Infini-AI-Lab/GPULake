@@ -65,6 +65,7 @@ CODEX_HOME_SKILL_DIRS = ("/installed-agent/codex-home/skills", "/tmp/codex-home/
 
 # trial_name -> live environment, so GpulakePlugin's trial hooks can find a trial's environment.
 ENVIRONMENTS: dict[str, "GpulakeDockerEnvironment"] = {}
+_EGRESS_PROBE: list[bool] = []   # the egress-control probe's verdict, once per process
 
 
 def host_cli(name: str) -> str:
@@ -74,6 +75,12 @@ def host_cli(name: str) -> str:
     if not p:
         raise RuntimeError(f"gpulake_agent_clis: `{name}` not found on this host")
     p = os.path.realpath(p)
+    if name == "codex" and open(p, "rb").read(2) != b"#!":
+        # the standalone build (~/.codex/packages/standalone/.../bin/codex): its release dir is the vendor dir
+        vendor = os.path.dirname(os.path.dirname(p))
+        if os.path.basename(os.path.dirname(p)) == "bin" and os.path.isdir(os.path.join(vendor, "codex-path")):
+            return vendor
+        raise RuntimeError(f"gpulake_agent_clis: {p} is neither the npm wrapper nor a standalone Codex build")
     if name == "codex" and open(p, "rb").read(2) == b"#!":  # npm wrapper -> static musl build
         pkg = os.path.dirname(os.path.dirname(p))
         for dp, _, files in os.walk(pkg):
@@ -126,6 +133,30 @@ VERIFIER_SYNC = " --sync /tests --sync /logs/verifier"
 
 
 class GpulakeDockerEnvironment(DockerEnvironment):
+    @classmethod
+    def _egress_control_kernel_support(cls) -> bool:
+        """Harbor's probe for nftables egress control runs one container with a 30 s limit and reads a timeout as
+        "unsupported", so on a slow Docker daemon a task that asks for an allowlist is rejected outright. Here only
+        the probe's own verdict counts: up to 3 tries of 180 s each; a daemon that never answers is unsupported."""
+        if _EGRESS_PROBE:
+            return _EGRESS_PROBE[0]
+        if not hasattr(cls, "_EGRESS_CONTROL_KERNEL_PROBE_SCRIPT"):    # a Harbor without that probe: its own check
+            return super()._egress_control_kernel_support()
+        ok = False
+        for _ in range(3):
+            try:
+                r = subprocess.run(cls._engine_cmd("container", "run", "--rm", cls._EGRESS_CONTROL_KERNEL_PROBE_IMAGE,
+                                                   "sh", "-c", cls._EGRESS_CONTROL_KERNEL_PROBE_SCRIPT),
+                                   capture_output=True, text=True, timeout=180)
+            except subprocess.TimeoutExpired:
+                continue
+            except Exception:
+                break
+            ok = r.returncode == 0
+            break
+        _EGRESS_PROBE.append(ok)
+        return ok
+
     def __init__(self, *args, gpulake_config: str = "~/.gpulake.yaml", gpulake_user: str = "harbor",
                  gpulake_shared_paths: list[str] | None = None, gpulake_verifier_gpus: int | None = None,
                  gpulake_verifier_hours: float = 0.5, gpulake_verifier_wait_s: int = 3600,
@@ -283,6 +314,17 @@ class GpulakeDockerEnvironment(DockerEnvironment):
         except Exception:
             pass
         await self._gc_end_open("harbor: agent phase ended", verifier=False)
+        self._gc_log_sandbox("agent phase ended, its GPUs released")
+
+    def _gc_log_sandbox(self, when: str):
+        """Record the sandbox's id and state (a sandbox found gone later can be told from a job container)."""
+        try:
+            r = subprocess.run(["docker", "inspect", "-f", "{{.Id}} {{.State.Status}} pid={{.State.Pid}} "
+                                "exit={{.State.ExitCode}} oom={{.State.OOMKilled}} {{.State.Error}}", self._gc_container],
+                               capture_output=True, text=True, timeout=60)
+            self.logger.info(f"gpulake: {when}: sandbox {self._gc_container} {(r.stdout or r.stderr).strip()[:300]}")
+        except Exception as e:
+            self.logger.info(f"gpulake: {when}: could not inspect sandbox {self._gc_container}: {e}")
 
     async def gc_before_verification(self):
         """Lease the verifier's GPUs *before* Harbor starts the verifier timer, so queue time doesn't
@@ -308,6 +350,7 @@ class GpulakeDockerEnvironment(DockerEnvironment):
                              f"{time.monotonic() - t0:.0f}s in the queue")
         else:  # the verifier command will try once more (gpurun batch) and fail clearly if it can't
             self.logger.warning(f"gpulake: no verifier GPUs for {self.session_id}: {v.get('reason') or v.get('state') or r.stdout}")
+            self._gc_log_sandbox("no verifier GPUs")
             await self._gc_end_open("harbor: verifier lease not granted", verifier=True, agent=False)
 
     async def stop(self, delete: bool):

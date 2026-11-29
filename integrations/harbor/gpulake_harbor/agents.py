@@ -16,7 +16,8 @@ from .keepgoing import KeepGoing
 def _options(base):
     """The agent's own options plus keep-going's (Harbor rejects options its model does not declare)."""
     return create_model(f"KeepGoing{base.options_model.__name__}", __base__=base.options_model,
-                        budget_s=(float | None, None), min_left_s=(float, 1200.0), max_rounds=(int, 50))
+                        budget_s=(float | None, None), min_left_s=(float, 1200.0), max_rounds=(int, 50),
+                        min_gpu_h=(float, 0.1), max_idle_rounds=(int, 6))
 
 
 class KeepGoingClaudeCode(KeepGoing, ClaudeCode):

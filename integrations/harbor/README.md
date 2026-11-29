@@ -126,14 +126,19 @@ line, until less than `min_left_s` is left.
 agents:
   - import_path: gpulake_harbor.agents:KeepGoingClaudeCode    # or gpulake_harbor.agents:KeepGoingCodex
     model_name: anthropic/claude-sonnet-5-5
-    kwargs: {budget_s: 18000, min_left_s: 1200, max_rounds: 50}
+    kwargs: {budget_s: 18000, min_left_s: 1200, max_rounds: 50, min_gpu_h: 0.1, max_idle_rounds: 6}
     env: {TASK_TIME_LIMIT_S: "18000"}    # optional: what the task's `timeleft` counts against
 ```
 
 Time left = the smaller of `timeleft --seconds` in the sandbox (if the task has it) and `budget_s` since the agent
-started. A round that errors (API error, crashed CLI) is resumed too; three rounds in a row that error or end
-within a minute stop the loop. Each round's console log is kept as `claude-code.round<N>.txt` /
-`codex.round<N>.txt`. Set the trial's agent timeout a little above `budget_s`.
+started. A round that errors (API error, crashed CLI) is resumed too; three rounds in a row that error, or end
+within a minute with no GPU budget left, stop the loop. Where the sandbox has `gpurun`, every continuation states
+the GPU-hours left (`gpurun status`), and a round that ends within a minute *with* budget left (at least
+`min_gpu_h`, default 0.1) counts as the agent stopping early: it is resumed with a message naming the unused time
+and budget, up to `max_idle_rounds` (default 6) such rounds in a row. (In a pilot the old rule stopped a kernel
+agent with 2 h 34 min and 0.65 GPU-h left, after it said its remaining idea was worth "about 1%".) Each round's
+console log is kept as `claude-code.round<N>.txt` / `codex.round<N>.txt`. Set the trial's agent timeout a little
+above `budget_s`.
 
 ## Agent installation on locked-down task images (e.g. MLE-Bench)
 

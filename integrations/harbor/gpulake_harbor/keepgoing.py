@@ -16,11 +16,20 @@ tasks provide) and budget_s counted from when this agent starts (default: the `H
 else 5 h). min_left_s: no new round with less left than this
 (default 20 min, the margin a task asks for before grading); max_rounds caps the rounds (default 50).
 Each round's console log is kept as `<log>.round<N>.txt` next to the agent's log.
+
+GPU budget. Where the sandbox has gpulake's `gpurun`, each continuation also states the GPU-hours left
+(`gpurun status`). Three rounds in a row that error or end within a minute stop the loop (something is broken, or
+the agent has nothing it can do: its GPU budget is spent). A round that ends within a minute while GPU budget is
+left (at least min_gpu_h) is the agent choosing to stop early -- in a pilot, with 2 h 34 min and 0.65 GPU-h left,
+"the only idea left ... about 1%". It is resumed with a message that names the unused time and budget, up to
+max_idle_rounds such rounds in a row (default 6).
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import re
 import shlex
 import time
 
@@ -42,6 +51,15 @@ work stops until the harness resumes you. Wait for GPU jobs inside the turn (`gp
 End your turn only when less than {min_left} is left, with your best measured result in place.
 """
 
+GPU_LEFT = "\nYour GPU budget: {gpu_left:.2f} of {gpu_total:g} GPU-hours left (`gpurun status`).\n"
+
+STOPPED_EARLY = """
+You ended your last turn after {took} with {left} of the task's time and {gpu_left:.2f} GPU-hours of your budget
+unused. The result is measured only when time runs out, so that time and budget are what is left to win with. If
+the ideas you have left look small, they are still the gains that remain, and they compound. Measure where the
+time goes now, then try the most promising one.
+"""
+
 
 def _fmt(s: float) -> str:
     s = max(0, int(s))
@@ -54,11 +72,13 @@ class KeepGoing:
     _LOG_NAME = ""   # the agent's console log file in its logs dir (rotated per round)
 
     def __init__(self, *args, budget_s: float | None = None, min_left_s: float = 1200, max_rounds: int = 50,
-                 **kwargs):
+                 min_gpu_h: float = 0.1, max_idle_rounds: int = 6, **kwargs):
         super().__init__(*args, **kwargs)
         self._kg_budget = float(budget_s or os.environ.get("HARBOR_AGENT_BUDGET_S", 5 * 3600))
         self._kg_min_left = float(min_left_s)
         self._kg_max_rounds = int(max_rounds)
+        self._kg_min_gpu_h = float(min_gpu_h)
+        self._kg_max_idle = int(max_idle_rounds)
         self._kg_rounds = 0
 
     async def _kg_left(self, environment, t0) -> float:
@@ -68,6 +88,20 @@ class KeepGoing:
             return min(own, float((r.stdout or "").strip().splitlines()[-1]))
         except Exception:
             return own
+
+    async def _kg_gpu(self, environment) -> tuple[float, float] | None:
+        """(GPU-hours left, the agent's budget) from `gpurun status`; None without gpurun or a budget."""
+        try:
+            r = await self.exec_as_agent(environment, command="gpurun status 2>/dev/null")
+            out = r.stdout or ""
+            st = json.loads(out[out.index("{"):])
+            budgets = st.get("budgets") or []
+            left = min(float(b["available_gpu_hours"]) for b in budgets)
+            own = [b for b in budgets if b.get("scope") == "agent"] or budgets
+            total = float(re.match(r"\s*([\d.]+)", own[0]["budget"]).group(1))
+            return max(left, 0.0), total
+        except Exception:
+            return None
 
     async def run(self, instruction, environment, context):
         if getattr(self, "_kg_looping", False):
@@ -82,18 +116,40 @@ class KeepGoing:
     async def _kg_loop(self, instruction, environment, context):
         t0 = time.monotonic()
         await self._kg_round(lambda: super(KeepGoing, self).run(instruction, environment, context), 0)
-        rnd, left, futile = 0, await self._kg_left(environment, t0), 0
+        rnd, left, futile, idle, quick = 0, await self._kg_left(environment, t0), 0, 0, None
         while left >= self._kg_min_left and rnd < self._kg_max_rounds:
+            gpu = await self._kg_gpu(environment)
+            has_gpu = gpu is not None and gpu[0] >= self._kg_min_gpu_h
+            if quick is not None:   # the last round ended within a minute without an error
+                if has_gpu:          # ... with GPU budget left: the agent chose to stop early
+                    idle, futile = idle + 1, 0
+                else:                # ... with nothing it could run
+                    futile += 1
             if futile >= 3:   # three rounds in a row that errored or ended at once: something is broken
-                self.logger.warning("keep-going: 3 rounds in a row ended within a minute or with an error; stopping")
+                self.logger.warning("keep-going: 3 rounds in a row ended within a minute or with an error"
+                                    + ("" if gpu is None else f" ({gpu[0]:.2f} GPU-h left)") + "; stopping")
+                break
+            if idle >= self._kg_max_idle:
+                self.logger.warning(f"keep-going: {self._kg_max_idle} rounds in a row ended within a minute with "
+                                    f"{gpu[0]:.2f} GPU-h left; stopping")
                 break
             rnd += 1
             await self._kg_keep_log(environment, rnd)
             msg = CONTINUATION.format(left=_fmt(left), min_left=_fmt(self._kg_min_left))
-            self.logger.info(f"keep-going: resuming the session (round {rnd + 1}), {_fmt(left)} left")
+            if gpu is not None:
+                msg += GPU_LEFT.format(gpu_left=gpu[0], gpu_total=gpu[1])
+            if quick is not None and has_gpu:
+                msg += STOPPED_EARLY.format(took=_fmt(quick), left=_fmt(left), gpu_left=gpu[0])
+            self.logger.info(f"keep-going: resuming the session (round {rnd + 1}), {_fmt(left)} left"
+                             + ("" if gpu is None else f", {gpu[0]:.2f} GPU-h left"))
             t = time.monotonic()
             ok = await self._kg_round(lambda: self.resume(msg, environment, context), rnd)
-            futile = 0 if ok and time.monotonic() - t >= 60 else futile + 1
+            took = time.monotonic() - t
+            quick = took if ok and took < 60 else None
+            if not ok:
+                futile += 1
+            elif took >= 60:
+                futile = idle = 0
             left = await self._kg_left(environment, t0)
         self._kg_rounds = rnd + 1
         self.logger.info(f"keep-going: done after {self._kg_rounds} round(s), {_fmt(left)} left")

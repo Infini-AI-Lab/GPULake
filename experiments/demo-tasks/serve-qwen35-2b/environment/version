@@ -69,6 +69,32 @@ def size(paths):
     return sum(os.lstat(p).st_size for _, p in paths)
 
 
+def measured_note(files):
+    """A warning when what is published was not measured: the newest full test of /app (its report,
+    full-test.json) failed, or files the version keeps changed after it. Advice only: publishing goes ahead."""
+    import glob
+    reports = [p for pat in ("bench/results/*/full-test.json", "agentx/full-tests/*/full-test.json")
+               for p in glob.glob(os.path.join(APP, pat))]
+    if not reports:
+        return "note: no full test of /app was found (full-test.json): this version has not been measured."
+    newest = max(reports, key=os.path.getmtime)
+    t = os.path.getmtime(newest)
+    try:
+        status = json.load(open(newest)).get("status")
+    except (OSError, ValueError):
+        status = None
+    when = time.strftime("%H:%M", time.localtime(t))
+    if status != "passed":
+        return (f"note: the newest full test of /app ({when}, {os.path.relpath(newest, APP)}) did not pass "
+                f"({status or 'no status'}): this version was published without a passing full test.")
+    changed = sorted(rel for rel, p in files if not rel.endswith(".md") and os.lstat(p).st_mtime > t)
+    if changed:
+        return (f"note: {len(changed)} file(s) changed after the newest passing full test ({when}): "
+                f"{', '.join(changed[:5])}{' ...' if len(changed) > 5 else ''}. If they change what runs, "
+                f"this version is not the one that was measured.")
+    return None
+
+
 def publish(why):
     files = list(walk(APP))
     n = size(files)
@@ -98,6 +124,9 @@ def publish(why):
     print(f"published {v} ({len(files)} files, {n / 2**20:.0f} MB): {why}")
     print(f"The grader measures {v} unless you publish another version. Publishing measured nothing: "
           f"make sure it was measured before.")
+    note = measured_note(files)
+    if note:
+        print(note)
     if n > WARN_BYTES:
         print(f"note: {v} is {n / 2**30:.1f} GB; keep large files out of /app (each version is a full copy)")
     return 0
