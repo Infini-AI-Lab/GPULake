@@ -1,0 +1,10 @@
+preview/
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.fls
+*.fdb_latexmk
+gpulake-report-draft.pdf
+__pycache__/

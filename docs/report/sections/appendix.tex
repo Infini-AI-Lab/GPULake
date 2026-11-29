@@ -1,0 +1,127 @@
+\section{Interfaces}
+\label{app:interfaces}
+
+\Cref{tab:ifmap} lists \gl{}'s interfaces. The command-line tool, the MCP tools and the REST API offer the same
+operations (\Cref{tab:ops}) and give the same answers, because the REST and MCP layers call the same internal functions.
+
+\begin{table}[h]
+\centering\footnotesize
+\begin{tabularx}{\textwidth}{@{}L{3.4cm}L{2.6cm}L{4.6cm}Y@{}}
+\toprule
+interface & used by & how it connects & who may use it \\ \midrule
+\code{gpurun} & agents (shell) & HTTP to the REST API & the sandbox's own token \\
+MCP tools (\code{gpu\_*}) & agents (tool calls) & MCP over HTTP, or \code{gpurun mcp} locally & the same token \\
+REST API (\code{/v1}) & scripts, harnesses & HTTP and JSON & the same token, checked against the calling container \\
+\code{gpuctl}, admin API & the operator & a local socket file & whoever can open the socket \\
+configuration file & the operator & YAML; the policy reloads without a restart & --- \\
+backend and provider interfaces & developers & Python & --- \\ \bottomrule
+\end{tabularx}
+\caption{Interfaces at a glance.}
+\label{tab:ifmap}
+\end{table}
+
+\begin{table}[h]
+\centering\footnotesize
+\begin{tabularx}{\textwidth}{@{}L{4.5cm}L{2.7cm}L{4.4cm}Y@{}}
+\toprule
+\code{gpurun} & MCP tool & REST & what it does \\ \midrule
+\code{request N H} & \code{gpu\_request} & \code{POST /v1/leases} & lease $N$ GPUs for $H$ (e.g.\ \code{30m}) \\
+\code{wait L} & \code{gpu\_wait} & \code{GET /v1/leases/\{id\}} & wait for a lease to be granted \\
+\code{extend}, \code{release} & \code{gpu\_extend}, \code{gpu\_release} & \code{POST /v1/leases/\{id\}/extend}, \code{/release} & change a lease's end \\
+\code{run [-{}-detach] L -{}- cmd} & \code{gpu\_run} & \code{POST /v1/leases/\{id\}/jobs} & run a command on a lease \\
+\code{submit -g N -t T -{}- cmd} & \code{gpu\_submit} & \code{POST /v1/jobs} & queue a job with its own short lease \\
+\code{batch -g N -t T -{}- cmd} & --- & the same & submit and wait in one blocking call \\
+\code{job J [-{}-wait S]}, \code{jobs}, \code{logs [-f]} & \code{gpu\_logs} & \code{GET /v1/jobs}, \code{/\{id\}}, \code{/\{id\}/logs} & a job's state, exit code and output \\
+\code{stop J} & \code{gpu\_stop} & \code{POST /v1/jobs/\{id\}/stop} & stop or cancel a job \\
+\code{status}, \code{gpus} & \code{gpu\_status}, \code{gpu\_info} & \code{GET /v1/status}, \code{/v1/gpus} & the agent's leases, jobs and budgets; its GPUs and what to compile for \\ \bottomrule
+\end{tabularx}
+\caption{Agent operations in the three front ends. Options common to \code{run}, \code{submit} and \code{batch}:
+\code{-{}-snapshot} (run on a copy of the sandbox), \code{-{}-sync PATH} (copy a folder to and from a rented machine),
+\code{-{}-backend}, \code{-{}-gpu-type}, and \code{-{}-retry-denied} (retry a denial that clears by itself).}
+\label{tab:ops}
+\end{table}
+
+\begin{table}[h]
+\centering\footnotesize
+\begin{tabularx}{\textwidth}{@{}L{1.9cm}Y@{}}
+\toprule
+section & what it sets \\ \midrule
+\code{server} & addresses to listen on, the address sandboxes use, file locations \\
+\code{pool} & the GPUs agents may use, in order of preference; how long a GPU must stay clean after outside use \\
+\code{runner} & job containers: shared memory, start and stop timeouts, snapshots, reruns of lost jobs, extra Docker options \\
+\code{policy} & idle-reclaim and pickup timeouts; limits, priorities and budgets for all agents, for groups of agents
+matched by name, and for users; agents exempt from a user's limits (graders) \\
+\code{backends} & one entry per remote source: provider, credentials, GPU type, number of slots, image, how long machines stay warm,
+spending cap, saved environments \\ \bottomrule
+\end{tabularx}
+\caption{Sections of the configuration file.}
+\label{tab:config}
+\end{table}
+
+\begin{table}[h]
+\centering\footnotesize
+\begin{tabularx}{\textwidth}{@{}L{4.4cm}L{1.4cm}Y@{}}
+\toprule
+provider method & required & purpose \\ \midrule
+\code{create}, \code{status} & yes & start a machine; report its state, address and hourly price \\
+\code{terminate}, \code{list} & yes & shut a machine down; list \gl{}'s machines, to find leaks \\
+\code{observe} & no & all GPUs, processes and containers of a shared server in one call (owned servers) \\
+\code{root\_transport} & no & run commands as root, to apply system-level changes (owned servers) \\
+\code{snapshot}, \code{drop\_snapshot} & no & save and delete an agent's environment (owned servers, Modal, Daytona); without them a registry image is built instead \\ \bottomrule
+\end{tabularx}
+\caption{The provider interface. Everything else (file sync, logs, signals, time limits, results) is shared code.}
+\label{tab:provider}
+\end{table}
+
+\section{Implementation}
+\label{app:impl}
+
+\gl{} is about 8{,}500 lines of Python in the coordinator and the agents' client, plus about 1{,}000 in the Harbor
+and agent integrations (\Cref{tab:modules}). The client \code{gpurun} needs only Python's standard library, so it
+runs in any sandbox image.
+
+\begin{table}[h]
+\centering\footnotesize
+\begin{tabularx}{\textwidth}{@{}L{4.6cm}Y@{}}
+\toprule
+source file & what it does \\ \midrule
+\code{daemon.py}, \code{config.py} & starts the service; reads the configuration \\
+\code{api.py}, \code{mcp.py} & the REST, MCP and admin front ends; token checks; keep-alive for long waits \\
+\code{coordinator.py} & leases, jobs, the queue and backfilling, notices and explanations, the periodic check \\
+\code{policy.py} & limits, priorities and GPU-hour budgets \\
+\code{inventory.py} & finds GPUs, reads their use, traces processes to containers \\
+\code{store.py} & the SQLite ledger: tokens, leases, jobs, GPUs, usage samples \\
+\code{runner.py} & local job containers and submit-time snapshots \\
+\code{backends.py}, \code{remote.py} & one backend interface; remote providers, transports, file sync, saved environments \\
+\code{monitor.py}, \code{report.py}, \code{timeline.py} & the live page, usage reports, timelines \\
+\code{client/gpurun} & the agents' command-line tool and local MCP bridge \\ \bottomrule
+\end{tabularx}
+\caption{Source files of the coordinator and client.}
+\label{tab:modules}
+\end{table}
+
+\section{Glossary}
+\label{app:glossary}
+
+\begin{table}[h]
+\centering\footnotesize
+\begin{tabularx}{\textwidth}{@{}L{3.0cm}Y@{}}
+\toprule
+term & meaning \\ \midrule
+agent & a coding agent such as Claude Code or Codex, known to \gl{} as \code{user/agent} \\
+sandbox & the agent's own container; it has no GPU \\
+coordinator & the \gl{} service that holds the GPUs and decides who gets them \\
+lease & GPUs reserved for one agent for a stated time \\
+job & one command run on leased GPUs; a \emph{submitted job} brings its own short lease and returns the GPU when it ends \\
+job container & the container a job runs in, with only the leased GPUs \\
+pool & the GPUs \gl{} may hand out, in order of preference \\
+backend & a source of GPUs: the local GPUs, an owned server, or a cloud provider \\
+machine & a container on an owned server or a rented instance, serving one lease \\
+snapshot & a copy of the sandbox's state used for a job \\
+saved environment & what an agent built on a machine, saved for its next machine on that backend \\
+budget & GPU-hours an agent or user may use within a rolling time window \\
+grader & the task's verifier, run with its own lease after the agent finishes \\ \bottomrule
+\end{tabularx}
+\caption{Terms used in this report.}
+\label{tab:glossary}
+\end{table}

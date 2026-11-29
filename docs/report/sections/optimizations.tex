@@ -1,0 +1,250 @@
+\section{Optimizations}
+\label{sec:opt}
+
+A coordinator that hands out leases is simple; making many agents share few, scattered GPUs well takes more. This
+section covers six groups of optimizations: how agents use GPUs (\Cref{sec:jobs}), how the queue serves them
+(\Cref{sec:sched}), how an agent's environment reaches its GPU (\Cref{sec:env}), how different GPU sources become
+one pool (\Cref{sec:backends}), how GPU time stays each agent's own (\Cref{sec:fair}), and how agents are told what
+is happening and failures are absorbed (\Cref{sec:explain,sec:faults}). Each was added after we saw its absence cost
+GPU time with real agents; the measurements are in \Cref{sec:case}.
+
+\subsection{Short jobs instead of sessions}
+\label{sec:jobs}
+
+The largest gain came from changing how agents use GPUs, not from a smarter queue. \gl{} teaches agents one way of
+working, through its skill, guide and tool descriptions:
+\begin{itemize}
+\item \textbf{Compile in the sandbox.} Builds, CPU tests and code reading need no GPU. \code{gpurun gpus} gives each
+GPU's model, compute capability, SM count, clock, memory bandwidth and the tools on its machines, so an agent can
+compile for the right architecture (\code{nvcc -arch=sm\_89}) without one. Before this, agents ran build scripts with
+\code{-arch=native} inside GPU jobs, and 92 of 164 seconds of their job time in one run was compilation.
+\item \textbf{Submit each GPU step as a short job with an honest limit.} A job holds a GPU only while it runs, and a
+short declared limit lets the job start earlier through backfilling (\Cref{sec:sched}).
+\item \textbf{Pipeline.} Freeze the candidate in its own directory (\code{runs/v5/}), submit it, and keep working on
+the next one while the job waits and runs. Wait for the result with one blocking call
+(\code{gpurun job J --wait 600}, or \code{submit --wait-end}) instead of polling.
+\item \textbf{Make each job count.} Smoke-test on the CPU first, so a job does not fail on a typo after waiting in the
+queue; fail fast inside a job; narrow profilers to the kernels of interest; keep JIT caches on the agent's
+workspace, so the next job does not compile them again.
+\end{itemize}
+Leases remain for work that is interactive by nature, for example a server the agent queries from its sandbox, and
+\code{gpurun batch} offers a blocking job for agents that prefer one call. On emulated agents, pipelining cut the
+time an agent was blocked by 57\% with one agent and 48\% with two; once the GPU is saturated, the queue dominates
+and the gain shrinks (15\% with four agents; \Cref{sec:case-e1}).
+
+\subsection{Scheduling}
+\label{sec:sched}
+
+\paragraph{Queue.} Requests are served in order of priority and then arrival, with EASY backfilling
+\citep{backfill2001}: the request at the head of the queue gets a reservation for the earliest time enough GPUs
+will be free, computed from the end times of the running leases, and a later request may start first only if its
+declared time ends before that reservation. A short job thus fills a gap without delaying the head, which rewards
+agents for short, honest limits. Limits are enforced (a lease's work is stopped at its end, after a 2-minute grace),
+so reservations hold. Priorities let an operator serve one task's jobs first: in the five-hour run of
+\Cref{sec:case-long}, the two kernel tasks' agents waited a median of 1.1--1.5 minutes for the shared L40 and the two
+generation tasks' agents 5.3--8.5 minutes. There is no preemption: a running job keeps its GPU until it ends.
+
+\paragraph{Fast hand-off.} When a job exits, its process's memory is still visible to NVML for a moment, so the
+coordinator used to grant the GPU only on its next periodic check, one second later. With hundreds of five-second
+jobs that left the GPU idle 6\% of the time. Released GPUs are now re-checked every 100\,ms for up to 3 seconds and
+handed to queued work as soon as they are clear: the mean gap between consecutive jobs fell from 0.284 to 0.073
+seconds (p90 from 0.653 to 0.124 seconds).
+
+\paragraph{Placement.} The pool lists GPUs in the operator's order of preference and a request takes the first
+suitable free ones, so listing local GPUs first sends work to rented machines only when local GPUs are busy. An
+agent may ask for a backend or GPU model; a request nothing can satisfy is refused at once, with the options. A job
+that has waited 20 seconds for a rented machine to boot moves to a GPU that has freed up meanwhile, if nobody else is
+waiting for it.
+
+\paragraph{Taking idle GPUs back.} A lease with no running job and no GPU activity is ended after 15 minutes, or after
+5 minutes while another request could use its GPUs; the agent is warned first. A GPU granted from the queue must be
+picked up (by any call from the agent) within 5 minutes, or it goes back to the queue, and a second miss cancels the
+request. This keeps an agent that is thinking, or has crashed, from holding a GPU others are waiting for.
+
+\paragraph{Sharing a server with people.} Lab GPUs are shared with people who do not use \gl{}. On every check, \gl{}
+traces each process on each GPU to its container through its cgroup. A process that belongs to no lease is someone
+else's: it is never touched, its GPU is not handed out, and after it leaves the GPU must stay clean for a settling
+period (120 seconds by default) before an agent gets it. NVML can briefly show memory in use with no process while a
+CUDA process starts or exits; requiring that state to last 10 seconds removed false alarms (one in six jobs before,
+none in ten after) while real foreign processes were still detected. If such a process appears on a GPU an agent
+holds, the agent is told, and the time is recorded as contended. Owned servers reached over SSH are treated the same way.
+
+\subsection{Carrying the agent's environment}
+\label{sec:env}
+
+A GPU job must run with everything the agent has set up: its files, installed packages and compiled code.
+
+\paragraph{On the same machine.} A job container starts next to the sandbox, from the sandbox's image, with the
+sandbox's folders and its network namespace. To the agent, a job is its own environment with a GPU attached: the files
+are the same, and a server started in a job is reachable from the sandbox at \code{localhost}. With
+\code{-{}-snapshot}, a job instead runs on a copy of the sandbox taken at submission (1--2 seconds), so software
+installed outside the shared folders is included and the agent can keep editing while the job waits.
+
+\paragraph{On another machine.} The machine runs the sandbox's own image, copied over SSH once to an owned server or
+pushed once to a registry for clouds, so libraries and compilers match. Before each job, \gl{} compares a fingerprint
+of every file in the working folder (type, mode, size and times) with what that machine last received, and sends only
+new and changed files and deletes removed ones. Files the job writes are copied back when it ends and recorded, so
+they are not sent again. With \code{-{}-snapshot}, software installed outside the working folder is found by comparing
+the sandbox with its image and applied in the same incremental way. On an owned server, the first job of a lease
+started in 4.3 seconds (2.7 of them copying), the next after a package upgrade in 3.9 seconds, and one with nothing
+changed in 1.0 second.
+
+\paragraph{Saved environments.} When a machine an agent used is given back, what the agent built there (packages,
+compiled extensions, downloaded models, synced files) is saved, and the \emph{same agent's} next machine on that
+backend starts from the save with nothing to send again. Saves are never shared between agents; each agent has at
+most one per backend, kept for 24 hours. \Cref{tab:envs} shows how each provider saves and what it costs.
+
+\begin{table}[t]
+\centering\footnotesize
+\begin{tabularx}{\textwidth}{@{}L{2.3cm}L{5.6cm}Y@{}}
+\toprule
+provider & how the environment is saved & time to save / next machine ready \\ \midrule
+owned server & the container is committed to an image on that server & 8.8\,s / 6.1\,s; 618 changed files and a 50\,MB file not sent again \\
+Modal & Modal's filesystem snapshot & 2--3\,s / 3\,s (T4) \\
+Daytona & Daytona's sandbox snapshot & 12--13\,s / 12--22\,s with the GPU kept (RTX 4090; 8--32\,s without a save) \\
+RunPod, Vast.ai & cannot save a running machine: large sandbox changes ($\ge$\,256\,MB) are built into an image in the background and pushed to a registry & the next machine pulls them close to the provider, instead of \gl{} uploading them to each machine \\ \bottomrule
+\end{tabularx}
+\caption{Saved environments by provider, measured live. In every test another agent's machine started clean, and
+nothing was left behind afterwards.}
+\label{tab:envs}
+\end{table}
+
+\subsection{One pool over many GPU sources}
+\label{sec:backends}
+
+To the scheduler a GPU is a GPU. Every pool GPU belongs to a backend, and a remote backend turns a lease on $k$ of its
+slots into one machine with $k$ GPUs. \Cref{tab:providers} lists the sources \gl{} supports, all tested live.
+
+\begin{table}[t]
+\centering\footnotesize
+\begin{tabularx}{\textwidth}{@{}L{2.0cm}L{3.0cm}L{2.6cm}L{3.4cm}Y@{}}
+\toprule
+source & a machine is & reached through & software & tested live \\ \midrule
+local GPUs & a job container next to the sandbox & Docker & the sandbox's image and folders & H200, L40 \\
+owned server & a container on the lab's server & SSH & the sandbox's image, copied once & 10-GPU L40 server; ready in 3\,s \\
+RunPod & a rented pod & SSH & a chosen image, or the sandbox's through a registry & RTX 4090; 13\,GB task image ready in 80\,s \\
+Vast.ai & the cheapest suitable offer & SSH & as RunPod & RTX 4090; 13\,GB task image in 172\,s \\
+Modal & a Modal sandbox & Modal's Python library & built on Modal, or the sandbox's & T4, A10G; a GPU in 0.4\,s \\
+Daytona & a Daytona GPU sandbox & Daytona's Python library & a chosen public image & RTX 4090; job started in 73\,s \\ \bottomrule
+\end{tabularx}
+\caption{GPU sources behind \gl{}'s one lease interface.}
+\label{tab:providers}
+\end{table}
+
+\begin{itemize}
+\item \textbf{Start early, charge late.} A machine is created as soon as its lease is granted, so it boots while the
+agent keeps working, but the lease's clock and charge start only when the machine is up. Boots took 32--123 seconds
+on RunPod and Vast.ai, and agents were not charged for them.
+\item \textbf{Machines stay with their agent.} When a lease ends, its machine is kept warm briefly for the same agent's
+next lease and is never handed to another agent, so no files or processes pass between agents. Then its environment
+is saved and it is shut down.
+\item \textbf{A small provider interface.} A provider implements four operations: create, check, delete and list
+machines (\Cref{tab:provider} in the appendix). Optional ones unlock more: saving a machine's state, running
+commands as root to apply system-level changes, or reporting all of a shared server's GPU use in one call. File
+sync, logs, signals, time limits and results are shared code over the transport, written once for every provider.
+\item \textbf{Spending is capped} per backend from each machine's hourly price; at the cap no new machines are rented.
+\item \textbf{No local GPUs needed.} The coordinator can run on a machine with no GPU at all and rent every GPU; in
+that case it says so, and refuses requests for local GPUs with that reason.
+\end{itemize}
+
+\subsection{Keeping each agent's GPU time its own}
+\label{sec:fair}
+
+Every second of GPU time belongs to exactly one lease, and only that lease's agent can use it and is charged for it.
+
+\paragraph{Limits and budgets.} The operator sets, per agent, per group of agents and per user: GPUs per lease, hours
+per lease, GPUs at once, requests waiting at once, extensions, priority, the backends an agent may use, and budgets
+in GPU-hours over rolling windows (for example 2.5 GPU-hours in any 8 hours). A request is admitted only if what the
+agent has used, plus what it holds, plus what it asks for, fits in every budget that applies. Graders can be exempt
+from a user's shared budget, so a run's grading still happens after its agents have spent theirs.
+
+\paragraph{Charging only time that could be used.} Charging starts when the agent picks up a grant, not when the GPU
+was assigned; for a remote machine, when it is up; for a job, when its container is running. The last rule came from a
+shared host whose Docker daemon stalled behind other users' image builds: 43 of 112 jobs started more than 30 seconds
+after their grant (up to 9 minutes), and 2.1 of the 7.3 GPU-hours charged were Docker's time, not the agents'. Now a
+lease neither expires nor is reclaimed while its job is starting.
+
+\paragraph{Isolation.} \Cref{tab:fair} lists the ways one agent could take another's GPU time and what prevents each.
+
+\begin{table}[t]
+\centering\footnotesize
+\begin{tabularx}{\textwidth}{@{}L{5.0cm}Y@{}}
+\toprule
+how GPU time could be taken & what prevents it \\ \midrule
+using a GPU without asking & sandboxes have no GPU devices; the only way to a GPU is a lease, charged to its agent \\
+using GPUs leased to another agent & a job's container has only its lease's GPU devices \\
+acting as another agent & each sandbox's token works only from that sandbox; other agents' leases and jobs do not exist for it (``not found'') \\
+leaving work behind on a GPU & when a lease ends its containers are stopped, and the GPU is handed on only after they are gone \\
+running past its time & work is stopped at the end of the lease; extensions only within the budget \\
+holding GPUs without using them & idle leases reclaimed after 15 minutes (5 if others wait); unclaimed grants go to the next in line \\
+crowding out the queue & limits on requests waiting and GPUs held at once, per agent and per user \\
+more rights than the sandbox & a job runs as the sandbox's user, with its security settings and network rules \\
+secrets leaving the sandbox & variables that look like credentials, and login folders (Claude, Codex, SSH, clouds), are never sent to another machine \\
+files passing between agents on rented machines & a machine and its saved environment serve only the agent they were made for \\ \bottomrule
+\end{tabularx}
+\caption{Ways an agent could take another's GPU time or rights, and what prevents each.}
+\label{tab:fair}
+\end{table}
+
+\subsection{Explaining decisions to models}
+\label{sec:explain}
+
+An agent acts only on what it is told. We mined 26 real agent trials with 303 GPU jobs for where agents lost time: a
+queued job never said why it waited (one agent polled 23 times for a job blocked by another user's process); 6 of 26
+trials failed their first submission because \code{-t 5m} was not accepted; agents guessed job ids (10 failed calls);
+jobs were submitted before their program existed; and Codex agents polled while Claude Code agents blocked. Each
+became a fix (\Cref{tab:fields}): replies that explain, durations everywhere, \code{last} for the newest job,
+submissions refused at once when their program is missing, and documentation that teaches one blocking wait. In a
+later run, agents made 7.5 GPU-tool calls per trial instead of 14.5, and 1.2 status checks instead of 7.0 (a different
+setup, so not a controlled comparison).
+
+\begin{table}[t]
+\centering\footnotesize
+\begin{tabularx}{\textwidth}{@{}L{3.6cm}Y@{}}
+\toprule
+reply field & what it tells the agent \\ \midrule
+\code{reason}, \code{retry\_at} & why a request was refused, and when trying again will help \\
+\code{queue\_position}, \code{eta} & its place in the queue and the expected start, from the backfill reservation \\
+\code{waiting\_for} & the requests ahead of it, and what each GPU it could get is doing (another lease until when, another user's process, settling, a machine booting, a backend at its spending cap) \\
+\code{notices} & what changed since its last call (granted, expired, job finished), each told once \\
+\code{warnings} & the lease is about to end (also printed at 10, 5, 2 and 1 minutes left) \\
+\code{run\_s}, \code{setup\_s}, \code{queued\_s} & how long the job ran, how long starting and copying took, and how long it waited \\
+start and exit notes & how a remote machine differs from the sandbox, and hints for common errors (exit 127: a missing program) \\ \bottomrule
+\end{tabularx}
+\caption{Reply fields that explain the coordinator's decisions to agents.}
+\label{tab:fields}
+\end{table}
+
+Agents also stop too early. Headless sessions end at the model's first final answer: in our first long runs, agents
+stopped after 13--113 minutes of their 5 hours, with most of their GPU budget unused, saying, for example, that ``the
+remaining ideas would add roughly 5--10\% each''. Following ServerBench \citep{serverbench2026}, each task lets agents
+publish immutable versions, so experimenting late cannot hurt the graded one, and says the reward has no ceiling.
+\gl{}'s Harbor wrappers resume the same session while time is left, stating the time and GPU-hours remaining, and a
+session that ends quickly with budget left counts as stopping early.
+
+\subsection{Fault tolerance}
+\label{sec:faults}
+
+Cloud APIs fail, machines disappear, and runs last hours, long enough to meet all of it. Each failure has a planned
+response (\Cref{tab:faults}), tested by injecting it (17 unit tests) and, for machines, by killing them under real
+agents (\Cref{sec:case-backends}). Every path that ends a lease must end its machine, and a sweep finds machines
+nobody remembers, so no rented machine is left running unnoticed.
+
+\begin{table}[t]
+\centering\footnotesize
+\begin{tabularx}{\textwidth}{@{}L{5.0cm}Y@{}}
+\toprule
+what fails & what \gl{} does \\ \midrule
+a cloud API call fails or is rate-limited & retries with growing delays; RunPod falls back to its second API \\
+a backend keeps failing & sets it aside for a cool-down that doubles each time, up to 1 hour; agents are told \\
+a machine never starts & a submitted job goes back to the queue, keeping its place; a lease gets other GPUs \\
+a machine disappears mid-job & noticed within 3--29\,s; the job is run again elsewhere (up to two reruns) \\
+a machine cannot be shut down & retried until the provider confirms; a sweep shuts down machines \gl{} does not know \\
+a saved environment is gone & the machine starts from the plain image \\
+a local GPU stops responding, or Docker stalls & the GPU sits out a cool-down and the job runs elsewhere; a stalled container start is bounded and cleaned up \\
+an owned server stops answering & its GPUs are held back until it answers \\
+the coordinator restarts & all state is on disk; running jobs are picked up again \\ \bottomrule
+\end{tabularx}
+\caption{Failures and how \gl{} responds.}
+\label{tab:faults}
+\end{table}

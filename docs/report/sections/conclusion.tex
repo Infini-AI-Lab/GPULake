@@ -1,0 +1,32 @@
+\section{Limitations and Future Work}
+\label{sec:limits}
+
+\begin{itemize}
+\item \textbf{Scheduling.} GPUs are chosen in a fixed order of preference. There is no preemption, so a long job keeps
+its GPU while a high-priority grader waits (40 minutes in \Cref{sec:case-long}); no fair-share between users beyond
+budgets; no placement by interconnect; and no splitting of one GPU between jobs, which would combine well with MIG or
+MPS for small jobs.
+\item \textbf{Workloads.} Our case studies are kernels, inference servers and generation serving: short, iterative
+GPU work. Long training runs keep a GPU busy by themselves \citep{rebench2025}, and \gl{} then mostly adds a queue,
+budgets and more GPU sources, not utilization.
+\item \textbf{Remote jobs.} A job on another machine does not share the sandbox's network or its other folders: a server
+it starts is reachable on that machine, not from the sandbox. Agents that need this ask for local GPUs.
+\item \textbf{Providers.} Daytona cannot pull private images from \gl{}'s registry; Modal snapshots cannot be deleted
+through its API and expire on their own; RunPod and Vast.ai reuse environments only through registry images.
+\item \textbf{Evaluation.} In the Harbor integration, sandboxes stay on the coordinator's machine; only GPU work and
+graders move. Graders on rented GPUs need speed bars calibrated for those GPUs. Our runs use two harnesses and one
+model each, and runs with real agents are single trials, so small differences in reward are within noise.
+\end{itemize}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+Agents that improve models and their systems need GPUs, and a lab's GPUs are both scarce and scattered. We presented
+\gl{}, which pools a lab's local GPUs, owned servers and cloud GPUs for agents whose sandboxes have none. Agents compile
+in their sandboxes and submit short GPU jobs that carry their own environment to whichever GPU the scheduler picks;
+the coordinator queues them with backfilling and priorities, enforces each agent's limits and budgets, charges only
+usable time, explains every decision to the model, and absorbs failing machines and clouds. With real Claude Code and
+Codex agents, sharing through \gl{} cut the median wait for a first GPU from 49 minutes to 0.4 and the GPU time held
+without work from 57\% to 0\%, kept single GPUs held 98--99\% of runs of five to twelve hours, and let four agents on
+one L40 each beat SGLang on their task. \gl{} is open source at
+\href{https://github.com/Infini-AI-Lab/GPULake}{\texttt{github.com/Infini-AI-Lab/GPULake}}.
