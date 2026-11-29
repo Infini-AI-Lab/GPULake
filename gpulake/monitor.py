@@ -47,20 +47,38 @@ class Source:
             self._gpu_info = info
         return self._gpu_info
 
+    def _config(self):
+        with open(self.config) as f:
+            text = f.read()
+        try:
+            return json.loads(text)   # harbor_demo writes JSON (valid YAML too)
+        except ValueError:
+            import yaml
+            return yaml.safe_load(text)
+
     def budget(self):
         """The coding agents' GPU-hour budget from the coordinator config (first default budget), if known."""
         try:
-            with open(self.config) as f:
-                text = f.read()
-            try:
-                cfg = json.loads(text)   # harbor_demo writes JSON (valid YAML too)
-            except ValueError:
-                import yaml
-                cfg = yaml.safe_load(text)
-            b = (cfg.get("policy", {}).get("defaults", {}).get("budgets") or [{}])[0]
+            b = (self._config().get("policy", {}).get("defaults", {}).get("budgets") or [{}])[0]
             return {"gpu_hours": b.get("gpu_hours"), "window": b.get("window")}
         except Exception:
             return None
+
+    def agent_budgets(self, agents):
+        """Each agent's own GPU-hour budget (its first one), as the coordinator's policy gives it: per-agent
+        patterns included (harbor_demo's per-task budgets). agents: (user, agent) pairs; {} without a config."""
+        try:
+            from .config import deep_merge, load_config
+            from .policy import Policy
+            pol = Policy(deep_merge(load_config(None), self._config())["policy"])
+        except Exception:
+            return {}
+        out = {}
+        for user, agent in agents:
+            b = pol.agent_limits(user, agent).budgets
+            if b:
+                out[(user, agent)] = b[0].gpu_hours
+        return out
 
     def trials(self):
         """trial dir name -> what Harbor recorded: agent phase finished, reward, exception."""
@@ -112,10 +130,21 @@ class Source:
             g["recent"] = [[round(t - now, 1), u, m] for t, u, m in rows]
             g["latest"] = {"age": round(now - rows[-1][0], 1), "util": rows[-1][1], "mem": rows[-1][2]} if rows else None
             g.update(info.get(g["uuid"], {}))
+        # the lease name of each agent key (a coding agent's leases are "<trial>__env"; its grader's are not its own)
+        names = {}
+        for user, agent in db.execute("SELECT DISTINCT user, agent FROM leases").fetchall():
+            if not agent.endswith(".verify"):
+                names[agent[: -len("__env")] if agent.endswith("__env") else agent] = (user, agent)
         db.close()
         d["budget"] = self.budget()
         d["trials"] = self.trials()
         self._stable_agents(d)
+        # an agent that has not asked for a GPU yet: its key matches the same per-task patterns ("*/<task>__*")
+        who = {a["key"]: names.get(a["key"], (a.get("user") or "", a["key"])) for a in d["agents"]}
+        budgets = self.agent_budgets(set(who.values()))
+        for a in d["agents"]:
+            if who[a["key"]] in budgets:
+                a["budget_h"] = budgets[who[a["key"]]]
         return d
 
     @staticmethod
@@ -535,20 +564,28 @@ function renderQueue() {
   }).join("") : `<li class="empty" style="display:block">Nobody is waiting.</li>`;
 }
 
+// an agent's GPU budget in seconds: its own (per-task budgets) or the run's default; null when unknown
+function budgetSec(a) {
+  const h = a.budget_h != null ? a.budget_h : D.budget && D.budget.gpu_hours;
+  return h ? h * 3600 : null;
+}
+
 function renderAgents() {
-  const B = D.budget && D.budget.gpu_hours ? D.budget.gpu_hours * 3600 : null;
+  // one harness for every agent: name it once in the header, so the table fits without scrolling sideways
+  const hs = [...new Set(D.agents.map(harness))], oneH = hs.length === 1;
   const rows = D.agents.map(a => {
+    const B = budgetSec(a);
     const s = agentStatus(a), u = usedSec(a), tr = (D.trials || {})[a.key];
     const pct = B ? Math.min(100, 100 * u / B) : null;
     const jobs = D.jobs.filter(j => leaseById[j.lease] && leaseById[j.lease].agent === a.key && !leaseById[j.lease].verify);
     const lastJ = jobs.filter(j => j.start != null).map(j => end(j.end)).reduce((m, v) => Math.max(m, v), -1);
-    return `<tr><td><i class="sw" style="background:${color(a)}"></i> ${esc(short(a))}</td><td class="sub">${esc(harness(a))}</td>
+    return `<tr><td><i class="sw" style="background:${color(a)}"></i> ${esc(short(a))}</td>${oneH ? "" : `<td class="sub">${esc(harness(a))}</td>`}
       <td><span class="pill ${s.k}"><i></i>${esc(s.t)}${s.since != null ? " · " + fmtDur(nowRel - s.since) : ""}</span></td>
       <td>${B ? `<span class="bud"><span class="meter"><i class="${pct >= 100 ? "full" : pct >= 80 ? "hi" : ""}" style="width:${pct.toFixed(1)}%"></i></span>${fmtMin(u)} / ${fmtMin(B)}</span>` : fmtMin(u)}</td>
       <td class="num">${jobs.length}</td><td class="num">${lastJ >= 0 ? ago(nowRel - lastJ) : "–"}</td>
       <td class="num">${tr && tr.reward != null ? `<b>${(+tr.reward).toFixed(tr.reward >= 10 ? 1 : 3)}</b>` : "–"}</td></tr>`;
   }).join("");
-  document.getElementById("agents").innerHTML = `<thead><tr><th>agent</th><th>harness</th><th>now</th><th>GPU budget used</th>
+  document.getElementById("agents").innerHTML = `<thead><tr><th>agent${oneH && hs[0] ? ` <span class="sub" style="font-weight:400">· ${esc(hs[0])}</span>` : ""}</th>${oneH ? "" : "<th>harness</th>"}<th>now</th><th>GPU budget used</th>
     <th class="num">jobs</th><th class="num">last job</th><th class="num">reward</th></tr></thead><tbody>${rows}</tbody>`;
 }
 
@@ -664,23 +701,23 @@ function renderFeed() {
 }
 
 function renderBars() {
-  // GPU time held and job time per agent, sorted by held (one measure, one axis)
-  const B = D.budget && D.budget.gpu_hours ? D.budget.gpu_hours * 3600 : null;
+  // GPU time held and job time per agent, sorted by held (one measure, one axis); a tick at each agent's budget
   const rows = D.agents.map(a => {
     const ls = D.leases.filter(l => l.agent === a.key && !l.verify && l.granted != null);
     const held = usedSec(a);
     const job = ls.reduce((s, l) => s + union(D.jobs.filter(j => j.lease === l.id && j.start != null).map(j => [j.start, end(j.end)])), 0);
-    return {a, held, job};
+    return {a, held, job, B: budgetSec(a)};
   }).sort((p, q) => q.held - p.held);
-  const max = Math.max(B || 0, ...rows.map(r => r.held), 1);
-  document.getElementById("bars").innerHTML = rows.map(r => `<div style="display:grid;grid-template-columns:minmax(120px,250px) 1fr 70px;gap:10px;align-items:center;margin:5px 0;font-size:13px">
+  const Bs = [...new Set(rows.map(r => r.B).filter(b => b))];
+  const max = Math.max(...Bs, ...rows.map(r => r.held), 1);
+  document.getElementById("bars").innerHTML = rows.map(r => `<div style="display:grid;grid-template-columns:minmax(120px,250px) 1fr auto;gap:10px;align-items:center;margin:5px 0;font-size:13px">
       <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(name(r.a))}"><i class="sw" style="background:${color(r.a)}"></i> ${esc(short(r.a))} <span class="sub">${esc(harness(r.a))}</span></span>
       <span style="position:relative;height:14px;background:var(--track);border-radius:4px;overflow:hidden">
         <i style="position:absolute;left:0;top:0;bottom:0;width:${(100 * r.held / max).toFixed(2)}%;background:${color(r.a)};opacity:.35;border-radius:4px"></i>
         <i style="position:absolute;left:0;top:0;bottom:0;width:${(100 * r.job / max).toFixed(2)}%;background:${color(r.a)};border-radius:4px"></i>
-        ${B ? `<i style="position:absolute;top:-2px;bottom:-2px;width:2px;left:calc(${(100 * B / max).toFixed(2)}% - 1px);background:var(--ink);opacity:.6"></i>` : ""}
-      </span><span class="sub" style="text-align:right">${fmtMin(r.held)}</span></div>`).join("") +
-    `<div class="legend" style="margin-top:10px"><span><i class="sw" style="background:var(--s0)"></i>running jobs</span><span><i class="sw" style="background:var(--s0);opacity:.35"></i>leased</span>${B ? `<span><i class="sw" style="background:var(--ink);width:2px;opacity:.6"></i>budget (${fmtMin(B)})</span>` : ""}</div>`;
+        ${r.B ? `<i style="position:absolute;top:-2px;bottom:-2px;width:2px;left:calc(${(100 * r.B / max).toFixed(2)}% - 1px);background:var(--ink);opacity:.6"></i>` : ""}
+      </span><span class="sub" style="text-align:right;white-space:nowrap;min-width:70px">${fmtMin(r.held)}${r.B ? " / " + fmtMin(r.B) : ""}</span></div>`).join("") +
+    `<div class="legend" style="margin-top:10px"><span><i class="sw" style="background:var(--s0)"></i>running jobs</span><span><i class="sw" style="background:var(--s0);opacity:.35"></i>leased</span>${Bs.length ? `<span><i class="sw" style="background:var(--ink);width:2px;opacity:.6"></i>budget${Bs.length === 1 ? ` (${fmtMin(Bs[0])})` : ""}</span>` : ""}</div>`;
 }
 
 // ------------------------------------------------------------------ polling

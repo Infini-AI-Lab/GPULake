@@ -91,3 +91,19 @@ def test_every_trial_listed_with_fixed_colors(tmp_path):
          "demo", "task-z__ZZZ__env", 1, 0.5, "x", "queued", "[]", time.time())
     slots2 = {a["key"]: a["slot"] for a in src._state()["agents"]}
     assert slots1 == slots2
+
+
+def test_per_agent_budgets_follow_the_policy(tmp_path):
+    """harbor_demo's per-task budgets ("*/<task>__*" patterns) reach each agent, also one with no lease yet."""
+    db = _live(tmp_path)
+    (tmp_path / "coord.yaml").write_text(json.dumps({"policy": {
+        "defaults": {"budgets": [{"gpu_hours": 100, "window": "8h"}]},
+        "agents": {"*/task-a__*": {"budgets": [{"gpu_hours": 1.0, "window": "8h"}]},
+                   "*/task-d__*": {"budgets": [{"gpu_hours": 2.0, "window": "8h"}]},
+                   "*/*.verify": {"budgets": [{"gpu_hours": 100, "window": "8h"}]}}}}))
+    d = tmp_path / "jobs" / "demo-codex" / "task-d__DDD"   # a trial that has not asked for a GPU yet
+    d.mkdir(parents=True)
+    st = monitor.Source(db, str(tmp_path / "jobs"), str(tmp_path / "coord.yaml")).state()
+    got = {a["key"]: a.get("budget_h") for a in st["agents"]}
+    assert got == {"task-a__AAA": 1.0, "task-b__BBB": 100.0, "task-c__CCC": 100.0, "task-d__DDD": 2.0}
+    assert st["budget"] == {"gpu_hours": 100, "window": "8h"}
