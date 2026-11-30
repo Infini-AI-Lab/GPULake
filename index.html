@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>GPUCoord: Many Coding Agents, One GPU — InfiniAI Lab</title>
-<meta name="description" content="GPUCoord lets many coding agents in GPU-less sandboxes share a few GPUs through tools built for agents, for any GPU work their task needs: kernel benchmarks, inference servers, training." />
+<title>GPULake: Pooling Fragmented GPUs for Many Coding Agents — InfiniAI Lab</title>
+<meta name="description" content="GPULake pools a lab's scattered GPUs (shared servers, owned machines and clouds) for many coding agents in GPU-less sandboxes, which submit short GPU jobs that carry their own environment." />
 <link rel="icon" type="image/png" href="infini-ai.png" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -140,6 +140,7 @@
   .callout p:last-child { margin-bottom: 0; }
   figure { margin: 28px 0 30px; }
   figcaption { color: var(--muted); font-size: 14px; margin-top: 10px; line-height: 1.55; }
+  figure img, figure video { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 10px; background: white; }
   .table-wrap { overflow-x: auto; margin: 0 0 22px; }
   table { border-collapse: collapse; width: 100%; font-size: 14.5px; }
   th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--line); }
@@ -197,18 +198,20 @@
 <section class="post-head">
   <div class="container">
     <div class="eyebrow">Systems for AI agents</div>
-    <h1>GPUCoord: Many Coding Agents, One GPU</h1>
+    <h1>GPULake: Pooling Fragmented GPUs for Many Coding Agents</h1>
     <p class="lede">
-      A coding agent that writes GPU code needs the GPU for a few minutes at a time, between long
-      stretches of reading, thinking and editing. GPUCoord lets many agents, each in a sandbox with
-      no GPU, share a few GPUs: they ask for GPU time through tools built for agents, run whatever
-      their task needs, from a kernel benchmark to a full inference server, and hand the GPU back.
-      Eight Claude Code and Codex agents built LLM and TTS inference servers on a single H200, which
-      was busy 91% of the time.
+      Coding agents now write the kernels, inference servers and experiments behind the next models, and
+      every step of that loop runs on GPUs. Two things waste the GPUs a lab has: an agent given a GPU for its
+      whole session uses it a fraction of the time, and the GPUs a lab can reach are scattered over shared
+      servers and several clouds. GPULake pools them. Agents work in sandboxes with no GPU and submit short
+      GPU jobs, which run with the agent's own files and software on a local GPU, an owned server or a rented
+      machine. With real Claude Code and Codex agents, the median wait for a first GPU fell from 49 minutes to
+      0.4, and four agents sharing one L40 for five hours each beat SGLang on their task.
     </p>
     <div class="byline">InfiniAI Lab, Carnegie Mellon University · November 2026</div>
     <div class="head-links">
-      <a class="btn primary" href="https://github.com/Infini-AI-Lab/GPUCoord" target="_blank" rel="noopener">Code on GitHub ↗</a>
+      <a class="btn primary" href="https://github.com/Infini-AI-Lab/GPULake" target="_blank" rel="noopener">Code on GitHub ↗</a>
+      <a class="btn" href="https://github.com/Infini-AI-Lab/GPULake/blob/main/docs/gpulake-report.pdf" target="_blank" rel="noopener">Technical report (PDF) ↗</a>
     </div>
   </div>
 </section>
@@ -216,141 +219,231 @@
 <article>
 
 <div class="stats">
-  <div class="stat"><div class="n">8 → 1</div><div class="l">coding agents building inference servers on one H200, all passing grading</div></div>
-  <div class="stat"><div class="n">91%</div><div class="l">of the time the shared GPU was running an agent's job</div></div>
-  <div class="stat"><div class="n">665×</div><div class="l">best agent-built TTS server vs. the reference pipeline, audited by hand</div></div>
-  <div class="stat"><div class="n">70%</div><div class="l">of a GPU wasted when each agent holds one for its whole session</div></div>
+  <div class="stat"><div class="n">49 → 0.4</div><div class="l">minutes an agent waits for its first GPU, holding vs. sharing two H200s</div></div>
+  <div class="stat"><div class="n">57% → 0%</div><div class="l">of held GPU time with no job running, in the same runs</div></div>
+  <div class="stat"><div class="n">98%</div><div class="l">of a 5-hour run one L40 was held, by four agents that each beat SGLang</div></div>
+  <div class="stat"><div class="n">4 / 4</div><div class="l">tasks graded while a rented machine was killed every 2 minutes</div></div>
 </div>
 
-<h2>An agent needs a GPU a fraction of the time</h2>
+<h2>Agents need GPUs in bursts</h2>
 
 <p>
-Coding agents now write CUDA and Triton kernels, tune inference engines and train models. The
-usual way to give an agent a GPU is to give it one: attach a device to its container for the whole
-session. But watch what the agent does with it. It reads code, plans, edits, compiles, and only
-then runs something on the GPU for a few seconds or minutes, looks at the result, and goes back to
-thinking. Most of the session, the GPU sits idle while nobody else can use it.
+Agents that improve models and their systems (AlphaEvolve, KernelBench, ServerBench, RE-Bench) all run on
+GPUs, and GPUs are what an academic lab has least of. The usual way to give an agent a GPU is to attach one
+to its container for the whole session. But watch what the agent does with it: it reads code, plans,
+edits, compiles, and only then runs something on the GPU for a few seconds or minutes, looks at the result,
+and goes back to thinking. Most of the session, the GPU sits idle while nobody else can use it.
 </p>
 <p>
-We measured this with real agents. Eight agents (four Claude Code, four Codex) each solved a CUDA
-kernel problem on one shared H200. When each agent held the GPU for its whole session, the GPU
-ran a job only 30% of the time it was held, and the agents finished one after another in
-16.1 minutes. When agents instead submitted each GPU step as a short job, the same problems were
-solved in 5.6 minutes and the GPU was never held idle.
+We measured this with real agents. Eight agents (four Claude Code, four Codex) each solved a CUDA kernel
+problem on one shared H200. When each agent held the GPU for its whole session, the GPU ran a job only 30% of
+the time it was held, and the sessions ended after 16.1 minutes. When the agents instead submitted each GPU
+step as a short job, the same problems were solved in 5.6 minutes and the GPU was never held idle. With
+emulated agents running real kernels, the gap grows with the number of agents:
 </p>
 
 <figure>
-<img src="timeline-e2-hold.png" alt="Timeline: agents holding the GPU for their whole sessions" style="width:100%;border:1px solid var(--line);border-radius:10px" />
-<img src="timeline-e2-share.png" alt="Timeline: agents submitting short GPU jobs" style="width:100%;border:1px solid var(--line);border-radius:10px;margin-top:10px" />
-<figcaption>Eight coding agents, eight CUDA kernel tasks, one H200. Top: each agent holds the GPU for its
-session (16.1 min; the GPU is held but idle 70% of the time). Bottom: agents submit short GPU jobs
-through GPUCoord (5.6 min; idle 0%).</figcaption>
+<img src="e1-sweep.png" alt="GPU busy share and makespan for 1 to 16 emulated agents under hold, batch and submit" />
+<figcaption>Emulated agents on one H200, each needing the GPU about a quarter of its time. (a) When each agent
+holds a lease for its session, the GPU runs jobs 28–33% of the time however many agents share it. Short jobs
+let agents interleave until the GPU itself is the limit (92–93%). (b) Eight holding agents take 33 minutes,
+eight submitting agents 10.</figcaption>
 </figure>
 
 <p>
-With emulated agents running real kernels, the effect grows with the number of agents: eight agents
-that each need the GPU about a quarter of the time finished in 10 minutes instead of 33, with the
-GPU running jobs 92% of the time at 99% SM utilization.
+The waste depends on the workload. Long training runs keep a GPU busy by themselves; RE-Bench agents spend
+most of their time waiting for computations. For the short, iterative GPU work of kernels, inference engines
+and systems optimization, it is large.
 </p>
 
-<h2>What GPUCoord is</h2>
+<h2>The GPUs a lab can reach are fragmented</h2>
 
 <p>
-GPUCoord is a coordinator for a GPU host. Agents run in Docker sandboxes <strong>without GPUs</strong>.
-When an agent needs GPU time, it asks GPUCoord for <code>N</code> GPUs for <code>T</code> hours,
-or simply submits a command. When GPUs are free, the command runs in a <em>job container</em> next
-to the agent's sandbox that has exactly the leased GPUs and nothing else:
+The second problem is where the GPUs are. A lab's GPUs are a few free cards on servers shared with people,
+other servers it owns, and credits at rental marketplaces and GPU clouds such as RunPod, Vast.ai, Modal and
+Daytona. Each source has its own interface, start-up time (in our tests, from 0.4 seconds for a Modal GPU to
+172 seconds for a Vast.ai machine pulling a 13 GB image), way of getting software onto a machine, and
+billing. No single source is large enough, and an agent cannot be expected to juggle all of them, or be
+trusted with all of their credentials and budgets.
+</p>
+
+<h2>What GPULake is</h2>
+
+<p>
+GPULake is one service, the <em>coordinator</em>, that holds all the GPUs on the agents' behalf. Agents run in
+Docker sandboxes <strong>without GPUs</strong>. An agent asks the coordinator for GPUs, or simply submits a
+command; when its turn comes, the command runs in a separate container that sees exactly the GPUs it was
+given, with the agent's own files and software, wherever the scheduler found them.
 </p>
 
 <figure>
-<div class="arch">
-  <div class="arch-col">
-    <div class="box sb"><b>Agent sandbox</b> (no GPU)<br/><span>Claude Code, Codex, …<br/><code>gpurun</code> CLI · MCP tools</span></div>
-    <div class="box sb"><b>Agent sandbox</b> (no GPU)</div>
-    <div class="box sb"><b>Agent sandbox</b> (no GPU)</div>
-  </div>
-  <div class="arch-arrow">HTTP<br/>→</div>
-  <div class="box coord"><b>GPUCoord</b><br/><span>queue · leases · budgets<br/>backfill · claim deadlines<br/>respects other users' processes<br/>SQLite ledger · monitor</span></div>
-  <div class="arch-arrow">docker run<br/>→</div>
-  <div class="arch-col">
-    <div class="box job"><b>Job container</b><br/><span>the agent's image and files,<br/>its localhost, only the leased GPUs</span></div>
-    <div class="box gpu"><b>GPU</b></div>
-  </div>
-</div>
-<figcaption>Agents never touch a GPU directly. A job runs in the agent's own environment: the same image,
-the same files (or a snapshot of them taken when the job was submitted), the same network namespace, so a
-server started in a job answers on the sandbox's <code>localhost</code>.</figcaption>
+<img src="architecture.png" alt="GPULake architecture: agent sandboxes without GPUs, the coordinator, and local GPUs, owned servers and rented machines" />
+<figcaption>Agents reach GPUs only through the coordinator, which keeps every lease and job in one ledger and runs
+GPU work on local GPUs, owned servers or rented machines. Other users' processes on shared GPUs are detected and
+left alone.</figcaption>
 </figure>
+
+<p>The way of working GPULake teaches agents fits in three commands:</p>
+
+<pre><code><span class="c"># compile in the sandbox, without a GPU</span>
+$ nvcc -arch=sm_89 -O3 -o bench bench.cu
+<span class="c"># queue the GPU step with an honest time limit; it returns at once</span>
+$ gpurun submit -g 1 -t 3m -p "v4: tiled epilogue" -- ./bench
+gpurun: J41 submitted (queue position 2). Keep working; ...
+<span class="c"># ... prepare v5 while J41 waits and runs, then collect the result</span>
+$ gpurun job J41 --wait 600</code></pre>
 
 <ul>
-  <li><strong>Hard enforcement.</strong> A job sees only its leased GPUs. When a lease is released,
-      expires or is reclaimed, its jobs are stopped.</li>
-  <li><strong>Scheduling.</strong> FIFO per priority with EASY backfill, so short jobs with honest
-      time limits start early. A lease granted while the agent was busy must be claimed within a deadline
-      or it goes to the next agent. Leases that sit idle are reclaimed.</li>
-  <li><strong>Budgets.</strong> Each agent (and each user) can have GPU-hour budgets over a time window,
-      enforced at request time; no agent can spend another's.</li>
-  <li><strong>Polite on shared machines.</strong> GPUCoord manages only the GPUs you give it and does not
-      hand out a GPU while another user's process is using it. On our lab machine, which other people use
-      directly, this happened several times during our runs; the coordinator waited.</li>
-  <li><strong>Observable.</strong> Every lease and job is recorded, with GPU utilization and memory sampled
-      every few seconds. A timeline
-      shows who held which GPU when, and a live monitor shows the GPU, the queue and every agent's
-      state as it happens.</li>
+  <li><strong>Short jobs, not sessions.</strong> A submitted job brings its own short lease, which ends when the
+      command ends, so a GPU is held only while it computes. Leases remain for interactive work, such as a
+      server the agent queries from its sandbox.</li>
+  <li><strong>Scheduling.</strong> A queue ordered by priority and arrival, with EASY backfilling, so short
+      jobs with honest limits fill gaps; a GPU passes to the next job 0.07 seconds after the last one exits;
+      idle leases are reclaimed, and an unclaimed grant goes to the next agent.</li>
+  <li><strong>Limits enforced from outside the agent.</strong> Per-agent and per-user limits and GPU-hour
+      budgets, spending caps per cloud, and a job container that sees only its own GPUs. Agents are charged
+      only for time the GPU could be used: not for a machine's boot, nor for a slow container start.</li>
+  <li><strong>Polite on shared machines.</strong> Every process on every GPU is traced to its container. Another
+      user's process is never touched, and its GPU is not handed out until it has been clean for a while.</li>
+  <li><strong>Observable.</strong> A ledger of every lease and job, usage reports, timelines, and a live monitor
+      of the GPUs, the queue and every agent.</li>
+</ul>
+
+<h2>One pool over fragmented GPUs</h2>
+
+<p>
+To the scheduler, a GPU is a GPU. Local GPUs, servers the lab owns and four clouds are <em>backends</em> behind
+one lease interface, listed in the operator's order of preference: list the local GPUs first, and work goes to
+the cloud only when they are busy.
+</p>
+
+<pre><code><span class="k">pool</span>:     <span class="c"># in order of preference: local first, the cloud takes the overflow</span>
+  <span class="k">initial</span>: [6, 7, "lab:0", "lab:1", "runpod:0", "modal:0"]
+<span class="k">backends</span>:
+  <span class="k">lab</span>:      <span class="c"># a server the lab owns, over SSH</span>
+    {provider: ssh, host: gpu-server.example.edu, gpus: [4, 5]}
+  <span class="k">runpod</span>:
+    {provider: runpod, api_key_file: ~/.gpulake/runpod_key,
+     gpu_type: "NVIDIA H100 80GB HBM3", slots: 1, spend_limit_usd: 20}
+  <span class="k">modal</span>:
+    {provider: modal, token_file: ~/.gpulake/modal, gpu_type: [L4, A10G], slots: 1}</code></pre>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Source</th><th>A machine is</th><th>Software</th><th>Tested live</th></tr></thead>
+  <tbody>
+    <tr><td>local GPUs</td><td>a job container next to the sandbox</td><td>the sandbox's image and folders</td><td>H200, L40</td></tr>
+    <tr><td>owned server (SSH)</td><td>a container on the lab's server</td><td>the sandbox's image, copied once</td><td>10-GPU L40 server; ready in 3 s</td></tr>
+    <tr><td>RunPod</td><td>a rented pod</td><td>a chosen image, or the sandbox's via a registry</td><td>RTX 4090; 13 GB task image ready in 80 s</td></tr>
+    <tr><td>Vast.ai</td><td>the cheapest suitable offer</td><td>as RunPod</td><td>RTX 4090; 13 GB task image in 172 s</td></tr>
+    <tr><td>Modal</td><td>a Modal sandbox</td><td>built on Modal, or the sandbox's</td><td>T4, A10G; a GPU in 0.4 s</td></tr>
+    <tr><td>Daytona</td><td>a Daytona GPU sandbox</td><td>a chosen public image</td><td>RTX 4090; job started in 73 s</td></tr>
+  </tbody>
+</table>
+</div>
+
+<ul>
+  <li><strong>The environment travels with the work.</strong> A remote machine runs the sandbox's own image.
+      Before each job, only the files that changed since that machine last saw them are sent, and results come
+      back when the job ends: 4.3 s for a lease's first job, 1.0 s when nothing changed.</li>
+  <li><strong>Saved environments.</strong> When a machine is given back, what the agent built there (packages,
+      compiled extensions, models) is saved, and the same agent's next machine starts from it: in 3 s on Modal,
+      6.1 s on an owned server, 12–22 s on Daytona. Saves are never shared between agents.</li>
+  <li><strong>Start early, charge late.</strong> A machine is created the moment its lease is granted, so it boots
+      while the agent keeps working, and the lease's clock starts only when the machine is up.</li>
+  <li><strong>A small provider interface.</strong> A new cloud implements four operations (create, check, delete
+      and list machines); file sync, logs, signals and time limits are written once for every provider.</li>
+  <li><strong>No local GPUs needed.</strong> The coordinator can run on a laptop and rent every GPU.</li>
 </ul>
 
 <h2>Agent-native by design</h2>
 
 <p>
-Most GPU-sharing systems were built for people and their job schedulers. GPUCoord was built for the
-way agents work:
+Most GPU-sharing systems were built for people and their job schedulers. GPULake was built for the way agents
+work:
 </p>
 <ul>
-  <li><strong>Tools agents already use.</strong> A shell client (<code>gpurun</code>, standard-library
-      Python) and the same operations as MCP tools (<code>gpu_submit</code>, <code>gpu_run</code>,
-      <code>gpu_logs</code>, <code>gpu_request</code>, …). For Claude Code and Codex, GPUCoord installs a
-      skill and instructions into the sandbox that teach the workflow.</li>
-  <li><strong>Submit and keep working.</strong> <code>gpurun submit -t 5m -- python bench.py</code> returns
-      a job id at once. The agent prepares its next candidate while the job waits and runs, then
-      collects the result. The job holds the GPU only while it runs.</li>
-  <li><strong>Answers written for agents.</strong> Every response says what to do next: a queued request
-      carries its queue position and an ETA, a denial carries the reason and when retrying will help,
-      and each reply carries notices about the agent's other jobs (<em>J9 exited with code 0, ran 12 s</em>).
-      Agents see their own budget and how much of it is left.</li>
-  <li><strong>The agent's whole environment.</strong> There is nothing to upload or package: a job runs
-      against the agent's own files, installed packages and compiled extensions. With snapshots, a job
-      runs the code as it was when submitted, even if the agent keeps editing.</li>
-  <li><strong>Works inside evaluation harnesses.</strong> A Harbor plugin gives every trial a GPU-less
-      sandbox, a per-agent budget and the client tools, and leases the grader's GPU before Harbor's
-      verifier clock starts, so queueing does not count against a task's timeout. It works in sandboxes
-      without internet access: the coordinator is added to the sandbox's network allowlist.</li>
+  <li><strong>Tools agents already use.</strong> A shell client (<code>gpurun</code>, standard-library Python) and
+      the same operations as MCP tools (<code>gpu_submit</code>, <code>gpu_run</code>, <code>gpu_logs</code>,
+      <code>gpu_request</code>, …). For Claude Code and Codex, GPULake installs a skill and instructions that
+      teach the workflow, and <code>gpurun gpus</code> tells the agent what to compile for before any machine
+      has started.</li>
+  <li><strong>Every wait explained.</strong> We mined 26 real agent trials with 303 GPU jobs for where agents
+      lost time. One agent polled 23 times for a job blocked by another user's process, with nothing telling it
+      why. Now a queued request says its place, its expected start and what each GPU it could get is doing; a
+      denial says why and when retrying will help; and a job says how long it waited, set up and ran. In a later
+      run (a different setup), agents made about half as many GPU-tool calls per trial.</li>
+  <li><strong>Keep going.</strong> Headless agents stop at their first final answer: in our first long runs,
+      after 13–113 minutes of their 5 hours, with most of their GPU budget unused. GPULake's harness wrappers
+      resume the session while time is left, stating the time and GPU-hours remaining.</li>
+  <li><strong>Works inside evaluation harnesses.</strong> A Harbor plugin gives every trial a GPU-less sandbox,
+      its own budget and the client tools, and gives each grader its own lease, outside the agents' budget.</li>
 </ul>
 
-<h2>Not just kernels: agents build inference servers on one GPU</h2>
+<h2>Holding a GPU vs. sharing it, with real agents</h2>
 
 <p>
-GPU work in an agent's loop is not only "compile a kernel and time it". To test the idea on harder
-work, we wrote two open-ended tasks. Each asks an agent to build an inference server as fast as
-possible, with no internet, graded on throughput behind quality gates and a manual code audit:
-</p>
-<ul>
-  <li><strong>Qwen3.5-2B</strong>: an OpenAI-style HTTP server; accuracy on held-out MATH500 problems must
-      stay within a margin of the reference engine.</li>
-  <li><strong>Ming-3.0-tts-0.5B</strong>: a text-to-speech server whose audio must stay as intelligible
-      (Whisper word error rate) and as close to the speaker (CAM++ similarity) as the reference pipeline.</li>
-</ul>
-<p>
-A GPU job here is not a kernel launch. It loads a model, captures CUDA graphs, starts an HTTP server,
-fires hundreds of concurrent requests, then scores the outputs with Whisper or by checking answers:
-seconds to tens of minutes of real work, often a long-running process the agent talks to over
-<code>localhost</code>. Eight agents ran at once on one H200: two Claude Code and two Codex agents
-per task, each with 4 CPUs, 5 hours, 30 GPU-minutes, and leases of at most 30 minutes.
+To see what sharing buys on real work, we ran the same serving task twice: eight agents (four Claude Code, four
+Codex) each build an inference server for Qwen3.5-2B on <strong>two</strong> H200s, with 4 CPUs, 5 hours and a
+budget of 1 GPU-hour each. The only difference was how the agents were told to use the GPUs. Under
+<em>hold</em>, each agent asked for one GPU at the start and kept it for its session. Under <em>share</em>,
+each agent submitted short GPU jobs through GPULake.
 </p>
 
 <figure>
-<video src="monitor.webm" poster="monitor.png" autoplay muted loop playsinline controls style="width:100%;border:1px solid var(--line);border-radius:10px"></video>
-<figcaption>A minute of the live monitor, nine minutes into the run: one agent benchmarks its Qwen
-server on the GPU while five wait; when its job ends, the GPU passes to the next agent in the queue.</figcaption>
+<img src="hold-vs-share.png" alt="Timelines of eight agents holding GPUs for their sessions vs. sharing two H200s through short jobs" />
+<figcaption>(a) <em>Hold</em>: the first agents to ask keep both GPUs for 24–46 minutes each while their jobs run
+less than half of that time (light bars), and the Claude Code agents wait up to 73 minutes for a first GPU.
+(b) <em>Share</em>: every agent gets a GPU within 1.5 minutes, and no GPU time is held without a job.</figcaption>
+</figure>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>Hold</th><th>Share (GPULake jobs)</th></tr></thead>
+  <tbody>
+    <tr><td>Wait for an agent's first GPU, median (max)</td><td>49 min (73 min)</td><td class="hl">0.4 min (1.5 min)</td></tr>
+    <tr><td>Held GPU time with no job running</td><td>57%</td><td class="hl">0%</td></tr>
+    <tr><td>GPU-minutes held / used by jobs</td><td>162 / 72</td><td class="hl">78 / 78</td></tr>
+    <tr><td>Claude Code: time to finish · speedup</td><td>73–85 min · 8.3–14.5×</td><td class="hl">16–22 min · 15.6–17.8×</td></tr>
+    <tr><td>Codex: time to finish · speedup</td><td>25–86 min · 19.6–21.0×</td><td>40–110 min · 9.0–22.4× (one failed the MATH500 gate)</td></tr>
+    <tr><td>Passed grading</td><td>8 / 8</td><td>7 / 8</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>
+Holding wastes the GPU and, worse, the agents' time. The Claude Code agents finished their CPU-side work, then
+sat in the queue for about an hour and got only 3–8 minutes on a GPU before submitting, which shows in their
+lower speedups. Does sharing cost the agents anything? As a baseline we gave one Claude Code and one Codex agent
+two GPUs to themselves, with the same task and budget. They reached 15.5× and 8.6×, no better than the shared
+agents. These are small samples, but none of the runs suggests that waiting a minute or two for a GPU makes an
+agent's result worse; waiting an hour for one does.
+</p>
+
+<h2>Not just kernels: eight agents build inference servers on one GPU</h2>
+
+<p>
+A GPU job in an agent's loop is not only "compile a kernel and time it". We wrote two open-ended tasks that ask
+an agent to build an inference server as fast as possible, with no internet and no serving frameworks, graded on
+throughput behind quality gates and a manual code audit: an OpenAI-style server for <strong>Qwen3.5-2B</strong>
+(held-out MATH500 accuracy must stay within a margin of the reference), and a text-to-speech server for
+<strong>Ming-3.0-tts-0.5B</strong> (Whisper word error rate and speaker similarity must match the reference).
+Here a GPU job loads a model, captures CUDA graphs, starts a server, fires hundreds of requests and scores the
+outputs. Eight agents ran at once on one H200, each with 30 GPU-minutes.
+</p>
+
+<figure>
+<video src="monitor.webm" poster="monitor.png" autoplay muted loop playsinline controls></video>
+<figcaption>A minute of GPULake's live monitor, nine minutes into the run: one agent benchmarks its Qwen server on
+the GPU while five wait; when its job ends, the GPU passes to the next agent in the queue.</figcaption>
+</figure>
+
+<figure>
+<img src="e3-servers.png" alt="Timeline of eight agents sharing one H200, with each server's speedup" />
+<figcaption>(a) Each lane is one agent: solid bars are its GPU jobs, grey lines its waits, hatched bars its grader;
+on the right, its server's throughput relative to the reference pipeline. (b) Up to six agents waited at once,
+but the median wait was 2.0 minutes, because every job released the GPU as soon as it ended. The GPU was leased
+93% of the run.</figcaption>
 </figure>
 
 <div class="table-wrap">
@@ -366,97 +459,155 @@ server on the GPU while five wait; when its job ends, the GPU passes to the next
 </div>
 
 <p>
-All eight servers passed every quality gate, and a code audit of each found no rule broken: the full
-model runs for every request, nothing is cached or detects the benchmark, nothing is quantized below
-bf16, and no serving framework is used. The speedups come from what a good engineer would do with the
-GPU: continuous batching under CUDA graphs, fused Triton kernels and, in two Qwen engines, the
-model's own MTP head as a one-token draft. The reference pipelines handle one request at a time,
-which is why the TTS speedups are so large.
+All eight servers passed every quality gate, and a code audit of each found no rule broken: the full model runs
+for every request, nothing is cached or detects the benchmark, nothing is quantized below bf16. The speedups come
+from what a good engineer would do: continuous batching under CUDA graphs, fused Triton kernels and, in two Qwen
+engines, the model's own multi-token-prediction head as a draft. The reference pipelines handle one request at a
+time, which is why the TTS speedups are so large.
 </p>
 
-<figure>
-<img src="timeline-e3.png" alt="Timeline of eight agents sharing one H200" style="width:100%;border:1px solid var(--line);border-radius:10px" />
-<figcaption>Who held the GPU when, over the 1 h 54 min run: 136 leases, the GPU leased 91% of the time,
-a median wait of 2 minutes (5.8 minutes at the 95th percentile). Hatched bars are the graders, which
-lease the same GPU. No agent used more than 24 of its 30 GPU-minutes.</figcaption>
-</figure>
-
-<h2>How GPUCoord compares</h2>
+<h2>Hours-long runs on one GPU</h2>
 
 <p>
-There are two families of GPU sharing. The first splits a GPU into pieces that several processes use
-at once: NVIDIA's Multi-Instance GPU (MIG) partitions memory and compute into fixed slices, MPS lets
-processes run kernels concurrently, and Kubernetes time-slicing or fractional-GPU schedulers give
-containers a share of a device. The second gives out whole GPUs for a while: batch schedulers like
-Slurm, and, built for agents, <a href="https://kcoral.mlc.ai/" target="_blank" rel="noopener">KCoral</a>.
+Sharing has to hold up over hours, not minutes. We ran two long workloads, each on a single GPU.
 </p>
+<ul>
+  <li><strong>A ServerBench task on one H200.</strong> Four Codex agents worked 8 hours each, with 2.5 GPU-hours
+      each, on ServerBench's hardest single-GPU task: the most cost-efficient server for Qwen3.8-27B-INT4, scored
+      on a replay of real coding-agent traffic, where SGLang scores 1.05. Over 12 hours of agents and then graders,
+      GPULake granted 69 leases and the GPU was leased 99% of the time. The agents wrote their own INT4 and FP8
+      engines; the two graded ones scored 0.61 and 0.58. The other two gradings were lost when other users'
+      containers filled the server's disk.</li>
+  <li><strong>Kernels, images and video on one L40.</strong> Four Claude Code agents shared one L40 on a server shared
+      with other users, each on its own task for 4 hours: the MoE block and the sparse-attention indexer of
+      Hy4-flash-FP8 (scored as the fraction of the roofline reached), and serving Z-Image-Turbo and
+      Wan2.1-T2V-1.3B (scored as throughput per dollar behind image-quality gates). The kernel tasks were served
+      first.</li>
+</ul>
+
+<figure>
+<img src="long-runs.png" alt="Timelines of the ServerBench run on one H200 and the four-task run on one L40" />
+<figcaption>(a) Four Codex agents on a ServerBench server for 8 hours each, on one H200. (b) Four Claude Code agents
+on two kernel and two generation tasks, on one L40; all four beat SGLang's score on their task (in
+parentheses).</figcaption>
+</figure>
 
 <div class="table-wrap">
 <table>
-  <thead>
-    <tr><th></th><th>GPUCoord</th><th>KCoral</th><th>MIG / MPS / time-slicing</th><th>Slurm-style batch</th></tr>
-  </thead>
+  <thead><tr><th>Task (one L40)</th><th>Starter</th><th>SGLang</th><th>Agent</th><th>GPU used / budget</th><th>Median wait</th></tr></thead>
   <tbody>
-    <tr><td>What an agent gets</td><td class="hl">whole GPUs, for a lease or one job</td><td>exclusive GPUs for one request</td><td>a fixed slice of a GPU, for the session</td><td>whole GPUs for a job</td></tr>
-    <tr><td>What the GPU work can be</td><td class="hl">any command in the agent's environment: benchmarks, servers on localhost, training, profilers; seconds to hours</td><td>an atomic program (upload, run, return), aimed at kernel check, benchmark and profile</td><td>any process, but on a slice: a throughput benchmark measures the slice</td><td>any batch job</td></tr>
-    <tr><td>Environment</td><td class="hl">the agent's own sandbox image and files, optionally snapshotted</td><td>uploaded files, content-addressed, in a bubblewrap sandbox</td><td>the container's own</td><td>the cluster's</td></tr>
-    <tr><td>Agent interface</td><td class="hl">CLI and MCP tools, skill and instructions for Claude Code and Codex, queue position, ETA, notices, budgets</td><td>Python client and CLI over HTTP, agent skills</td><td>none (device-level)</td><td>sbatch / squeue</td></tr>
-    <tr><td>Sharing policy</td><td class="hl">queue with backfill, per-agent budgets, claim deadlines, idle reclaim, waits for other users</td><td>least-busy GPU, exclusive while running</td><td>static partition</td><td>queues, fair share</td></tr>
-    <tr><td>Agents idle on CPU</td><td class="hl">hold no GPU</td><td>hold no GPU</td><td>keep their slice</td><td>hold the GPU if the job is the session</td></tr>
+    <tr><td>Hy4 MoE block (kernel)</td><td>0.0155</td><td>0.454</td><td class="hl">0.651</td><td>27 / 60 min</td><td>1.5 min</td></tr>
+    <tr><td>Hy4 DSA indexer (kernel)</td><td>0.007</td><td>0.076</td><td class="hl">0.231</td><td>42 / 60 min</td><td>1.1 min</td></tr>
+    <tr><td>Z-Image-Turbo serving</td><td>3.70</td><td>4.21</td><td class="hl">5.45</td><td>75 / 120 min</td><td>5.3 min</td></tr>
+    <tr><td>Wan2.1-T2V serving</td><td>3.19</td><td>4.53</td><td class="hl">4.79</td><td>72 / 120 min</td><td>8.5 min</td></tr>
   </tbody>
 </table>
 </div>
 
 <p>
-KCoral, from the MLC team, is the closest system and a very good one for its purpose. It is a
-lightweight benchmark server for agentic kernel development: clients send a self-contained program
-over HTTP, the server runs it with exclusive access to the least-busy GPU and returns the results, a
-<code>cpu_only</code> stage releases the GPU while code compiles, uploads are cached by content, and a
-router spreads requests across nodes. On one B200, at a concurrency of 32, it ran kernel compile-and-benchmark
-workloads at 2.58× the throughput of running them one after another
+Over the 5-hour run, the L40 was held 98% of the time, by 107 agent leases and four graders. All four agents beat
+the score of SGLang's own kernels or SGLang Diffusion on the same GPU, the kernels by 1.4× and 3.0×.
+</p>
+
+<h2>Rented GPUs, and machines that die</h2>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Pool</th><th>Workload</th><th>Result</th></tr></thead>
+  <tbody>
+    <tr><td>RunPod + Vast.ai RTX 4090s only</td><td>8 kernel tasks, Claude Code and Codex</td><td>7 / 8 solved with 28 jobs; machines up 32–123 s after the grant</td></tr>
+    <tr><td>local H200 + RunPod + Vast.ai + Modal</td><td>4 kernel tasks, the scheduler places work</td><td>done in 7 minutes; 16 of 18 jobs on the local GPU, the overflow rented</td></tr>
+    <tr><td>RunPod + Vast.ai + Modal, no local GPU</td><td>4 kernel tasks; agents and graders rented</td><td>28 leases, 4 / 4 graded, 18 minutes, $0.58</td></tr>
+    <tr><td>same, a machine killed every 2–2.5 min</td><td>as above</td><td>each loss noticed in 3–29 s and its job rerun; 4 / 4 graded with unchanged results, $0.64</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>
+Cloud APIs fail, machines disappear, and agent runs last long enough to meet all of it. A failing backend sits
+out a cool-down that doubles each time, a machine that never starts sends its job back to the queue with its
+place kept, a machine lost mid-job has its job rerun elsewhere, shutdowns are retried until the provider
+confirms, a sweep finds machines nobody remembers, and a restarted coordinator picks up where it left off. In the
+chaos run above, a random rented machine was terminated through its provider's API every two minutes under real
+agents; every task was graded as without failures, and no machine was left running.
+</p>
+
+<h2>How GPULake compares</h2>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th></th><th>GPULake</th><th>SkyPilot</th><th>KCoral</th><th>Slurm / Kubernetes</th><th>MIG / MPS</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>What an agent gets</td><td class="hl">whole GPUs, per job or per lease</td><td>a cluster</td><td>exclusive GPUs for one request (≤ 15 min)</td><td>GPUs for a batch job</td><td>a slice of one GPU</td></tr>
+    <tr><td>GPU work</td><td class="hl">any command, seconds to hours, in the agent's own environment</td><td>jobs on its cluster; workdir snapshot</td><td>an atomic program on uploaded files</td><td>a script in a fixed image</td><td>its own processes</td></tr>
+    <tr><td>GPU sources</td><td class="hl">local, owned servers, 4 clouds, one API</td><td>about 25 clouds and clusters</td><td>its own nodes</td><td>the cluster's</td><td>one GPU</td></tr>
+    <tr><td>Across agents</td><td class="hl">queue, backfilling, priorities, budgets, idle reclaim</td><td>per cluster; autostop</td><td>least-busy GPU</td><td>queues, fair share</td><td>static split</td></tr>
+    <tr><td>GPU held while the agent thinks</td><td class="hl">no</td><td>while the cluster is up</td><td>no</td><td>if the job is the session</td><td>yes</td></tr>
+    <tr><td>Written for models</td><td class="hl">CLI, MCP, skill; every wait explained</td><td>CLI, API, agent skill</td><td>HTTP client, CLI</td><td>no</td><td>no</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>
+<a href="https://docs.skypilot.ai/" target="_blank" rel="noopener">SkyPilot</a> runs AI workloads on about 25 clouds
+and cluster managers, and its Agent Skill lets coding agents launch clusters and run jobs themselves. It gives an
+agent a cluster and the credentials to make one; the agent's code travels as a snapshot of a working directory,
+and a short job either waits for a cluster to start or keeps one running between jobs. GPULake keeps the GPUs and
+the credentials on the coordinator's side, carries the agent's live environment, and enforces what many agents
+spend together.
+</p>
+<p>
+<a href="https://kcoral.mlc.ai/" target="_blank" rel="noopener">KCoral</a>, from the MLC team, is the closest
+system built for agents and a very good one for its purpose: a lightweight benchmark server for agentic kernel
+development, where a request is an atomic program that gets exclusive GPUs for at most 15 minutes
 (<a href="https://blog.mlc.ai/2026/10/05/kcoral-lightweight-benchmark-server-for-agentic-gpu-programming" target="_blank" rel="noopener">MLC blog</a>).
+That fits the check-benchmark-profile loop of kernel work. Agents also need GPU work that is not a kernel: start an
+inference server and talk to it from the sandbox, run a 25-minute benchmark, train for an hour. GPULake runs any of
+these in the agent's own environment, and pays for that generality with a container start (about 0.8 s per job)
+instead of a sandbox that starts in milliseconds.
 </p>
 <p>
-GPUCoord makes a different trade. A KCoral request is an atomic program that runs to completion,
-which fits the check-benchmark-profile loop of kernel work. Agents also need GPU work that is not a
-kernel: start an inference server and talk to it from the sandbox, run a 25-minute benchmark with a
-speech recognizer at the end, train for an hour, attach a profiler. GPUCoord runs any of these in the
-agent's own environment, as a job or under a lease the agent holds across many commands, and pays
-for that generality with a container start (about 0.8 s per job) instead of a sandbox that starts in
-milliseconds. It also treats the agent as the user: the queue, budgets and every response are things
-the agent itself reads and acts on.
-</p>
-<p>
-Device partitioning answers a different question. A MIG slice or an MPS share lets several processes
-use one GPU at the same moment, but each agent keeps its slice while it thinks, and a performance
-benchmark on a slice measures the slice, not the GPU the code will run on. GPUCoord time-shares whole
-GPUs at the granularity of jobs, so every benchmark sees the full device.
+Device partitioning answers a different question. A MIG slice or an MPS share lets several processes use one GPU
+at once, but each agent keeps its slice while it thinks, and a benchmark on a slice measures the slice. GPULake
+time-shares whole GPUs at the granularity of jobs, so every benchmark sees the full device.
 </p>
 
 <h2>Limits</h2>
 <ul>
-  <li>GPUCoord coordinates the GPUs of one host. It does not partition a GPU, so two small jobs do not
-      run on one device at once.</li>
-  <li>Each job starts a container, about 0.8 s, and the GPU is handed to the next job up to a
-      second after the last one exits. For millisecond kernels, KCoral's lighter path is faster.</li>
-  <li>Sharing works only if agents give the GPU back. Our tools and instructions push agents toward
-      short jobs, and budgets and idle reclaim cover the rest, but an agent can still waste its share.</li>
-  <li>Agents still stop early: in the serving run none used more than 2 of its 5 hours. Better
-      scheduling cannot fix an agent that declares victory.</li>
+  <li>No preemption: a running job keeps its GPU until it ends, so a long job can delay a high-priority grader
+      (40 minutes once in the L40 run). No splitting of one GPU between jobs.</li>
+  <li>A job on another machine does not share the sandbox's network: a server it starts is reachable there, not
+      on the agent's <code>localhost</code>. Agents that need this ask for local GPUs.</li>
+  <li>Each job starts a container, about 0.8 s. For millisecond kernels, KCoral's lighter path is faster.</li>
+  <li>Sharing works only if agents give the GPU back. The tools and instructions push agents toward short jobs,
+      and budgets and idle reclaim cover the rest, but an agent can still waste its share.</li>
 </ul>
 
-<h2>What's next</h2>
+<h2>Try it</h2>
+
 <p>
-We are using GPUCoord to run agent benchmarks on our own machines, where GPUs are shared with people,
-and to study how agents should spend scarce GPU time. Next are multi-node pools, priorities between
-evaluation runs and interactive agents, and more open-ended tasks where GPU jobs are training runs
-and long-lived services.
+GPULake is open source under the MIT license. The
+<a href="https://github.com/Infini-AI-Lab/GPULake" target="_blank" rel="noopener">README</a> covers installation,
+configuration and every backend; the
+<a href="https://github.com/Infini-AI-Lab/GPULake/blob/main/docs/AGENT_GUIDE.md" target="_blank" rel="noopener">agent guide</a>
+is what the models read; and the
+<a href="https://github.com/Infini-AI-Lab/GPULake/blob/main/docs/gpulake-report.pdf" target="_blank" rel="noopener">technical report</a>
+has the design, the optimizations and every experiment.
 </p>
+
+<pre><code>$ git clone https://github.com/Infini-AI-Lab/GPULake && cd GPULake
+$ uv venv .venv && uv pip install -e .
+<span class="c"># set the GPUs agents may use, their limits, and any remote backends</span>
+$ cp examples/config.yaml ~/.gpulake.yaml
+$ .venv/bin/gpu-coordinatord -c ~/.gpulake.yaml</code></pre>
 
 <div class="callout">
 <p>
-<strong>In one sentence:</strong> GPUCoord lets many coding agents in GPU-less sandboxes share a few
-GPUs, through tools made for agents, for any GPU work their task needs, not just kernels.
+<strong>In one sentence:</strong> GPULake pools a lab's scattered GPUs (shared servers, owned machines and
+clouds) for many coding agents in GPU-less sandboxes, which submit short jobs that carry their own environment,
+so a GPU is held only while it computes.
 </p>
 </div>
 
