@@ -5,644 +5,787 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>GPULake: Pooling Fragmented GPUs for Many Coding Agents — InfiniAI Lab</title>
 <meta name="description" content="GPULake pools a lab's scattered GPUs (shared servers, owned machines and clouds) for many coding agents in GPU-less sandboxes, which submit short GPU jobs that carry their own environment." />
-<link rel="icon" type="image/png" href="infini-ai.png" />
+<link rel="canonical" href="https://infini-ai-lab.github.io/GPULake/" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%230b5394'/%3E%3Cstop offset='1' stop-color='%2319a7a0'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='%23fff'%3E%3Crect x='8' y='7' width='6' height='6' rx='1.4'/%3E%3Crect x='18' y='7' width='6' height='6' rx='1.4'/%3E%3Crect x='8' y='15' width='6' height='6' rx='1.4' opacity='.65'/%3E%3Crect x='18' y='15' width='6' height='6' rx='1.4' opacity='.65'/%3E%3C/g%3E%3Cpath d='M5 25.5c3 0 3-2 6-2s3 2 6 2 3-2 6-2 3 2 4 2' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Fraunces:wght@500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap" />
 <style>
-  :root {
-    --bg: #ffffff;
-    --bg-soft: #fdf7fb;
-    --ink: #1a1320;
-    --ink-soft: #4a3f55;
-    --muted: #7a6f88;
-    --line: #ebe2ee;
-    --accent: #d96fae;
-    --accent-2: #b76cd9;
-    --accent-soft: #fde7f1;
-    --gradient: linear-gradient(135deg, #f7b7d6 0%, #d96fae 45%, #b76cd9 100%);
-    --shadow: 0 10px 40px -20px rgba(183, 108, 217, 0.35);
-    --radius: 14px;
-    --code-bg: #faf6fc;
-  }
-  * { box-sizing: border-box; }
-  html { scroll-behavior: smooth; }
-  body {
-    margin: 0;
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-    color: var(--ink); background: var(--bg);
-    line-height: 1.7; -webkit-font-smoothing: antialiased;
-  }
-  a { color: var(--accent-2); text-decoration: none; }
-  a:hover { text-decoration: underline; }
-  .container { max-width: 1080px; margin: 0 auto; padding: 0 28px; }
+:root {
+  color-scheme: light;
+  --paper: #ffffff;
+  --paper-2: #f1f3f4;
+  --paper-3: #f7f8fa;
+  --ink: #1f1f1f;
+  --ink-2: #3c4043;
+  --ink-3: #5f6368;
+  --faint: #80868b;
+  --line: #dadce0;
+  --line-2: #e8eaed;
+  --accent: #0b6cb3;
+  --accent-soft: rgba(11, 108, 179, 0.08);
+  --lake: linear-gradient(100deg, #0b5394 6%, #1683c6 46%, #19a7a0 94%);
+  --header: #edf3f8;
+  --ok: #137333;
+  --ok-soft: #e6f4ea;
+  --bad: #c5221f;
+  --bad-soft: #fce8e6;
+  --c-local: #1a73e8;
+  --c-owned: #1e8e3e;
+  --c-runpod: #9334e6;
+  --c-vast: #e37400;
+  --c-modal: #12a4af;
+  --c-daytona: #d01884;
+  --s-blue: #2a78d6;
+  --s-orange: #eb6834;
+  --s-aqua: #1baf7a;
+  --s-yellow: #eda100;
+  --sans: "Hanken Grotesk", "Helvetica Neue", Arial, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  --max: 1200px;
+  --gutter: clamp(16px, 4.2vw, 56px);
+  --topbar-h: 60px;
+  --subnav-h: 50px;
+}
+* { box-sizing: border-box; }
+html { scroll-padding-top: calc(var(--topbar-h) + var(--subnav-h) + 14px); }
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+html, body { margin: 0; padding: 0; overflow-x: clip; }
+body {
+  font-family: var(--sans); color: var(--ink); background: var(--paper);
+  font-size: 16px; line-height: 1.6; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+}
+a { color: inherit; text-decoration: none; }
+p a, li a, .faq a, td a, .note a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; text-decoration-thickness: 1px; }
+img, svg, video { display: block; max-width: 100%; }
+button { font: inherit; color: inherit; }
+code, .mono { font-family: var(--mono); font-size: .88em; }
+p code, li code, td code { background: var(--paper-3); border: 1px solid var(--line-2); border-radius: 5px; padding: 1px 5px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.wrap { max-width: calc(var(--max) + 2 * var(--gutter)); margin: 0 auto; padding: 0 var(--gutter); }
+.skip-link { position: absolute; left: -9999px; top: 8px; z-index: 100; background: var(--ink); color: #fff; padding: 8px 14px; border-radius: 8px; }
+.skip-link:focus { left: 12px; }
 
-  /* nav (as on the lab's other pages) */
-  header.nav {
-    position: sticky; top: 0; z-index: 50;
-    background: rgba(255, 255, 255, 0.78);
-    backdrop-filter: saturate(180%) blur(16px);
-    -webkit-backdrop-filter: saturate(180%) blur(16px);
-    border-bottom: 1px solid rgba(235, 226, 238, 0.7);
-  }
-  .nav-inner { display: flex; align-items: center; justify-content: space-between; height: 72px; }
-  .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; color: var(--ink); letter-spacing: -0.01em; }
-  .brand:hover { opacity: 0.78; text-decoration: none; }
-  .brand img { height: 32px; width: auto; display: block; }
-  .brand span { font-size: 16.5px; }
-  .nav-links { display: flex; align-items: center; gap: 4px; }
-  .nav-links a {
-    position: relative; color: var(--ink-soft); font-weight: 500; font-size: 14.5px;
-    padding: 9px 14px; border-radius: 999px; transition: color 0.18s ease;
-  }
-  .nav-links a::after {
-    content: ""; position: absolute; left: 14px; right: 14px; bottom: 3px;
-    height: 2px; border-radius: 2px; background: var(--gradient);
-    opacity: 0; transform: scaleX(0.3); transition: opacity 0.2s ease, transform 0.25s ease;
-  }
-  .nav-links a:hover { color: var(--ink); text-decoration: none; }
-  .nav-links a:hover::after, .nav-links a.active::after { opacity: 1; transform: scaleX(1); }
-  .nav-links a.active { color: var(--accent-2); }
-  .nav-toggle {
-    display: none; align-items: center; justify-content: center;
-    background: transparent; border: none; width: 40px; height: 40px;
-    border-radius: 50%; cursor: pointer; color: var(--ink-soft);
-  }
-  @media (max-width: 720px) {
-    .nav-toggle { display: inline-flex; }
-    .nav-links {
-      position: absolute; top: 72px; left: 0; right: 0;
-      flex-direction: column; align-items: stretch; gap: 0; padding: 0 24px;
-      background: rgba(255, 255, 255, 0.97); border-bottom: 1px solid var(--line);
-      max-height: 0; overflow: hidden; opacity: 0;
-      transition: max-height 0.3s ease, opacity 0.2s ease, padding 0.3s ease;
-    }
-    .nav-links.open { max-height: 640px; opacity: 1; padding: 12px 24px 18px; }
-    .nav-links a { display: block; padding: 12px 14px; border-radius: 10px; }
-    .nav-links a::after { display: none; }
-  }
+/* top bar */
+.topbar { position: sticky; top: 0; z-index: 50; height: var(--topbar-h); background: color-mix(in srgb, var(--header) 94%, transparent); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); border-bottom: 1px solid #d5e1ec; }
+.topbar .wrap { height: 100%; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; font-size: 21px; font-weight: 600; letter-spacing: -.015em; white-space: nowrap; }
+.brand svg { width: 28px; height: 28px; flex: none; }
+.tnav { display: flex; align-items: center; gap: 2px; }
+.tnav a { display: inline-flex; align-items: center; gap: 7px; padding: 8px 12px; border-radius: 9px; color: var(--ink-2); font-size: 15px; white-space: nowrap; transition: color .15s, background .15s; }
+.tnav a:hover { color: var(--accent); background: var(--accent-soft); }
+.tnav svg { width: 16px; height: 16px; }
+@media (max-width: 640px) { .tnav .lab { display: none; } .tnav a { padding: 8px 8px; } }
 
-  /* post header */
-  .post-head { padding: 72px 0 36px; position: relative; overflow: hidden; }
-  .post-head::before {
-    content: ""; position: absolute; inset: 0;
-    background:
-      radial-gradient(800px 400px at 90% -10%, rgba(217, 111, 174, 0.15), transparent 60%),
-      radial-gradient(600px 300px at 0% 30%, rgba(183, 108, 217, 0.10), transparent 60%);
-    pointer-events: none;
-  }
-  .post-head .container { position: relative; }
-  .eyebrow {
-    display: inline-block; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase;
-    color: var(--accent-2); font-weight: 600; margin-bottom: 14px;
-  }
-  h1 {
-    font-family: 'Fraunces', Georgia, serif; font-size: clamp(32px, 4.4vw, 50px);
-    line-height: 1.12; letter-spacing: -0.025em; margin: 0 0 18px; font-weight: 600; max-width: 22ch;
-  }
-  .lede { color: var(--ink-soft); font-size: 18px; max-width: 64ch; margin: 0 0 22px; }
-  .byline { color: var(--muted); font-size: 14px; }
-  .head-links { margin-top: 18px; display: flex; gap: 10px; flex-wrap: wrap; }
-  .btn {
-    display: inline-flex; align-items: center; gap: 6px; padding: 8px 16px; border-radius: 999px;
-    font-size: 14px; font-weight: 500; border: 1px solid var(--line); background: var(--bg-soft); color: var(--ink);
-  }
-  .btn.primary { background: var(--gradient); color: white; border-color: transparent; }
-  .btn:hover { text-decoration: none; opacity: 0.92; }
+.subnav { position: sticky; top: var(--topbar-h); z-index: 49; height: var(--subnav-h); background: rgba(255,255,255,.94); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); border-bottom: 1px solid var(--line-2); }
+.subnav .wrap { height: 100%; display: flex; align-items: stretch; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+.subnav .wrap::-webkit-scrollbar { display: none; }
+.subnav a { position: relative; display: inline-flex; align-items: center; padding: 0 10px; font-size: 14.5px; color: var(--ink-3); white-space: nowrap; transition: color .15s; }
+.subnav a:hover { color: var(--ink); }
+.subnav a.on { color: var(--ink); font-weight: 600; }
+.subnav a.on::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px; border-radius: 2px; background: var(--lake); }
 
-  /* article */
-  article { max-width: 760px; margin: 0 auto; padding: 8px 28px 90px; }
-  article h2 {
-    font-family: 'Fraunces', Georgia, serif; font-size: clamp(24px, 2.6vw, 30px);
-    letter-spacing: -0.015em; line-height: 1.25; margin: 56px 0 14px; font-weight: 600;
-  }
-  article h3 { font-size: 18px; margin: 32px 0 8px; letter-spacing: -0.01em; }
-  article p, article li { font-size: 16.5px; color: var(--ink); }
-  article p { margin: 0 0 18px; }
-  article ul, article ol { padding-left: 22px; margin: 0 0 18px; }
-  article li { margin: 6px 0; }
-  code {
-    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 0.86em; background: var(--code-bg); border: 1px solid var(--line);
-    padding: 1px 5px; border-radius: 5px;
-  }
-  pre {
-    background: var(--code-bg); border: 1px solid var(--line); border-radius: 12px;
-    padding: 16px 18px; overflow-x: auto; margin: 0 0 22px; line-height: 1.55;
-  }
-  pre code { background: none; border: none; padding: 0; font-size: 13.5px; }
-  .c { color: #8a7f98; }   /* comment */
-  .k { color: #a2408c; }   /* keyword */
-  .callout {
-    background: var(--bg-soft); border: 1px solid var(--line); border-left: 4px solid var(--accent);
-    border-radius: 10px; padding: 16px 20px; margin: 0 0 22px;
-  }
-  .callout p:last-child { margin-bottom: 0; }
-  figure { margin: 28px 0 30px; }
-  figcaption { color: var(--muted); font-size: 14px; margin-top: 10px; line-height: 1.55; }
-  figure img, figure video { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 10px; background: white; }
-  .table-wrap { overflow-x: auto; margin: 0 0 22px; }
-  table { border-collapse: collapse; width: 100%; font-size: 14.5px; }
-  th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--line); }
-  th { font-weight: 600; color: var(--ink-soft); background: var(--bg-soft); }
-  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; margin: 6px 0 26px; }
-  .stat { border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; background: white; }
-  .stat .n { font-family: 'Fraunces', serif; font-size: 30px; font-weight: 600; line-height: 1.1; }
-  .stat .l { color: var(--muted); font-size: 13.5px; margin-top: 4px; }
+/* hero */
+.hero { padding: 46px 0 8px; text-align: center; position: relative; isolation: isolate; }
+.hero::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 560px; z-index: -1; background: radial-gradient(900px 380px at 50% -40px, rgba(22,131,198,.10), transparent 70%), radial-gradient(600px 260px at 85% 20%, rgba(25,167,160,.08), transparent 70%); }
+.lablogo { display: inline-flex; align-items: center; gap: 10px; color: var(--ink-3); font-size: 14px; margin-bottom: 26px; }
+.lablogo img { height: 30px; width: auto; }
+.lablogo b { color: var(--ink); font-weight: 600; font-size: 15px; }
+h1.title { margin: 0 auto; max-width: 26ch; font-size: clamp(38px, 6.2vw, 74px); line-height: 1.04; letter-spacing: -.035em; font-weight: 700; }
+h1.title .wbr { display: none; }
+@media (min-width: 760px) { h1.title .wbr { display: inline; } }
+h1.title .g { display: block; background: var(--lake); -webkit-background-clip: text; background-clip: text; color: transparent; padding-bottom: .06em; }
+.authors { margin: 22px 0 4px; font-size: 19px; font-weight: 500; }
+.affil { color: var(--ink-3); font-size: 14.5px; }
+.monitor { margin: 34px auto 0; max-width: 1060px; border-radius: 16px; overflow: hidden; border: 1px solid #cfd8e2; background: #f4f2ee; box-shadow: 0 30px 80px -40px rgba(11, 83, 148, .45), 0 2px 8px rgba(0,0,0,.04); text-align: left; }
+.monitor .bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; background: #ecf1f6; border-bottom: 1px solid #d5dee8; font-size: 13px; color: var(--ink-3); }
+.monitor .dots { display: inline-flex; gap: 6px; margin-right: 6px; }
+.monitor .dots i { width: 11px; height: 11px; border-radius: 50%; background: #d6dce3; display: block; }
+.monitor .dots i:nth-child(1) { background: #f28b82; } .monitor .dots i:nth-child(2) { background: #fdd663; } .monitor .dots i:nth-child(3) { background: #81c995; }
+.monitor .live { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-weight: 500; color: var(--ok); }
+.monitor .live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #1e8e3e; animation: pulse 1.8s infinite; }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(30,142,62,.5); } 70% { box-shadow: 0 0 0 8px rgba(30,142,62,0); } 100% { box-shadow: 0 0 0 0 rgba(30,142,62,0); } }
+@media (prefers-reduced-motion: reduce) { .monitor .live::before { animation: none; } }
+.monitor video { width: 100%; height: auto; background: #f4f2ee; }
+.vcap { max-width: 880px; margin: 12px auto 0; color: var(--ink-3); font-size: 14px; }
+.lede { max-width: 780px; margin: 34px auto 0; font-size: clamp(17px, 1.6vw, 19.5px); color: var(--ink-2); line-height: 1.6; }
+.lede b { color: var(--ink); font-weight: 600; }
+.btns { display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; margin-top: 26px; }
+.btn { display: inline-flex; align-items: center; gap: 9px; padding: 12px 20px; border-radius: 10px; font-weight: 600; font-size: 15.5px; background: var(--paper-2); color: var(--ink); border: 1px solid transparent; transition: background .15s, transform .15s; }
+.btn:hover { background: #e6e9ec; transform: translateY(-1px); }
+.btn.dark { background: var(--ink); color: #fff; }
+.btn.dark:hover { background: #333; }
+.btn svg { width: 17px; height: 17px; }
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 42px 0 0; text-align: left; }
+.stat { border: 1px solid var(--line-2); background: var(--paper-3); border-radius: 14px; padding: 18px 18px 16px; }
+.stat .n { font-size: clamp(26px, 3vw, 36px); font-weight: 600; letter-spacing: -.02em; line-height: 1.1; }
+.stat .n .arrow { color: var(--faint); font-weight: 400; margin: 0 .12em; }
+.stat .l { color: var(--ink-3); font-size: 14.5px; margin-top: 6px; line-height: 1.45; }
+@media (max-width: 900px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 480px) { .stats { grid-template-columns: 1fr; } }
 
-  .refs { font-size: 14px; color: var(--ink-soft); }
-  .refs li { font-size: 14px; }
+/* sections */
+section.sec { padding: 84px 0 0; }
+.kicker { display: inline-flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 12.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); font-weight: 500; margin-bottom: 10px; }
+.kicker::before { content: ""; width: 18px; height: 2px; border-radius: 2px; background: var(--lake); }
+h2 { margin: 0 0 14px; font-size: clamp(28px, 3.4vw, 40px); line-height: 1.12; letter-spacing: -.025em; font-weight: 600; }
+h3 { margin: 0 0 8px; font-size: 19px; letter-spacing: -.01em; font-weight: 600; line-height: 1.3; }
+.intro { max-width: 760px; color: var(--ink-2); font-size: 17px; margin: 0 0 30px; }
+.intro b { color: var(--ink); }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+.three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+@media (max-width: 900px) { .two, .three { grid-template-columns: 1fr; } }
 
-  footer { border-top: 1px solid var(--line); padding: 40px 0; color: var(--muted); font-size: 14px; }
-  .footer-inner { display: flex; align-items: center; justify-content: space-between; gap: 20px; flex-wrap: wrap; }
-  .footer-inner .brand img { height: 28px; }
-  td.hl { background: #fbf2f8; }
-  /* architecture diagram */
-  .arch { display: grid; grid-template-columns: 1fr auto 1.1fr auto 1fr; gap: 10px; align-items: center; font-size: 13.5px; }
-  .arch-col { display: flex; flex-direction: column; gap: 8px; }
-  .arch-arrow { color: var(--muted); text-align: center; font-size: 12px; line-height: 1.3; }
-  .box { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: white; line-height: 1.45; }
-  .box span { color: var(--ink-soft); font-size: 12.5px; }
-  .box.sb { background: var(--bg-soft); }
-  .box.coord { background: var(--accent-soft); border-color: #f2c4dc; }
-  .box.job { border-style: dashed; }
-  .box.gpu { background: var(--gradient); color: white; text-align: center; border: none; }
-  @media (max-width: 680px) { .arch { grid-template-columns: 1fr; } .arch-arrow { transform: rotate(90deg); } }
+/* problem cards */
+.pcard { border: 1px solid var(--line-2); border-radius: 16px; overflow: hidden; background: #fff; display: flex; flex-direction: column; }
+.pcard .art { height: 196px; position: relative; background: var(--paper-3); border-bottom: 1px solid var(--line-2); padding: 22px 24px; }
+.pcard .body { padding: 22px 24px 24px; }
+.pcard .body p { margin: 0; color: var(--ink-2); }
+.pcard .big { font-size: 34px; font-weight: 600; letter-spacing: -.02em; margin-bottom: 2px; }
+.pcard .big small { font-size: 15px; font-weight: 500; color: var(--ink-3); letter-spacing: 0; margin-left: 6px; }
+@media (max-width: 560px) { .pcard .big small { display: block; margin: 2px 0 0; } }
+.lanes { display: flex; flex-direction: column; gap: 13px; }
+.lane { display: grid; grid-template-columns: 64px 1fr; align-items: center; gap: 10px; font-size: 12.5px; color: var(--ink-3); font-family: var(--mono); }
+.track { position: relative; height: 16px; border-radius: 4px; }
+.track .held { position: absolute; top: 0; bottom: 0; border-radius: 4px; background: rgba(42,120,214,.16); }
+.track .job { position: absolute; top: 0; bottom: 0; border-radius: 3px; background: var(--s-blue); }
+.track.cx .held { background: rgba(235,104,52,.16); } .track.cx .job { background: var(--s-orange); }
+.track .wait { position: absolute; top: 7px; height: 2px; border-radius: 2px; background: #b4acbb; }
+.artlegend { position: absolute; right: 24px; bottom: 12px; display: flex; gap: 14px; font-size: 12px; color: var(--ink-3); }
+.artlegend span { display: inline-flex; align-items: center; gap: 6px; }
+.artlegend i { width: 14px; height: 9px; border-radius: 2px; display: inline-block; }
+.pool { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; height: 100%; }
+.src { border-radius: 10px; background: #fff; border: 1px solid var(--line-2); padding: 9px 10px; display: flex; flex-direction: column; justify-content: space-between; }
+.src .nm { font-size: 12.5px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.src .nm::before { content: ""; width: 8px; height: 8px; border-radius: 2px; background: var(--c); }
+.src .chips { display: flex; gap: 4px; flex-wrap: wrap; }
+.src .chips i { width: 14px; height: 14px; border-radius: 3px; background: var(--c); opacity: .9; }
+.src .chips i.busy { background: repeating-linear-gradient(45deg, #c9ced4 0 3px, #e3e6ea 3px 6px); opacity: 1; }
+.src .t { font-family: var(--mono); font-size: 11px; color: var(--ink-3); }
+@media (max-width: 560px) { .pcard .poolart { height: auto; } .pool { grid-template-columns: repeat(2, 1fr); } .src { gap: 6px; } }
+
+/* how it works */
+.archfig { border: 1px solid var(--line-2); border-radius: 16px; background: #fff; padding: 18px; }
+.archfig img { width: 100%; height: auto; }
+.flow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin: 18px 0 0; }
+.step { position: relative; border: 1px solid var(--line-2); border-radius: 14px; padding: 18px 18px 16px; background: var(--paper-3); }
+.step .num { width: 28px; height: 28px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: var(--lake); color: #fff; font-weight: 700; font-size: 14px; margin-bottom: 10px; }
+.step p { margin: 0; color: var(--ink-2); font-size: 15px; }
+@media (max-width: 900px) { .flow { grid-template-columns: 1fr; } }
+.term { margin-top: 18px; border-radius: 14px; overflow: hidden; background: #0f1720; color: #dbe4ee; box-shadow: 0 20px 50px -30px rgba(0,0,0,.5); }
+.term .tbar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; background: #17212c; font-size: 12.5px; color: #8b9bb0; font-family: var(--mono); }
+.term .tbar .dots { display: inline-flex; gap: 6px; margin-right: 6px; }
+.term .tbar .dots i { width: 10px; height: 10px; border-radius: 50%; background: #3a4655; display: block; }
+.term .copy { margin-left: auto; background: #243241; border: 1px solid #2f3f50; color: #b8c6d6; border-radius: 7px; padding: 3px 10px; font-size: 12px; cursor: pointer; font-family: var(--sans); }
+.term .copy:hover { background: #2c3c4d; }
+.term pre { margin: 0; padding: 16px 18px 18px; overflow-x: auto; font-family: var(--mono); font-size: 13.5px; line-height: 1.7; }
+.term .c { color: #6f8197; } .term .p { color: #5fb3f9; } .term .o { color: #9fd99a; }
+.principles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 30px; }
+@media (max-width: 900px) { .principles { grid-template-columns: 1fr; } }
+.pr { border: 1px solid var(--line-2); border-radius: 14px; padding: 18px; background: #fff; }
+.pr .ic { width: 34px; height: 34px; border-radius: 9px; display: inline-flex; align-items: center; justify-content: center; background: var(--accent-soft); color: var(--accent); margin-bottom: 10px; }
+.pr .ic svg { width: 19px; height: 19px; }
+.pr p { margin: 0; color: var(--ink-2); font-size: 15px; }
+
+/* sources */
+.srcgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+@media (max-width: 900px) { .srcgrid { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 560px) { .srcgrid { grid-template-columns: 1fr; } }
+.scard { border-radius: 16px; overflow: hidden; border: 1px solid var(--line-2); background: #fff; display: flex; flex-direction: column; transition: transform .2s, box-shadow .2s; }
+.scard:hover { transform: translateY(-3px); box-shadow: 0 18px 40px -26px rgba(0,0,0,.35); }
+.scard .hd { position: relative; height: 112px; background: var(--c); color: #fff; padding: 14px 16px; overflow: hidden; }
+.scard .hd .tag { font-family: var(--mono); font-size: 11.5px; letter-spacing: .06em; text-transform: uppercase; opacity: .9; }
+.scard .hd .key { position: absolute; left: 16px; bottom: 12px; font-size: 32px; font-weight: 700; letter-spacing: -.02em; line-height: 1; }
+.scard .hd .key small { display: block; font-size: 12.5px; font-weight: 500; letter-spacing: 0; opacity: .9; margin-top: 4px; }
+.scard .hd .grid { position: absolute; right: 14px; top: 16px; display: grid; grid-template-columns: repeat(4, 16px); gap: 6px; opacity: .55; }
+.scard .hd .grid i { width: 16px; height: 16px; border-radius: 4px; background: rgba(255,255,255,.75); }
+.scard .hd .grid i:nth-child(3n) { background: rgba(255,255,255,.35); }
+.scard .bd { padding: 16px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+.scard .bd h3 { margin: 0; }
+.scard .kv { display: grid; grid-template-columns: 92px 1fr; gap: 4px 10px; font-size: 14px; color: var(--ink-2); margin: 0; }
+.scard .kv dt { color: var(--faint); font-size: 13px; }
+.scard .kv dd { margin: 0; }
+.coldwarm { margin-top: 30px; display: grid; grid-template-columns: 1.15fr 1fr; gap: 28px; align-items: start; }
+@media (max-width: 900px) { .coldwarm { grid-template-columns: 1fr; } }
+.chartcard { border: 1px solid var(--line-2); border-radius: 16px; padding: 20px 22px 16px; background: #fff; }
+.chartcard .ct { font-weight: 600; font-size: 16px; }
+.chartcard .cs { color: var(--ink-3); font-size: 13.5px; margin-bottom: 12px; }
+.hbar { display: grid; grid-template-columns: 150px 1fr 74px; align-items: center; gap: 12px; padding: 7px 0; font-size: 14px; }
+.hbar .lb { color: var(--ink-2); line-height: 1.3; }
+.hbar .lb small { display: block; color: var(--faint); font-size: 12px; }
+.hbar .tr { position: relative; height: 14px; }
+.hbar .tr .min { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 0 4px 4px 0; background: var(--accent); }
+.hbar .tr .max { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 0 4px 4px 0; background: rgba(11,108,179,.22); }
+.hbar .v { font-family: var(--mono); font-size: 13px; color: var(--ink); text-align: right; }
+.hbar.sep { border-top: 1px dashed var(--line); margin-top: 4px; padding-top: 11px; }
+.axisnote { font-size: 12.5px; color: var(--faint); margin-top: 8px; }
+ul.ticks { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 14px; }
+ul.ticks li { position: relative; padding-left: 30px; color: var(--ink-2); font-size: 15.5px; }
+ul.ticks li::before { content: ""; position: absolute; left: 0; top: 3px; width: 20px; height: 20px; border-radius: 50%; background: var(--accent-soft) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M5.5 10.5l3 3 6-7' fill='none' stroke='%230b6cb3' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/16px no-repeat; }
+ul.ticks li b { color: var(--ink); }
+
+/* results tabs */
+.tabs { display: inline-flex; gap: 6px; flex-wrap: wrap; margin: 0 0 18px; }
+.tab { border: 1px solid var(--line); background: #fff; padding: 8px 16px; border-radius: 999px; font-size: 14.5px; cursor: pointer; color: var(--ink-2); transition: background .15s, color .15s, border-color .15s; }
+.tab:hover { border-color: var(--ink-3); }
+.tab[aria-selected="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+.panel + .panel { margin-top: 40px; }
+.js .panel + .panel { margin-top: 0; }
+.panel .pdesc { max-width: 820px; color: var(--ink-2); margin: 0 0 16px; }
+.figcard { border: 1px solid var(--line-2); border-radius: 16px; background: #fff; padding: 18px; }
+.figcard img, .figcard video { width: 100%; height: auto; border-radius: 6px; }
+.figcard .cap { color: var(--ink-3); font-size: 13.5px; margin-top: 10px; line-height: 1.5; }
+.finds { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 14px; }
+@media (max-width: 900px) { .finds { grid-template-columns: 1fr; } }
+.find { border: 1px solid var(--line-2); border-radius: 14px; background: var(--paper-3); padding: 16px 18px; }
+.find .fn { font-size: 26px; font-weight: 600; letter-spacing: -.02em; line-height: 1.15; }
+.find .ft { font-weight: 600; margin: 4px 0 2px; }
+.find p { margin: 0; color: var(--ink-2); font-size: 14.5px; }
+.vidrow { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; align-items: start; }
+@media (max-width: 900px) { .vidrow { grid-template-columns: 1fr; } }
+table.res { width: 100%; border-collapse: collapse; font-size: 14.5px; }
+table.res th, table.res td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line-2); vertical-align: top; }
+table.res tr:last-child td { border-bottom: 0; }
+table.res th { font-weight: 600; color: var(--ink-3); font-size: 13px; text-transform: uppercase; letter-spacing: .04em; background: var(--paper-3); }
+table.res td.hl { background: #eef6fc; font-weight: 600; }
+.tablewrap { overflow-x: auto; border: 1px solid var(--line-2); border-radius: 14px; background: #fff; }
+
+/* case rows */
+.cases { border-top: 1px solid var(--line-2); margin-top: 22px; }
+.case { display: grid; grid-template-columns: 180px 1fr 210px; gap: 24px; padding: 22px 0; border-bottom: 1px solid var(--line-2); align-items: start; }
+@media (max-width: 900px) { .case { grid-template-columns: 1fr; gap: 12px; } }
+.thumb { border-radius: 12px; padding: 14px 14px 12px; height: 118px; display: flex; flex-direction: column; justify-content: center; gap: 8px; background: var(--bg); }
+.thumb .row { display: grid; grid-template-columns: 54px 1fr; align-items: center; gap: 8px; font-size: 10.5px; color: var(--ink-3); font-family: var(--mono); }
+.thumb .row b { display: block; height: 10px; border-radius: 0 3px 3px 0; background: #b9c0c8; }
+.thumb .row.ag b { background: var(--c); }
+.thumb .row.sg b { background: #7d8792; }
+.case h3 { margin-bottom: 6px; }
+.case p { margin: 0 0 8px; color: var(--ink-2); font-size: 15px; }
+.case .meta { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; color: var(--ink-3); }
+.case .meta span { display: inline-flex; align-items: center; gap: 6px; }
+.case .meta span::before { content: ""; width: 8px; height: 8px; border-radius: 2px; background: var(--c); }
+.case .meta span.plain::before { display: none; }
+.case .bign { border-left: 1px solid var(--line-2); padding-left: 18px; }
+@media (max-width: 900px) { .case .bign { border-left: 0; padding-left: 0; } }
+.case .bign .v { font-size: 34px; font-weight: 600; letter-spacing: -.02em; line-height: 1.1; }
+.case .bign .d { color: var(--ink-3); font-size: 13.5px; margin-top: 4px; }
+
+/* failures */
+.kills { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+@media (max-width: 900px) { .kills { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 560px) { .kills { grid-template-columns: 1fr; } }
+.kill { border: 1px solid var(--line-2); border-radius: 14px; padding: 16px; background: #fff; display: flex; flex-direction: column; gap: 6px; }
+.kill .kh { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-family: var(--mono); font-size: 12.5px; color: var(--ink-3); }
+.kill .kh .badge { background: var(--bad-soft); color: var(--bad); border-radius: 999px; padding: 2px 8px; font-family: var(--sans); font-weight: 600; font-size: 12px; white-space: nowrap; }
+.kill .det { font-size: 28px; font-weight: 600; letter-spacing: -.02em; }
+.kill .det small { font-size: 13px; color: var(--ink-3); font-weight: 500; letter-spacing: 0; margin-left: 4px; }
+.kill p { margin: 0; color: var(--ink-2); font-size: 14px; }
+.banner { display: flex; align-items: center; gap: 12px; margin-top: 16px; padding: 14px 18px; border-radius: 12px; background: var(--ok-soft); color: #0d5224; font-size: 15.5px; }
+.banner svg { width: 22px; height: 22px; flex: none; }
+
+/* compare */
+table.cmp { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 14.5px; min-width: 820px; }
+table.cmp th, table.cmp td { text-align: left; vertical-align: top; padding: 12px 14px; border-bottom: 1px solid var(--line-2); }
+table.cmp tr:last-child td { border-bottom: 0; }
+table.cmp thead th { font-size: 14px; color: var(--ink-2); background: var(--paper-3); }
+table.cmp thead th.us { background: var(--ink); color: #fff; }
+table.cmp td.us { background: #eef6fc; color: var(--ink); font-weight: 500; }
+table.cmp td:first-child { color: var(--ink-3); font-size: 13.5px; width: 150px; }
+.notes { margin-top: 18px; }
+.note { border: 1px solid var(--line-2); border-radius: 14px; padding: 16px 18px; background: var(--paper-3); }
+.note p { margin: 0; color: var(--ink-2); font-size: 14.5px; }
+
+/* get started */
+.links { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-top: 18px; }
+@media (max-width: 900px) { .links { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 480px) { .links { grid-template-columns: 1fr; } }
+.lk { border: 1px solid var(--line-2); border-radius: 14px; padding: 16px 18px; background: #fff; transition: border-color .15s, transform .15s; display: block; }
+.lk:hover { border-color: var(--accent); transform: translateY(-2px); }
+.lk .lt { font-weight: 600; display: flex; align-items: center; justify-content: space-between; }
+.lk .ld { color: var(--ink-3); font-size: 14px; margin-top: 4px; }
+
+/* faq */
+.faqgrid { display: grid; grid-template-columns: 280px 1fr; gap: 40px; }
+@media (max-width: 900px) { .faqgrid { grid-template-columns: 1fr; gap: 6px; } }
+.faq { border-top: 1px solid var(--line); }
+.faq details { border-bottom: 1px solid var(--line); }
+.faq summary { list-style: none; cursor: pointer; padding: 18px 40px 18px 0; position: relative; font-size: 18px; font-weight: 500; }
+.faq summary::-webkit-details-marker { display: none; }
+.faq summary::after { content: ""; position: absolute; right: 6px; top: 50%; width: 14px; height: 14px; margin-top: -7px; background: linear-gradient(var(--ink), var(--ink)) center/14px 1.6px no-repeat, linear-gradient(var(--ink), var(--ink)) center/1.6px 14px no-repeat; transition: transform .2s; }
+.faq details[open] summary::after { transform: rotate(45deg); }
+.faq details > div { padding: 0 0 18px; color: var(--ink-2); font-size: 15.5px; max-width: 760px; }
+.faq details > div p { margin: 0 0 10px; }
+
+/* footer */
+footer { margin-top: 100px; background: #15191e; color: #c8cfd7; padding: 52px 0 28px; }
+footer .fcols { display: grid; grid-template-columns: 1.4fr 1fr 1fr 1fr; gap: 28px; }
+@media (max-width: 900px) { footer .fcols { grid-template-columns: 1fr 1fr; } }
+footer .brand { color: #fff; }
+footer .fdesc { margin-top: 12px; font-size: 15.5px; max-width: 30ch; color: #aab4bf; }
+footer h4 { margin: 4px 0 12px; color: #fff; font-size: 14px; font-weight: 600; }
+footer ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 9px; font-size: 14px; }
+footer a { color: #aab4bf; text-decoration: none; }
+footer ul a:hover { color: #fff; text-decoration: underline; }
+footer .fbot { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-top: 40px; padding-top: 18px; border-top: 1px solid #2a3139; font-size: 13px; color: #8994a0; }
+
+/* reveal */
+.js .rv { opacity: 0; transform: translateY(14px); transition: opacity .6s ease, transform .6s ease; }
+.js .rv.in { opacity: 1; transform: none; }
+@media (prefers-reduced-motion: reduce) { .js .rv { opacity: 1; transform: none; transition: none; } }
 </style>
 </head>
 <body>
+<a class="skip-link" href="#overview">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><linearGradient id="lk" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b5394"/><stop offset="1" stop-color="#19a7a0"/></linearGradient></defs></svg>
 
-<header class="nav">
-  <div class="container nav-inner">
-    <a class="brand" href="https://www.infini-ai-lab.cmu.edu/">
-      <img src="infini-ai.png" alt="InfiniAI Lab logo" />
-      <span>InfiniAI Lab</span>
+<header class="topbar">
+  <div class="wrap">
+    <a class="brand" href="#overview" aria-label="GPULake, top of page">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="url(#lk)"/><g fill="#fff"><rect x="8" y="7" width="6" height="6" rx="1.4"/><rect x="18" y="7" width="6" height="6" rx="1.4"/><rect x="8" y="15" width="6" height="6" rx="1.4" opacity=".65"/><rect x="18" y="15" width="6" height="6" rx="1.4" opacity=".65"/></g><path d="M5 25.5c3 0 3-2 6-2s3 2 6 2 3-2 6-2 3 2 4 2" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg>
+      GPULake
     </a>
-    <button class="nav-toggle" aria-label="Open menu" aria-expanded="false" aria-controls="primary-nav">
-      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
-        <line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/>
-      </svg>
-    </button>
-    <nav class="nav-links" id="primary-nav">
-      <a href="https://www.infini-ai-lab.cmu.edu/index.html#about">About</a>
-      <a href="https://www.infini-ai-lab.cmu.edu/index.html#research">Research</a>
-      <a href="https://www.infini-ai-lab.cmu.edu/team.html">Team</a>
-      <a href="https://www.infini-ai-lab.cmu.edu/publications.html">Publications</a>
-      <a href="https://www.infini-ai-lab.cmu.edu/blog.html" class="active">Blog</a>
-      <a href="https://www.infini-ai-lab.cmu.edu/index.html#openings">Openings</a>
-      <a href="https://www.infini-ai-lab.cmu.edu/index.html#contact">Contact</a>
+    <nav class="tnav" aria-label="Project links">
+      <a href="https://github.com/Infini-AI-Lab/GPULake/blob/main/docs/gpulake-report.pdf" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></svg>Report</a>
+      <a href="https://github.com/Infini-AI-Lab/GPULake" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.7 5.39-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5z"/></svg>Code</a>
+      <a class="lab" href="https://www.infini-ai-lab.cmu.edu/blog.html">InfiniAI Lab</a>
     </nav>
   </div>
 </header>
 
-<section class="post-head">
-  <div class="container">
-    <div class="eyebrow">Systems for AI agents</div>
-    <h1>GPULake: Pooling Fragmented GPUs for Many Coding Agents</h1>
-    <p class="lede">
-      Coding agents now write the kernels, inference servers and experiments behind the next models, and
-      every step of that loop runs on GPUs. Two things waste the GPUs a lab has: an agent given a GPU for its
-      whole session uses it a fraction of the time, and the GPUs a lab can reach are scattered over shared
-      servers and several clouds. GPULake pools them. Agents work in sandboxes with no GPU and submit short
-      GPU jobs, which run with the agent's own files and software on a local GPU, an owned server or a rented
-      machine. With real Claude Code and Codex agents, the median wait for a first GPU fell from 49 minutes to
-      0.4, and four agents sharing one L40 for five hours each beat SGLang on their task.
-    </p>
-    <div class="byline">Zhuoming Chen, InfiniAI Lab · November 2026</div>
-    <div class="head-links">
-      <a class="btn primary" href="https://github.com/Infini-AI-Lab/GPULake" target="_blank" rel="noopener">Code on GitHub ↗</a>
-      <a class="btn" href="https://github.com/Infini-AI-Lab/GPULake/blob/main/docs/gpulake-report.pdf" target="_blank" rel="noopener">Technical report (PDF) ↗</a>
+<nav class="subnav" aria-label="Sections">
+  <div class="wrap">
+    <a href="#overview" class="on">Overview</a>
+    <a href="#problem">The problem</a>
+    <a href="#how">How it works</a>
+    <a href="#sources">GPU sources</a>
+    <a href="#results">Results</a>
+    <a href="#long">Long runs</a>
+    <a href="#failures">Failures</a>
+    <a href="#compare">Compare</a>
+    <a href="#start">Get started</a>
+    <a href="#faq">Questions</a>
+  </div>
+</nav>
+
+<main>
+<section class="hero" id="overview">
+  <div class="wrap">
+    <a class="lablogo" href="https://www.infini-ai-lab.cmu.edu/"><img src="infini-ai.png" alt="" /><span><b>InfiniAI Lab</b> · Carnegie Mellon University</span></a>
+    <h1 class="title">GPULake:<span class="g">Pool Fragmented GPUs <br class="wbr">for Many Coding Agents</span></h1>
+    <div class="authors">Zhuoming Chen</div>
+    <div class="affil">InfiniAI Lab, Carnegie Mellon University · November 2026</div>
+
+    <div class="monitor rv">
+      <div class="bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>GPULake live monitor · 4 agents sharing 1 L40<span class="live">timelapse</span></div>
+      <video src="l40-timelapse.mp4" poster="l40-timelapse.jpg" autoplay muted loop playsinline aria-label="Timelapse of GPULake's live monitor while four agents share one L40"></video>
+    </div>
+    <p class="vcap">Four Claude Code agents share one L40 through GPULake for five hours, on two kernel tasks and two image
+    and video serving tasks. The timelapse covers the run's last three hours: the job on the GPU, the queue, each
+    agent's GPU budget, and who held the GPU when, ending with all four agents graded.</p>
+
+    <p class="lede">Coding agents now write the kernels, inference servers and experiments behind the next models, and
+    every step of that loop runs on GPUs. Two things waste the GPUs a lab has: an agent given a GPU for its whole
+    session uses it a fraction of the time, and the GPUs a lab can reach are scattered over shared servers and several
+    clouds. <b>GPULake pools them.</b> Agents work in sandboxes with no GPU and submit short GPU jobs, which run with the
+    agent's own files and software on a local GPU, an owned server or a rented machine.</p>
+
+    <div class="btns">
+      <a class="btn dark" href="https://github.com/Infini-AI-Lab/GPULake/blob/main/docs/gpulake-report.pdf" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></svg>Technical report</a>
+      <a class="btn" href="https://github.com/Infini-AI-Lab/GPULake" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.7 5.39-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5z"/></svg>Code</a>
+      <a class="btn" href="https://github.com/Infini-AI-Lab/GPULake/blob/main/docs/AGENT_GUIDE.md" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5a2 2 0 0 1 2-2h12v16H6a2 2 0 0 0-2 2z"/><path d="M4 21V5M8 7h6"/></svg>Agent guide</a>
+    </div>
+
+    <div class="stats">
+      <div class="stat rv"><div class="n">49<span class="arrow">→</span>0.4 min</div><div class="l">median wait for an agent's first GPU, holding vs. sharing two H200s</div></div>
+      <div class="stat rv"><div class="n">57%<span class="arrow">→</span>0%</div><div class="l">of held GPU time with no job running, in the same runs</div></div>
+      <div class="stat rv"><div class="n">98%</div><div class="l">of a 5-hour run one L40 was held, by four agents that each beat SGLang</div></div>
+      <div class="stat rv"><div class="n">4 / 4</div><div class="l">tasks graded while a rented machine was killed every 2 minutes</div></div>
     </div>
   </div>
 </section>
 
-<article>
+<section class="sec" id="problem">
+  <div class="wrap">
+    <div class="kicker">The problem</div>
+    <h2>GPUs are the bottleneck, and many of them sit idle</h2>
+    <p class="intro">Agents that improve models and their systems (AlphaEvolve, KernelBench, ServerBench, RE-Bench) all
+    run on GPUs, and GPUs are what an academic lab has least of. For the short, iterative GPU work of kernels, inference
+    engines and systems optimization, two things waste them.</p>
+    <div class="two">
+      <article class="pcard rv">
+        <div class="art" aria-hidden="true">
+          <div class="lanes">
+            <div class="lane">agent 1<div class="track"><span class="held" style="left:0;width:62%"></span><span class="job" style="left:6%;width:3%"></span><span class="job" style="left:22%;width:6%"></span><span class="job" style="left:41%;width:2%"></span><span class="job" style="left:55%;width:4%"></span></div></div>
+            <div class="lane">agent 2<div class="track cx"><span class="held" style="left:4%;width:70%"></span><span class="job" style="left:9%;width:5%"></span><span class="job" style="left:30%;width:2%"></span><span class="job" style="left:47%;width:7%"></span><span class="job" style="left:66%;width:3%"></span></div></div>
+            <div class="lane">agent 3<div class="track"><span class="wait" style="left:2%;width:72%"></span><span class="held" style="left:74%;width:24%"></span><span class="job" style="left:78%;width:4%"></span><span class="job" style="left:90%;width:3%"></span></div></div>
+            <div class="lane">agent 4<div class="track cx"><span class="wait" style="left:3%;width:80%"></span><span class="held" style="left:83%;width:16%"></span><span class="job" style="left:86%;width:5%"></span></div></div>
+          </div>
+          <div class="artlegend"><span><i style="background:rgba(42,120,214,.18)"></i>held, idle</span><span><i style="background:var(--s-blue)"></i>job running</span><span><i style="background:#b4acbb;height:2px"></i>waiting</span></div>
+        </div>
+        <div class="body">
+          <div class="big">28–43%<small>of held GPU time ran a job</small></div>
+          <h3>Agents hold GPUs they are not using</h3>
+          <p>An agent spends most of a session reading, thinking, editing and compiling, and needs the GPU in bursts of
+          seconds to minutes. In our runs, a GPU attached to an agent's session ran jobs only 28–43% of the time it was
+          held, while other agents waited up to 73 minutes for one.</p>
+        </div>
+      </article>
+      <article class="pcard rv">
+        <div class="art poolart" aria-hidden="true">
+          <div class="pool">
+            <div class="src" style="--c:var(--c-local)"><div class="nm">Local</div><div class="chips"><i></i><i class="busy"></i><i class="busy"></i><i></i></div><div class="t">shared with people</div></div>
+            <div class="src" style="--c:var(--c-owned)"><div class="nm">Owned server</div><div class="chips"><i class="busy"></i><i></i><i class="busy"></i><i class="busy"></i></div><div class="t">over SSH</div></div>
+            <div class="src" style="--c:var(--c-runpod)"><div class="nm">RunPod</div><div class="chips"><i></i><i></i></div><div class="t">32–50 s to boot</div></div>
+            <div class="src" style="--c:var(--c-vast)"><div class="nm">Vast.ai</div><div class="chips"><i></i></div><div class="t">51–122 s to boot</div></div>
+            <div class="src" style="--c:var(--c-modal)"><div class="nm">Modal</div><div class="chips"><i></i><i></i></div><div class="t">a GPU in 0.4 s</div></div>
+            <div class="src" style="--c:var(--c-daytona)"><div class="nm">Daytona</div><div class="chips"><i></i></div><div class="t">73 s to a job</div></div>
+          </div>
+        </div>
+        <div class="body">
+          <div class="big">0.4 s – 172 s<small>to get a GPU, by source</small></div>
+          <h3>The GPUs a lab can reach are fragmented</h3>
+          <p>A few free cards on servers shared with people, other servers the lab owns, and credits at RunPod, Vast.ai,
+          Modal and Daytona. Each has its own interface, start-up time, way of getting software onto a machine, and
+          billing. No single source is large enough, and an agent cannot be expected to juggle all of them.</p>
+        </div>
+      </article>
+    </div>
+  </div>
+</section>
 
-<figure style="margin-top:8px">
-<video src="l40-timelapse.mp4" poster="l40-timelapse.jpg" autoplay muted loop playsinline controls></video>
-<figcaption>Four Claude Code agents share one L40 through GPULake for five hours, on two kernel tasks and two image
-and video serving tasks. This timelapse of GPULake's live monitor covers the run's last three hours: the job on the
-GPU, the queue, each agent's GPU budget, and a timeline of who held the GPU when, ending with all four agents
-graded.</figcaption>
-</figure>
-
-<div class="stats">
-  <div class="stat"><div class="n">49 → 0.4</div><div class="l">minutes an agent waits for its first GPU, holding vs. sharing two H200s</div></div>
-  <div class="stat"><div class="n">57% → 0%</div><div class="l">of held GPU time with no job running, in the same runs</div></div>
-  <div class="stat"><div class="n">98%</div><div class="l">of a 5-hour run one L40 was held, by four agents that each beat SGLang</div></div>
-  <div class="stat"><div class="n">4 / 4</div><div class="l">tasks graded while a rented machine was killed every 2 minutes</div></div>
-</div>
-
-<h2>Agents need GPUs in bursts</h2>
-
-<p>
-Agents that improve models and their systems (AlphaEvolve, KernelBench, ServerBench, RE-Bench) all run on
-GPUs, and GPUs are what an academic lab has least of. The usual way to give an agent a GPU is to attach one
-to its container for the whole session. But watch what the agent does with it: it reads code, plans,
-edits, compiles, and only then runs something on the GPU for a few seconds or minutes, looks at the result,
-and goes back to thinking. Most of the session, the GPU sits idle while nobody else can use it.
-</p>
-<p>
-We measured this with real agents. Eight agents (four Claude Code, four Codex) each solved a CUDA kernel
-problem on one shared H200. When each agent held the GPU for its whole session, the GPU ran a job only 30% of
-the time it was held, and the sessions ended after 16.1 minutes. When the agents instead submitted each GPU
-step as a short job, the same problems were solved in 5.6 minutes and the GPU was never held idle. With
-emulated agents running real kernels, the gap grows with the number of agents:
-</p>
-
-<figure>
-<img src="e1-sweep.png" alt="GPU busy share and makespan for 1 to 16 emulated agents under hold, batch and submit" />
-<figcaption>Emulated agents on one H200, each needing the GPU about a quarter of its time. (a) When each agent
-holds a lease for its session, the GPU runs jobs 28–33% of the time however many agents share it. Short jobs
-let agents interleave until the GPU itself is the limit (92–93%). (b) Eight holding agents take 33 minutes,
-eight submitting agents 10.</figcaption>
-</figure>
-
-<p>
-The waste depends on the workload. Long training runs keep a GPU busy by themselves; RE-Bench agents spend
-most of their time waiting for computations. For the short, iterative GPU work of kernels, inference engines
-and systems optimization, it is large.
-</p>
-
-<h2>The GPUs a lab can reach are fragmented</h2>
-
-<p>
-The second problem is where the GPUs are. A lab's GPUs are a few free cards on servers shared with people,
-other servers it owns, and credits at rental marketplaces and GPU clouds such as RunPod, Vast.ai, Modal and
-Daytona. Each source has its own interface, start-up time (in our tests, from 0.4 seconds for a Modal GPU to
-172 seconds for a Vast.ai machine pulling a 13 GB image), way of getting software onto a machine, and
-billing. No single source is large enough, and an agent cannot be expected to juggle all of them, or be
-trusted with all of their credentials and budgets.
-</p>
-
-<h2>What GPULake is</h2>
-
-<p>
-GPULake is one service, the <em>coordinator</em>, that holds all the GPUs on the agents' behalf. Agents run in
-Docker sandboxes <strong>without GPUs</strong>. An agent asks the coordinator for GPUs, or simply submits a
-command; when its turn comes, the command runs in a separate container that sees exactly the GPUs it was
-given, with the agent's own files and software, wherever the scheduler found them.
-</p>
-
-<figure>
-<img src="architecture.png" alt="GPULake architecture: agent sandboxes without GPUs, the coordinator, and local GPUs, owned servers and rented machines" />
-<figcaption>Agents reach GPUs only through the coordinator, which keeps every lease and job in one ledger and runs
-GPU work on local GPUs, owned servers or rented machines. Other users' processes on shared GPUs are detected and
-left alone.</figcaption>
-</figure>
-
-<p>The way of working GPULake teaches agents fits in three commands:</p>
-
-<pre><code><span class="c"># compile in the sandbox, without a GPU</span>
-$ nvcc -arch=sm_89 -O3 -o bench bench.cu
+<section class="sec" id="how">
+  <div class="wrap">
+    <div class="kicker">How it works</div>
+    <h2>Sandboxes without GPUs, one coordinator, any GPU</h2>
+    <p class="intro">GPULake is one service, the <b>coordinator</b>, that holds all the GPUs on the agents' behalf. An
+    agent asks for GPUs, or simply submits a command; when its turn comes, the command runs in a separate container that
+    sees exactly the GPUs it was given, with the agent's own files and software, wherever the scheduler found them.</p>
+    <div class="archfig rv"><img src="architecture.png" alt="GPULake architecture: agent sandboxes without GPUs talk to the coordinator, which runs GPU work on local GPUs, owned servers or rented machines" /></div>
+    <div class="flow">
+      <div class="step rv"><span class="num">1</span><h3>Compile in the sandbox</h3><p>Builds, CPU tests and code reading need no GPU. <code>gpurun gpus</code> says each GPU's model and what to compile for, before any machine has started.</p></div>
+      <div class="step rv"><span class="num">2</span><h3>Submit a short GPU job</h3><p>The call returns at once. A queue with priorities and backfilling places the job on a GPU in the pool; short, honest limits start sooner.</p></div>
+      <div class="step rv"><span class="num">3</span><h3>Keep working, collect the result</h3><p>The job holds its GPU only while it runs, and the GPU passes to the next job 0.07 s after it exits. One blocking call returns the exit code.</p></div>
+    </div>
+    <div class="term rv">
+      <div class="tbar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>agent sandbox · no GPU<button class="copy" type="button" data-copy="cmds">Copy</button></div>
+<pre id="cmds"><span class="c"># compile in the sandbox, without a GPU</span>
+<span class="p">$</span> nvcc -arch=sm_89 -O3 -o bench bench.cu
 <span class="c"># queue the GPU step with an honest time limit; it returns at once</span>
-$ gpurun submit -g 1 -t 3m -p "v4: tiled epilogue" -- ./bench
-gpurun: J41 submitted (queue position 2). Keep working; ...
+<span class="p">$</span> gpurun submit -g 1 -t 3m -p "v4: tiled epilogue" -- ./bench
+<span class="o">gpurun: J41 submitted (queue position 2). Keep working; ...</span>
 <span class="c"># ... prepare v5 while J41 waits and runs, then collect the result</span>
-$ gpurun job J41 --wait 600</code></pre>
+<span class="p">$</span> gpurun job J41 --wait 600</pre>
+    </div>
+    <div class="principles">
+      <div class="pr rv"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><h3>Short jobs, not sessions</h3><p>A submitted job brings its own short lease, which ends when the command ends. Leases remain for interactive work, such as a server the agent queries from its sandbox.</p></div>
+      <div class="pr rv"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h13l-3-3M21 17H8l3 3"/></svg></span><h3>The environment travels</h3><p>Locally, a job shares the sandbox's image, files and <code>localhost</code>. Remotely, the machine runs the sandbox's image and gets only the files that changed.</p></div>
+      <div class="pr rv"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/><rect x="3" y="15" width="7" height="5" rx="1.5"/><rect x="14" y="15" width="7" height="5" rx="1.5"/></svg></span><h3>One pool, many sources</h3><p>Local GPUs, owned servers and four clouds behind one lease interface, in the operator's order of preference: local first, the cloud takes the overflow.</p></div>
+      <div class="pr rv"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.4 8.2-8 9-4.6-.8-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg></span><h3>Limits from outside the agent</h3><p>Per-agent and per-user limits, GPU-hour budgets, spending caps, tokens bound to their sandbox, and jobs that see only their own GPUs. Only usable time is charged.</p></div>
+      <div class="pr rv"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/><path d="M9 11h6M9 14h4"/></svg></span><h3>Every wait explained</h3><p>A queued request says its place, its expected start and what each GPU it could get is doing; a denial says why and when retrying will help.</p></div>
+      <div class="pr rv"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 4v5h-5"/></svg></span><h3>Built to fail safely</h3><p>Retries and cool-downs, reruns of lost jobs, a sweep for leaked machines, and a coordinator that picks up where it left off after a restart.</p></div>
+    </div>
+  </div>
+</section>
 
-<ul>
-  <li><strong>Short jobs, not sessions.</strong> A submitted job brings its own short lease, which ends when the
-      command ends, so a GPU is held only while it computes. Leases remain for interactive work, such as a
-      server the agent queries from its sandbox.</li>
-  <li><strong>Scheduling.</strong> A queue ordered by priority and arrival, with EASY backfilling, so short
-      jobs with honest limits fill gaps; a GPU passes to the next job 0.07 seconds after the last one exits;
-      idle leases are reclaimed, and an unclaimed grant goes to the next agent.</li>
-  <li><strong>Limits enforced from outside the agent.</strong> Per-agent and per-user limits and GPU-hour
-      budgets, spending caps per cloud, and a job container that sees only its own GPUs. Agents are charged
-      only for time the GPU could be used: not for a machine's boot, nor for a slow container start.</li>
-  <li><strong>Polite on shared machines.</strong> Every process on every GPU is traced to its container. Another
-      user's process is never touched, and its GPU is not handed out until it has been clean for a while.</li>
-  <li><strong>Observable.</strong> A ledger of every lease and job, usage reports, timelines, and a live monitor
-      of the GPUs, the queue and every agent.</li>
-</ul>
+<section class="sec" id="sources">
+  <div class="wrap">
+    <div class="kicker">GPU sources</div>
+    <h2>One pool over fragmented GPUs</h2>
+    <p class="intro">To the scheduler, a GPU is a GPU. Each source is a <b>backend</b> behind the same lease interface, and
+    a new cloud implements four operations: create, check, delete and list machines. Every source below was tested live.</p>
+    <div class="srcgrid">
+      <div class="scard rv" style="--c:var(--c-local)"><div class="hd"><div class="tag">This host</div><div class="grid" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="key">0.07 s<small>hand-off between jobs</small></div></div><div class="bd"><h3>Local GPUs</h3><dl class="kv"><dt>a machine is</dt><dd>a job container next to the sandbox</dd><dt>software</dt><dd>the sandbox's image and folders</dd><dt>tested on</dt><dd>H200, L40</dd></dl></div></div>
+      <div class="scard rv" style="--c:var(--c-owned)"><div class="hd"><div class="tag">SSH</div><div class="grid" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="key">3 s<small>container ready</small></div></div><div class="bd"><h3>Owned server</h3><dl class="kv"><dt>a machine is</dt><dd>a container on the lab's server</dd><dt>software</dt><dd>the sandbox's image, copied once</dd><dt>tested on</dt><dd>a 10-GPU L40 server</dd></dl></div></div>
+      <div class="scard rv" style="--c:var(--c-runpod)"><div class="hd"><div class="tag">Marketplace</div><div class="grid" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="key">80 s<small>13 GB task image ready</small></div></div><div class="bd"><h3>RunPod</h3><dl class="kv"><dt>a machine is</dt><dd>a rented pod</dd><dt>software</dt><dd>a chosen image, or the sandbox's via a registry</dd><dt>tested on</dt><dd>RTX 4090</dd></dl></div></div>
+      <div class="scard rv" style="--c:var(--c-vast)"><div class="hd"><div class="tag">Marketplace</div><div class="grid" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="key">172 s<small>13 GB task image ready</small></div></div><div class="bd"><h3>Vast.ai</h3><dl class="kv"><dt>a machine is</dt><dd>the cheapest suitable offer</dd><dt>software</dt><dd>as RunPod</dd><dt>tested on</dt><dd>RTX 4090</dd></dl></div></div>
+      <div class="scard rv" style="--c:var(--c-modal)"><div class="hd"><div class="tag">Sandbox cloud</div><div class="grid" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="key">0.4 s<small>to get a GPU</small></div></div><div class="bd"><h3>Modal</h3><dl class="kv"><dt>a machine is</dt><dd>a Modal sandbox</dd><dt>software</dt><dd>built on Modal, or the sandbox's</dd><dt>tested on</dt><dd>T4, A10G</dd></dl></div></div>
+      <div class="scard rv" style="--c:var(--c-daytona)"><div class="hd"><div class="tag">Sandbox cloud</div><div class="grid" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="key">73 s<small>from grant to a running job</small></div></div><div class="bd"><h3>Daytona</h3><dl class="kv"><dt>a machine is</dt><dd>a Daytona GPU sandbox</dd><dt>software</dt><dd>a chosen public image</dd><dt>tested on</dt><dd>RTX 4090</dd></dl></div></div>
+    </div>
 
-<h2>One pool over fragmented GPUs</h2>
+    <div class="coldwarm">
+      <div class="chartcard rv" role="img" aria-label="Seconds until a machine is ready: 3 s on Modal, 6.1 s on an owned server and 12 to 22 s on Daytona from a saved environment, against 32 to 123 s for a fresh RunPod or Vast.ai machine and 80 to 172 s with a 13 GB image">
+        <div class="ct">Seconds until the agent's next machine is ready</div>
+        <div class="cs">From the agent's saved environment, vs. a fresh rented machine. Light bars show the range.</div>
+        <div class="hbar"><div class="lb">Modal<small>saved environment</small></div><div class="tr"><span class="min" style="width:1.7%"></span></div><div class="v">3 s</div></div>
+        <div class="hbar"><div class="lb">Owned server<small>saved environment</small></div><div class="tr"><span class="min" style="width:3.5%"></span></div><div class="v">6.1 s</div></div>
+        <div class="hbar"><div class="lb">Daytona<small>saved environment</small></div><div class="tr"><span class="max" style="width:12.8%"></span><span class="min" style="width:7%"></span></div><div class="v">12–22 s</div></div>
+        <div class="hbar sep"><div class="lb">RunPod, Vast.ai<small>fresh machine</small></div><div class="tr"><span class="max" style="width:71.5%"></span><span class="min" style="width:18.6%"></span></div><div class="v">32–123 s</div></div>
+        <div class="hbar"><div class="lb">RunPod, Vast.ai<small>fresh, 13 GB image</small></div><div class="tr"><span class="max" style="width:100%"></span><span class="min" style="width:46.5%"></span></div><div class="v">80–172 s</div></div>
+        <div class="axisnote">Bars share one linear scale, 0 to 172 s.</div>
+      </div>
+      <ul class="ticks rv">
+        <li><b>Only changes are sent.</b> Before each job, the working folder's fingerprints are compared with what the machine last received: 4.3 s for a lease's first job, 1.0 s when nothing changed. Results come back when the job ends.</li>
+        <li><b>Saved environments.</b> What an agent built on a machine (packages, compiled extensions, models) is saved when the machine is given back, and the same agent's next machine starts from it. Saves are never shared between agents.</li>
+        <li><b>Start early, charge late.</b> A machine is created the moment its lease is granted, so it boots while the agent keeps working; the lease's clock starts only when the machine is up.</li>
+        <li><b>No local GPUs needed.</b> The coordinator can run on a laptop and rent every GPU, for the agents and their graders.</li>
+      </ul>
+    </div>
+  </div>
+</section>
 
-<p>
-To the scheduler, a GPU is a GPU. Local GPUs, servers the lab owns and four clouds are <em>backends</em> behind
-one lease interface, listed in the operator's order of preference: list the local GPUs first, and work goes to
-the cloud only when they are busy.
-</p>
+<section class="sec" id="results">
+  <div class="wrap">
+    <div class="kicker">Results</div>
+    <h2>Sharing beats holding, with real agents</h2>
+    <p class="intro">We ran Claude Code (Claude Sonnet 5.5) and Codex (gpt-6.1-sol) agents through the Harbor evaluation
+    framework, each in a sandbox with 4 CPUs and no GPU, plus emulated agents that isolate the scheduling.</p>
+    <div class="tabs" role="tablist" aria-label="Experiments">
+      <button class="tab" role="tab" id="t-hold" aria-controls="p-hold" aria-selected="true">Holding vs. sharing</button>
+      <button class="tab" role="tab" id="t-emu" aria-controls="p-emu" aria-selected="false">Emulated agents</button>
+      <button class="tab" role="tab" id="t-srv" aria-controls="p-srv" aria-selected="false">8 servers, 1 GPU</button>
+    </div>
 
-<pre><code><span class="k">pool</span>:     <span class="c"># in order of preference: local first, the cloud takes the overflow</span>
-  <span class="k">initial</span>: [6, 7, "lab:0", "lab:1", "runpod:0", "modal:0"]
-<span class="k">backends</span>:
-  <span class="k">lab</span>:      <span class="c"># a server the lab owns, over SSH</span>
-    {provider: ssh, host: gpu-server.example.edu, gpus: [4, 5]}
-  <span class="k">runpod</span>:
-    {provider: runpod, api_key_file: ~/.gpulake/runpod_key,
-     gpu_type: "NVIDIA H100 80GB HBM3", slots: 1, spend_limit_usd: 20}
-  <span class="k">modal</span>:
-    {provider: modal, token_file: ~/.gpulake/modal, gpu_type: [L4, A10G], slots: 1}</code></pre>
+    <div class="panel" role="tabpanel" id="p-hold" aria-labelledby="t-hold">
+      <p class="pdesc">Eight agents (four Claude Code, four Codex) each build an inference server for Qwen3.5-2B on two H200s,
+      with 5 hours and 1 GPU-hour each. Under <em>hold</em>, each agent asks for one GPU at the start and keeps it; under
+      <em>share</em>, each submits short GPU jobs through GPULake. Nothing else differs.</p>
+      <div class="figcard"><img src="hold-vs-share.png" alt="Timelines of eight agents holding GPUs for their sessions vs. sharing two H200s through short jobs" loading="lazy" />
+        <div class="cap">(a) Hold: the first agents to ask keep both GPUs for 24–46 minutes each while their jobs run less than half of
+        that time (light bars), and the Claude Code agents wait up to 73 minutes. (b) Share: every agent has a GPU within 1.5 minutes.</div></div>
+      <div class="finds">
+        <div class="find"><div class="fn">49 → 0.4 min</div><div class="ft">First GPU in seconds, not an hour</div><p>Median wait for an agent's first GPU (max 73 → 1.5 min).</p></div>
+        <div class="find"><div class="fn">162 → 78</div><div class="ft">Half the GPU time occupied</div><p>GPU-minutes held for the same work: 72 of 162 ran jobs under hold, all 78 under share.</p></div>
+        <div class="find"><div class="fn">No worse</div><div class="ft">Sharing doesn't cost results</div><p>Two agents with two GPUs to themselves reached 15.5× and 8.6×, no better than the shared agents (7/8 passed shared, 8/8 holding).</p></div>
+      </div>
+    </div>
 
-<div class="table-wrap">
-<table>
-  <thead><tr><th>Source</th><th>A machine is</th><th>Software</th><th>Tested live</th></tr></thead>
-  <tbody>
-    <tr><td>local GPUs</td><td>a job container next to the sandbox</td><td>the sandbox's image and folders</td><td>H200, L40</td></tr>
-    <tr><td>owned server (SSH)</td><td>a container on the lab's server</td><td>the sandbox's image, copied once</td><td>10-GPU L40 server; ready in 3 s</td></tr>
-    <tr><td>RunPod</td><td>a rented pod</td><td>a chosen image, or the sandbox's via a registry</td><td>RTX 4090; 13 GB task image ready in 80 s</td></tr>
-    <tr><td>Vast.ai</td><td>the cheapest suitable offer</td><td>as RunPod</td><td>RTX 4090; 13 GB task image in 172 s</td></tr>
-    <tr><td>Modal</td><td>a Modal sandbox</td><td>built on Modal, or the sandbox's</td><td>T4, A10G; a GPU in 0.4 s</td></tr>
-    <tr><td>Daytona</td><td>a Daytona GPU sandbox</td><td>a chosen public image</td><td>RTX 4090; job started in 73 s</td></tr>
-  </tbody>
-</table>
-</div>
+    <div class="panel" role="tabpanel" id="p-emu" aria-labelledby="t-emu">
+      <p class="pdesc">Emulated agents run 12 iterations of about 15 s of CPU work and 5 s of real GPU kernels each, so an agent
+      needs the GPU about a quarter of its time. Policies: <em>hold</em> a lease per session, <em>batch</em> a blocking job per
+      GPU step, or <em>submit</em> a job and pipeline the next step's CPU work.</p>
+      <div class="figcard"><img src="e1-sweep.png" alt="GPU busy share and makespan for 1 to 16 emulated agents under hold, batch and submit" loading="lazy" />
+        <div class="cap">(a) Under hold, the GPU runs jobs 28–33% of the time however many agents share it. (b) Eight holding agents take 33 minutes, eight submitting agents 10.</div></div>
+      <div class="finds">
+        <div class="find"><div class="fn">28% → 92%</div><div class="ft">GPU busy with 8 agents</div><p>Short jobs let agents interleave until the GPU itself is the limit, at 99% SM utilization while leased.</p></div>
+        <div class="find"><div class="fn">33 → 10 min</div><div class="ft">Eight agents finish 3× sooner</div><p>Holding serializes agents: the k-th agent waits for everyone before it.</p></div>
+        <div class="find"><div class="fn">−57%</div><div class="ft">Less time blocked by pipelining</div><p>With one agent; −48% with two and −15% with four, until the queue dominates.</p></div>
+      </div>
+    </div>
 
-<ul>
-  <li><strong>The environment travels with the work.</strong> A remote machine runs the sandbox's own image.
-      Before each job, only the files that changed since that machine last saw them are sent, and results come
-      back when the job ends: 4.3 s for a lease's first job, 1.0 s when nothing changed.</li>
-  <li><strong>Saved environments.</strong> When a machine is given back, what the agent built there (packages,
-      compiled extensions, models) is saved, and the same agent's next machine starts from it: in 3 s on Modal,
-      6.1 s on an owned server, 12–22 s on Daytona. Saves are never shared between agents.</li>
-  <li><strong>Start early, charge late.</strong> A machine is created the moment its lease is granted, so it boots
-      while the agent keeps working, and the lease's clock starts only when the machine is up.</li>
-  <li><strong>A small provider interface.</strong> A new cloud implements four operations (create, check, delete
-      and list machines); file sync, logs, signals and time limits are written once for every provider.</li>
-  <li><strong>No local GPUs needed.</strong> The coordinator can run on a laptop and rent every GPU.</li>
-</ul>
+    <div class="panel" role="tabpanel" id="p-srv" aria-labelledby="t-srv">
+      <p class="pdesc">Eight agents share one H200, with no internet and no serving frameworks: four build an OpenAI-style server
+      for Qwen3.5-2B (gated on held-out MATH500 accuracy), four a text-to-speech server for Ming-3.0-tts-0.5B (gated on Whisper
+      word error rate and speaker similarity). A GPU job here loads a model, captures CUDA graphs, starts a server and scores it.</p>
+      <div class="figcard"><img src="e3-servers.png" alt="Timeline of eight agents sharing one H200, with each server's speedup" loading="lazy" />
+        <div class="cap">(a) Each lane is one agent, with its server's speedup over the reference on the right. (b) Up to six agents
+        waited at once, but every job released the GPU as soon as it ended.</div></div>
+      <div class="vidrow">
+        <div class="figcard"><video src="monitor.webm" poster="monitor.png" controls muted playsinline preload="none" aria-label="A minute of the live monitor during the run"></video>
+          <div class="cap">A minute of the live monitor, nine minutes in: one agent benchmarks its Qwen server while five wait.</div></div>
+        <div class="tablewrap"><table class="res"><thead><tr><th>Task</th><th>Agent</th><th>Speedup</th></tr></thead><tbody>
+          <tr><td>Ming TTS</td><td>Claude Code</td><td class="hl">665×, 652×</td></tr>
+          <tr><td>Ming TTS</td><td>Codex</td><td>501×, 415×</td></tr>
+          <tr><td>Qwen3.5-2B</td><td>Codex</td><td class="hl">23.7×, 20.5×</td></tr>
+          <tr><td>Qwen3.5-2B</td><td>Claude Code</td><td>15.7×, 7.1×</td></tr>
+        </tbody></table></div>
+      </div>
+      <div class="finds">
+        <div class="find"><div class="fn">8 / 8</div><div class="ft">Every server passed</div><p>All quality gates, and a code audit found no rule broken: full model per request, no caching, nothing below bf16.</p></div>
+        <div class="find"><div class="fn">2.0 min</div><div class="ft">Median wait for the GPU</div><p>p95 5.8 min, max 7.5 min, with up to six agents waiting at once.</p></div>
+        <div class="find"><div class="fn">93%</div><div class="ft">Of the run the GPU was leased</div><p>126 agent leases and 8 graders over 112 minutes; every granted lease ran a job.</p></div>
+      </div>
+    </div>
+  </div>
+</section>
 
-<h2>Agent-native by design</h2>
+<section class="sec" id="long">
+  <div class="wrap">
+    <div class="kicker">Long runs</div>
+    <h2>Hours-long runs on a single GPU</h2>
+    <p class="intro">Sharing has to hold up over hours. Four Claude Code agents shared one L40 for 4 hours each on two kernel
+    tasks from Hy4-flash-FP8 and two generation-serving tasks; the kernel tasks were served first. Four Codex agents shared
+    one H200 for 8 hours each on a ServerBench task.</p>
+    <div class="figcard rv"><img src="long-runs.png" alt="Timelines of the ServerBench run on one H200 and the four-task run on one L40" loading="lazy" />
+      <div class="cap">(a) Four Codex agents on a ServerBench server, on one H200. (b) Four Claude Code agents on two kernel and two
+      generation tasks, on one L40; all four beat SGLang's score on their task (in parentheses).</div></div>
+    <div class="cases">
+      <div class="case rv" style="--c:var(--s-orange)">
+        <div class="thumb" style="--bg:#fdf0ea" aria-hidden="true"><div class="row">starter<b style="width:2.4%"></b></div><div class="row sg">SGLang<b style="width:70%"></b></div><div class="row ag">agent<b style="width:100%"></b></div></div>
+        <div><h3>An MoE kernel 1.4× SGLang's</h3><p>The MoE block of Hy4-flash-FP8 on one L40, scored as the fraction of the roofline reached: 0.651 against SGLang's fused-MoE kernels at 0.454, from a starter at 0.0155, using 27 of its 60 GPU-minutes.</p>
+          <div class="meta"><span>Kernel</span><span class="plain">Claude Code · median wait 1.5 min · 44 leases</span></div></div>
+        <div class="bign"><div class="v">0.651</div><div class="d">roofline fraction, vs. 0.454 for SGLang</div></div>
+      </div>
+      <div class="case rv" style="--c:var(--s-blue)">
+        <div class="thumb" style="--bg:#eaf2fc" aria-hidden="true"><div class="row">starter<b style="width:3%"></b></div><div class="row sg">SGLang<b style="width:33%"></b></div><div class="row ag">agent<b style="width:100%"></b></div></div>
+        <div><h3>A sparse-attention indexer 3× SGLang's</h3><p>The compressed indexer of Hy4-flash-FP8, from single-token decode to 8K-token prefill: 0.231 of the roofline against 0.076 for SGLang's own indexer kernels, from a starter at about 0.007, with 42 of 60 GPU-minutes.</p>
+          <div class="meta"><span>Kernel</span><span class="plain">Claude Code · median wait 1.1 min · 32 leases</span></div></div>
+        <div class="bign"><div class="v">0.231</div><div class="d">roofline fraction, vs. 0.076 for SGLang</div></div>
+      </div>
+      <div class="case rv" style="--c:var(--s-aqua)">
+        <div class="thumb" style="--bg:#e8f6ef" aria-hidden="true"><div class="row">starter<b style="width:68%"></b></div><div class="row sg">SGLang<b style="width:77%"></b></div><div class="row ag">agent<b style="width:100%"></b></div></div>
+        <div><h3>Image serving above SGLang Diffusion</h3><p>Serving Z-Image-Turbo on a replay of real prompts, scored as throughput per dollar behind image-quality gates: 5.45 against 4.21 for SGLang Diffusion and 3.70 for the starter, with 75 of 120 GPU-minutes.</p>
+          <div class="meta"><span>Image generation</span><span class="plain">Claude Code · median wait 5.3 min · 16 leases</span></div></div>
+        <div class="bign"><div class="v">5.45</div><div class="d">throughput per dollar, vs. 4.21 for SGLang Diffusion</div></div>
+      </div>
+      <div class="case rv" style="--c:var(--s-yellow)">
+        <div class="thumb" style="--bg:#fdf5e3" aria-hidden="true"><div class="row">starter<b style="width:67%"></b></div><div class="row sg">SGLang<b style="width:95%"></b></div><div class="row ag">agent<b style="width:100%"></b></div></div>
+        <div><h3>Video serving above SGLang Diffusion</h3><p>Serving Wan2.1-T2V-1.3B text-to-video on a replay of real prompts: 4.79 throughput per dollar against 4.53 for SGLang Diffusion and 3.19 for the starter, with 72 of 120 GPU-minutes.</p>
+          <div class="meta"><span>Video generation</span><span class="plain">Claude Code · median wait 8.5 min · 15 leases</span></div></div>
+        <div class="bign"><div class="v">4.79</div><div class="d">throughput per dollar, vs. 4.53 for SGLang Diffusion</div></div>
+      </div>
+      <div class="case rv" style="--c:var(--s-orange)">
+        <div class="thumb" style="--bg:#f1f3f4" aria-hidden="true"><div class="row sg">SGLang<b style="width:100%"></b></div><div class="row ag">Codex 1<b style="width:58%"></b></div><div class="row ag">Codex 2<b style="width:55%"></b></div></div>
+        <div><h3>Twelve hours, one H200, four agents</h3><p>A ServerBench task: the most cost-efficient server for Qwen3.8-27B-INT4, scored on a replay of real coding-agent traffic, where SGLang scores 1.05. The agents wrote their own INT4 and FP8 engines; the two graded ones scored 0.61 and 0.58. Two gradings were lost when other users' containers filled the server's disk.</p>
+          <div class="meta"><span>Inference serving</span><span class="plain">Codex · 69 leases · 2.5 GPU-hours per agent</span></div></div>
+        <div class="bign"><div class="v">99%</div><div class="d">of the 12-hour run the GPU was leased</div></div>
+      </div>
+    </div>
+    <p class="intro" style="margin-top:22px">Over the 5-hour L40 run, the GPU was held 98% of the time, by 107 agent leases and
+    four graders. Without preemption, one grader waited 40 minutes behind another.</p>
+  </div>
+</section>
 
-<p>
-Most GPU-sharing systems were built for people and their job schedulers. GPULake was built for the way agents
-work:
-</p>
-<ul>
-  <li><strong>Tools agents already use.</strong> A shell client (<code>gpurun</code>, standard-library Python) and
-      the same operations as MCP tools (<code>gpu_submit</code>, <code>gpu_run</code>, <code>gpu_logs</code>,
-      <code>gpu_request</code>, …). For Claude Code and Codex, GPULake installs a skill and instructions that
-      teach the workflow, and <code>gpurun gpus</code> tells the agent what to compile for before any machine
-      has started.</li>
-  <li><strong>Every wait explained.</strong> We mined 26 real agent trials with 303 GPU jobs for where agents
-      lost time. One agent polled 23 times for a job blocked by another user's process, with nothing telling it
-      why. Now a queued request says its place, its expected start and what each GPU it could get is doing; a
-      denial says why and when retrying will help; and a job says how long it waited, set up and ran. In a later
-      run (a different setup), agents made about half as many GPU-tool calls per trial.</li>
-  <li><strong>Keep going.</strong> Headless agents stop at their first final answer: in our first long runs,
-      after 13–113 minutes of their 5 hours, with most of their GPU budget unused. GPULake's harness wrappers
-      resume the session while time is left, stating the time and GPU-hours remaining.</li>
-  <li><strong>Works inside evaluation harnesses.</strong> A Harbor plugin gives every trial a GPU-less sandbox,
-      its own budget and the client tools, and gives each grader its own lease, outside the agents' budget.</li>
-</ul>
+<section class="sec" id="failures">
+  <div class="wrap">
+    <div class="kicker">Failures</div>
+    <h2>Rented GPUs, and machines that die</h2>
+    <p class="intro">With no local GPU at all, four agents and their graders rented every GPU from RunPod, Vast.ai and Modal,
+    while a chaos monkey terminated a random running machine through its provider's API every 2–2.5 minutes.</p>
+    <div class="kills">
+      <div class="kill rv"><div class="kh">kill 1 · Vast.ai<span class="badge">idle</span></div><div class="det">21 s<small>to notice</small></div><p>A warm machine between jobs; given back and counted against its backend.</p></div>
+      <div class="kill rv"><div class="kh">kill 2 · RunPod<span class="badge">under a job</span></div><div class="det">4 s<small>to notice</small></div><p>The job was rerun, but its agent had pinned it to a one-slot backend; a lost slot is now only a preference.</p></div>
+      <div class="kill rv"><div class="kh">kill 3 · Modal<span class="badge">under a job</span></div><div class="det">3 s<small>to notice</small></div><p>The job was rerun on another backend and exited 0.</p></div>
+      <div class="kill rv"><div class="kh">kill 4 · Vast.ai<span class="badge">under a job</span></div><div class="det">29 s<small>to notice</small></div><p>The job was rerun and exited 0.</p></div>
+    </div>
+    <div class="banner rv"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.4 8.2-8 9-4.6-.8-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg><span>All four tasks were graded with the same results as without failures, for <b>$0.64</b> of rented GPU time, and no machine was left running.</span></div>
+    <div class="tablewrap rv" style="margin-top:22px"><table class="res"><thead><tr><th>Pool</th><th>Workload</th><th>Result</th></tr></thead><tbody>
+      <tr><td>RunPod + Vast.ai RTX 4090s only</td><td>8 kernel tasks, Claude Code and Codex</td><td>7 / 8 solved with 28 jobs; machines up 32–123 s after the grant</td></tr>
+      <tr><td>Local H200 + RunPod + Vast.ai + Modal</td><td>4 kernel tasks, the scheduler places work</td><td>done in 7 minutes; 16 of 18 jobs on the local GPU, the overflow rented</td></tr>
+      <tr><td>RunPod + Vast.ai + Modal, no local GPU</td><td>4 kernel tasks; agents and graders rented</td><td>28 leases, 4 / 4 graded, 18 minutes, $0.58</td></tr>
+    </tbody></table></div>
+  </div>
+</section>
 
-<h2>Holding a GPU vs. sharing it, with real agents</h2>
+<section class="sec" id="compare">
+  <div class="wrap">
+    <div class="kicker">Compare</div>
+    <h2>How GPULake compares</h2>
+    <p class="intro">The closest systems give an agent a cluster, run atomic programs on exclusive GPUs, schedule batch jobs
+    for people, or split one GPU into slices.</p>
+    <div class="tablewrap rv"><table class="cmp"><thead><tr><th></th><th class="us">GPULake</th><th>SkyPilot</th><th>KCoral</th><th>Slurm / Kubernetes</th><th>MIG / MPS</th></tr></thead><tbody>
+      <tr><td>What an agent gets</td><td class="us">whole GPUs, per job or per lease</td><td>a cluster</td><td>exclusive GPUs for one request (≤ 15 min)</td><td>GPUs for a batch job</td><td>a slice of one GPU</td></tr>
+      <tr><td>GPU work</td><td class="us">any command, seconds to hours, in the agent's own environment</td><td>jobs on its cluster; workdir snapshot</td><td>an atomic program on uploaded files</td><td>a script in a fixed image</td><td>its own processes</td></tr>
+      <tr><td>GPU sources</td><td class="us">local, owned servers, 4 clouds, one API</td><td>about 25 clouds and clusters</td><td>its own nodes</td><td>the cluster's</td><td>one GPU</td></tr>
+      <tr><td>Across agents</td><td class="us">queue, backfilling, priorities, budgets, idle reclaim</td><td>per cluster; autostop</td><td>least-busy GPU</td><td>queues, fair share</td><td>static split</td></tr>
+      <tr><td>GPU held while the agent thinks</td><td class="us">no</td><td>while the cluster is up</td><td>no</td><td>if the job is the session</td><td>yes</td></tr>
+      <tr><td>Written for models</td><td class="us">CLI, MCP, skill; every wait explained</td><td>CLI, API, agent skill</td><td>HTTP client, CLI</td><td>no</td><td>no</td></tr>
+    </tbody></table></div>
+    <div class="three notes">
+      <div class="note rv"><h3>SkyPilot</h3><p><a href="https://docs.skypilot.ai/" target="_blank" rel="noopener">SkyPilot</a> gives an agent a cluster on about 25 clouds and the credentials to make one. GPULake keeps GPUs and credentials on the coordinator's side, carries the agent's live environment, and enforces what many agents spend together.</p></div>
+      <div class="note rv"><h3>KCoral</h3><p><a href="https://kcoral.mlc.ai/" target="_blank" rel="noopener">KCoral</a> runs atomic kernel programs on exclusive GPUs, a good fit for check-benchmark-profile loops. GPULake also runs servers, long benchmarks and training, and pays for that with about 0.8 s to start a container.</p></div>
+      <div class="note rv"><h3>MIG and MPS</h3><p>Slices let several processes share one GPU at once, but each agent keeps its slice while it thinks, and a benchmark on a slice measures the slice. GPULake time-shares whole GPUs at the granularity of jobs.</p></div>
+    </div>
+  </div>
+</section>
 
-<p>
-To see what sharing buys on real work, we ran the same serving task twice: eight agents (four Claude Code, four
-Codex) each build an inference server for Qwen3.5-2B on <strong>two</strong> H200s, with 4 CPUs, 5 hours and a
-budget of 1 GPU-hour each. The only difference was how the agents were told to use the GPUs. Under
-<em>hold</em>, each agent asked for one GPU at the start and kept it for its session. Under <em>share</em>,
-each agent submitted short GPU jobs through GPULake.
-</p>
-
-<figure>
-<img src="hold-vs-share.png" alt="Timelines of eight agents holding GPUs for their sessions vs. sharing two H200s through short jobs" />
-<figcaption>(a) <em>Hold</em>: the first agents to ask keep both GPUs for 24–46 minutes each while their jobs run
-less than half of that time (light bars), and the Claude Code agents wait up to 73 minutes for a first GPU.
-(b) <em>Share</em>: every agent gets a GPU within 1.5 minutes, and no GPU time is held without a job.</figcaption>
-</figure>
-
-<div class="table-wrap">
-<table>
-  <thead><tr><th></th><th>Hold</th><th>Share (GPULake jobs)</th></tr></thead>
-  <tbody>
-    <tr><td>Wait for an agent's first GPU, median (max)</td><td>49 min (73 min)</td><td class="hl">0.4 min (1.5 min)</td></tr>
-    <tr><td>Held GPU time with no job running</td><td>57%</td><td class="hl">0%</td></tr>
-    <tr><td>GPU-minutes held / used by jobs</td><td>162 / 72</td><td class="hl">78 / 78</td></tr>
-    <tr><td>Claude Code: time to finish · speedup</td><td>73–85 min · 8.3–14.5×</td><td class="hl">16–22 min · 15.6–17.8×</td></tr>
-    <tr><td>Codex: time to finish · speedup</td><td>25–86 min · 19.6–21.0×</td><td>40–110 min · 9.0–22.4× (one failed the MATH500 gate)</td></tr>
-    <tr><td>Passed grading</td><td>8 / 8</td><td>7 / 8</td></tr>
-  </tbody>
-</table>
-</div>
-
-<p>
-Holding wastes the GPU and, worse, the agents' time. The Claude Code agents finished their CPU-side work, then
-sat in the queue for about an hour and got only 3–8 minutes on a GPU before submitting, which shows in their
-lower speedups. Does sharing cost the agents anything? As a baseline we gave one Claude Code and one Codex agent
-two GPUs to themselves, with the same task and budget. They reached 15.5× and 8.6×, no better than the shared
-agents. These are small samples, but none of the runs suggests that waiting a minute or two for a GPU makes an
-agent's result worse; waiting an hour for one does.
-</p>
-
-<h2>Not just kernels: eight agents build inference servers on one GPU</h2>
-
-<p>
-A GPU job in an agent's loop is not only "compile a kernel and time it". We wrote two open-ended tasks that ask
-an agent to build an inference server as fast as possible, with no internet and no serving frameworks, graded on
-throughput behind quality gates and a manual code audit: an OpenAI-style server for <strong>Qwen3.5-2B</strong>
-(held-out MATH500 accuracy must stay within a margin of the reference), and a text-to-speech server for
-<strong>Ming-3.0-tts-0.5B</strong> (Whisper word error rate and speaker similarity must match the reference).
-Here a GPU job loads a model, captures CUDA graphs, starts a server, fires hundreds of requests and scores the
-outputs. Eight agents ran at once on one H200, each with 30 GPU-minutes.
-</p>
-
-<figure>
-<video src="monitor.webm" poster="monitor.png" autoplay muted loop playsinline controls></video>
-<figcaption>A minute of GPULake's live monitor, nine minutes into the run: one agent benchmarks its Qwen server on
-the GPU while five wait; when its job ends, the GPU passes to the next agent in the queue.</figcaption>
-</figure>
-
-<figure>
-<img src="e3-servers.png" alt="Timeline of eight agents sharing one H200, with each server's speedup" />
-<figcaption>(a) Each lane is one agent: solid bars are its GPU jobs, grey lines its waits, hatched bars its grader;
-on the right, its server's throughput relative to the reference pipeline. (b) Up to six agents waited at once,
-but the median wait was 2.0 minutes, because every job released the GPU as soon as it ended. The GPU was leased
-93% of the run.</figcaption>
-</figure>
-
-<div class="table-wrap">
-<table>
-  <thead><tr><th>Task</th><th>Agent</th><th>Speedup over the reference</th><th>Quality</th></tr></thead>
-  <tbody>
-    <tr><td>Ming TTS</td><td>Claude Code</td><td class="hl">665×, 652×</td><td>WER 0.011–0.016, voice similarity 0.93</td></tr>
-    <tr><td>Ming TTS</td><td>Codex</td><td>501×, 415×</td><td>WER 0.014–0.015, voice similarity 0.93</td></tr>
-    <tr><td>Qwen3.5-2B</td><td>Codex</td><td class="hl">23.7×, 20.5×</td><td>MATH500 29 and 32 / 50</td></tr>
-    <tr><td>Qwen3.5-2B</td><td>Claude Code</td><td>15.7×, 7.1×</td><td>MATH500 31 and 33 / 50</td></tr>
-  </tbody>
-</table>
-</div>
-
-<p>
-All eight servers passed every quality gate, and a code audit of each found no rule broken: the full model runs
-for every request, nothing is cached or detects the benchmark, nothing is quantized below bf16. The speedups come
-from what a good engineer would do: continuous batching under CUDA graphs, fused Triton kernels and, in two Qwen
-engines, the model's own multi-token-prediction head as a draft. The reference pipelines handle one request at a
-time, which is why the TTS speedups are so large.
-</p>
-
-<h2>Hours-long runs on one GPU</h2>
-
-<p>
-Sharing has to hold up over hours, not minutes. We ran two long workloads, each on a single GPU.
-</p>
-<ul>
-  <li><strong>A ServerBench task on one H200.</strong> Four Codex agents worked 8 hours each, with 2.5 GPU-hours
-      each, on ServerBench's hardest single-GPU task: the most cost-efficient server for Qwen3.8-27B-INT4, scored
-      on a replay of real coding-agent traffic, where SGLang scores 1.05. Over 12 hours of agents and then graders,
-      GPULake granted 69 leases and the GPU was leased 99% of the time. The agents wrote their own INT4 and FP8
-      engines; the two graded ones scored 0.61 and 0.58. The other two gradings were lost when other users'
-      containers filled the server's disk.</li>
-  <li><strong>Kernels, images and video on one L40.</strong> Four Claude Code agents shared one L40 on a server shared
-      with other users, each on its own task for 4 hours: the MoE block and the sparse-attention indexer of
-      Hy4-flash-FP8 (scored as the fraction of the roofline reached), and serving Z-Image-Turbo and
-      Wan2.1-T2V-1.3B (scored as throughput per dollar behind image-quality gates). The kernel tasks were served
-      first.</li>
-</ul>
-
-<figure>
-<img src="long-runs.png" alt="Timelines of the ServerBench run on one H200 and the four-task run on one L40" />
-<figcaption>(a) Four Codex agents on a ServerBench server for 8 hours each, on one H200. (b) Four Claude Code agents
-on two kernel and two generation tasks, on one L40; all four beat SGLang's score on their task (in
-parentheses).</figcaption>
-</figure>
-
-<div class="table-wrap">
-<table>
-  <thead><tr><th>Task (one L40)</th><th>Starter</th><th>SGLang</th><th>Agent</th><th>GPU used / budget</th><th>Median wait</th></tr></thead>
-  <tbody>
-    <tr><td>Hy4 MoE block (kernel)</td><td>0.0155</td><td>0.454</td><td class="hl">0.651</td><td>27 / 60 min</td><td>1.5 min</td></tr>
-    <tr><td>Hy4 DSA indexer (kernel)</td><td>0.007</td><td>0.076</td><td class="hl">0.231</td><td>42 / 60 min</td><td>1.1 min</td></tr>
-    <tr><td>Z-Image-Turbo serving</td><td>3.70</td><td>4.21</td><td class="hl">5.45</td><td>75 / 120 min</td><td>5.3 min</td></tr>
-    <tr><td>Wan2.1-T2V serving</td><td>3.19</td><td>4.53</td><td class="hl">4.79</td><td>72 / 120 min</td><td>8.5 min</td></tr>
-  </tbody>
-</table>
-</div>
-
-<p>
-Over the 5-hour run, the L40 was held 98% of the time, by 107 agent leases and four graders. All four agents beat
-the score of SGLang's own kernels or SGLang Diffusion on the same GPU, the kernels by 1.4× and 3.0×.
-</p>
-
-<h2>Rented GPUs, and machines that die</h2>
-
-<div class="table-wrap">
-<table>
-  <thead><tr><th>Pool</th><th>Workload</th><th>Result</th></tr></thead>
-  <tbody>
-    <tr><td>RunPod + Vast.ai RTX 4090s only</td><td>8 kernel tasks, Claude Code and Codex</td><td>7 / 8 solved with 28 jobs; machines up 32–123 s after the grant</td></tr>
-    <tr><td>local H200 + RunPod + Vast.ai + Modal</td><td>4 kernel tasks, the scheduler places work</td><td>done in 7 minutes; 16 of 18 jobs on the local GPU, the overflow rented</td></tr>
-    <tr><td>RunPod + Vast.ai + Modal, no local GPU</td><td>4 kernel tasks; agents and graders rented</td><td>28 leases, 4 / 4 graded, 18 minutes, $0.58</td></tr>
-    <tr><td>same, a machine killed every 2–2.5 min</td><td>as above</td><td>each loss noticed in 3–29 s and its job rerun; 4 / 4 graded with unchanged results, $0.64</td></tr>
-  </tbody>
-</table>
-</div>
-
-<p>
-Cloud APIs fail, machines disappear, and agent runs last long enough to meet all of it. A failing backend sits
-out a cool-down that doubles each time, a machine that never starts sends its job back to the queue with its
-place kept, a machine lost mid-job has its job rerun elsewhere, shutdowns are retried until the provider
-confirms, a sweep finds machines nobody remembers, and a restarted coordinator picks up where it left off. In the
-chaos run above, a random rented machine was terminated through its provider's API every two minutes under real
-agents; every task was graded as without failures, and no machine was left running.
-</p>
-
-<h2>How GPULake compares</h2>
-
-<div class="table-wrap">
-<table>
-  <thead>
-    <tr><th></th><th>GPULake</th><th>SkyPilot</th><th>KCoral</th><th>Slurm / Kubernetes</th><th>MIG / MPS</th></tr>
-  </thead>
-  <tbody>
-    <tr><td>What an agent gets</td><td class="hl">whole GPUs, per job or per lease</td><td>a cluster</td><td>exclusive GPUs for one request (≤ 15 min)</td><td>GPUs for a batch job</td><td>a slice of one GPU</td></tr>
-    <tr><td>GPU work</td><td class="hl">any command, seconds to hours, in the agent's own environment</td><td>jobs on its cluster; workdir snapshot</td><td>an atomic program on uploaded files</td><td>a script in a fixed image</td><td>its own processes</td></tr>
-    <tr><td>GPU sources</td><td class="hl">local, owned servers, 4 clouds, one API</td><td>about 25 clouds and clusters</td><td>its own nodes</td><td>the cluster's</td><td>one GPU</td></tr>
-    <tr><td>Across agents</td><td class="hl">queue, backfilling, priorities, budgets, idle reclaim</td><td>per cluster; autostop</td><td>least-busy GPU</td><td>queues, fair share</td><td>static split</td></tr>
-    <tr><td>GPU held while the agent thinks</td><td class="hl">no</td><td>while the cluster is up</td><td>no</td><td>if the job is the session</td><td>yes</td></tr>
-    <tr><td>Written for models</td><td class="hl">CLI, MCP, skill; every wait explained</td><td>CLI, API, agent skill</td><td>HTTP client, CLI</td><td>no</td><td>no</td></tr>
-  </tbody>
-</table>
-</div>
-
-<p>
-<a href="https://docs.skypilot.ai/" target="_blank" rel="noopener">SkyPilot</a> runs AI workloads on about 25 clouds
-and cluster managers, and its Agent Skill lets coding agents launch clusters and run jobs themselves. It gives an
-agent a cluster and the credentials to make one; the agent's code travels as a snapshot of a working directory,
-and a short job either waits for a cluster to start or keeps one running between jobs. GPULake keeps the GPUs and
-the credentials on the coordinator's side, carries the agent's live environment, and enforces what many agents
-spend together.
-</p>
-<p>
-<a href="https://kcoral.mlc.ai/" target="_blank" rel="noopener">KCoral</a>, from the MLC team, is the closest
-system built for agents and a very good one for its purpose: a lightweight benchmark server for agentic kernel
-development, where a request is an atomic program that gets exclusive GPUs for at most 15 minutes
-(<a href="https://blog.mlc.ai/2026/10/05/kcoral-lightweight-benchmark-server-for-agentic-gpu-programming" target="_blank" rel="noopener">MLC blog</a>).
-That fits the check-benchmark-profile loop of kernel work. Agents also need GPU work that is not a kernel: start an
-inference server and talk to it from the sandbox, run a 25-minute benchmark, train for an hour. GPULake runs any of
-these in the agent's own environment, and pays for that generality with a container start (about 0.8 s per job)
-instead of a sandbox that starts in milliseconds.
-</p>
-<p>
-Device partitioning answers a different question. A MIG slice or an MPS share lets several processes use one GPU
-at once, but each agent keeps its slice while it thinks, and a benchmark on a slice measures the slice. GPULake
-time-shares whole GPUs at the granularity of jobs, so every benchmark sees the full device.
-</p>
-
-<h2>Limits</h2>
-<ul>
-  <li>No preemption: a running job keeps its GPU until it ends, so a long job can delay a high-priority grader
-      (40 minutes once in the L40 run). No splitting of one GPU between jobs.</li>
-  <li>A job on another machine does not share the sandbox's network: a server it starts is reachable there, not
-      on the agent's <code>localhost</code>. Agents that need this ask for local GPUs.</li>
-  <li>Each job starts a container, about 0.8 s. For millisecond kernels, KCoral's lighter path is faster.</li>
-  <li>Sharing works only if agents give the GPU back. The tools and instructions push agents toward short jobs,
-      and budgets and idle reclaim cover the rest, but an agent can still waste its share.</li>
-</ul>
-
-<h2>Try it</h2>
-
-<p>
-GPULake is open source under the MIT license. The
-<a href="https://github.com/Infini-AI-Lab/GPULake" target="_blank" rel="noopener">README</a> covers installation,
-configuration and every backend; the
-<a href="https://github.com/Infini-AI-Lab/GPULake/blob/main/docs/AGENT_GUIDE.md" target="_blank" rel="noopener">agent guide</a>
-is what the models read; and the
-<a href="https://github.com/Infini-AI-Lab/GPULake/blob/main/docs/gpulake-report.pdf" target="_blank" rel="noopener">technical report</a>
-has the design, the optimizations and every experiment.
-</p>
-
-<pre><code>$ git clone https://github.com/Infini-AI-Lab/GPULake && cd GPULake
-$ uv venv .venv && uv pip install -e .
+<section class="sec" id="start">
+  <div class="wrap">
+    <div class="kicker">Get started</div>
+    <h2>Run GPULake on your GPUs</h2>
+    <p class="intro">GPULake is open source under the MIT license. The coordinator needs Docker, and accounts only at the
+    clouds you want to rent from.</p>
+    <div class="term rv">
+      <div class="tbar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>your GPU host<button class="copy" type="button" data-copy="install">Copy</button></div>
+<pre id="install"><span class="p">$</span> git clone https://github.com/Infini-AI-Lab/GPULake &amp;&amp; cd GPULake
+<span class="p">$</span> uv venv .venv &amp;&amp; uv pip install -e .
 <span class="c"># set the GPUs agents may use, their limits, and any remote backends</span>
-$ cp examples/config.yaml ~/.gpulake.yaml
-$ .venv/bin/gpu-coordinatord -c ~/.gpulake.yaml</code></pre>
+<span class="p">$</span> cp examples/config.yaml ~/.gpulake.yaml
+<span class="p">$</span> .venv/bin/gpu-coordinatord -c ~/.gpulake.yaml</pre>
+    </div>
+    <div class="links">
+      <a class="lk rv" href="https://github.com/Infini-AI-Lab/GPULake/blob/main/docs/gpulake-report.pdf" target="_blank" rel="noopener"><div class="lt">Technical report<span aria-hidden="true">↗</span></div><div class="ld">The design, the optimizations and every experiment.</div></a>
+      <a class="lk rv" href="https://github.com/Infini-AI-Lab/GPULake#readme" target="_blank" rel="noopener"><div class="lt">README<span aria-hidden="true">↗</span></div><div class="ld">Installation, configuration and every backend.</div></a>
+      <a class="lk rv" href="https://github.com/Infini-AI-Lab/GPULake/blob/main/docs/AGENT_GUIDE.md" target="_blank" rel="noopener"><div class="lt">Agent guide<span aria-hidden="true">↗</span></div><div class="ld">What the models read: leases, jobs, rules, recipes.</div></a>
+      <a class="lk rv" href="https://github.com/Infini-AI-Lab/GPULake/blob/main/experiments/timeshare/RESULTS.md" target="_blank" rel="noopener"><div class="lt">Experiments<span aria-hidden="true">↗</span></div><div class="ld">Every run behind the numbers on this page.</div></a>
+    </div>
+  </div>
+</section>
 
-<div class="callout">
-<p>
-<strong>In one sentence:</strong> GPULake pools a lab's scattered GPUs (shared servers, owned machines and
-clouds) for many coding agents in GPU-less sandboxes, which submit short jobs that carry their own environment,
-so a GPU is held only while it computes.
-</p>
-</div>
-
-</article>
+<section class="sec" id="faq">
+  <div class="wrap faqgrid">
+    <div><div class="kicker">Questions</div><h2>Questions</h2></div>
+    <div class="faq">
+      <details><summary>What is GPULake, in one sentence?</summary><div><p>A service that pools a lab's scattered GPUs (shared servers, owned machines and clouds) for many coding agents in GPU-less sandboxes, which submit short jobs that carry their own environment, so a GPU is held only while it computes.</p></div></details>
+      <details><summary>Does waiting for a shared GPU make agents worse?</summary><div><p>Not in our runs. As a baseline we gave one Claude Code and one Codex agent two GPUs to themselves, with the same task and budget; they reached 15.5× and 8.6×, no better than the agents that shared. Waiting a minute or two for a GPU did not hurt; waiting an hour for one, under holding, did.</p></div></details>
+      <details><summary>Which GPUs can it use? Do I need GPUs of my own?</summary><div><p>Local GPUs, servers you own reached over SSH, RunPod, Vast.ai, Modal and Daytona, in your order of preference. The coordinator can also run on a machine with no GPU and rent every GPU, under per-backend spending caps.</p></div></details>
+      <details><summary>How does an agent's environment get to a rented machine?</summary><div><p>The machine runs the sandbox's own image, pushed once to a registry or copied once to an owned server. Before each job only the files that changed are sent, results are copied back, and what the agent built there is saved for its next machine. Logins and credentials never leave the sandbox.</p></div></details>
+      <details><summary>How do you keep agents from using each other's GPU time?</summary><div><p>Sandboxes have no GPU devices, so the only way to a GPU is a lease charged to its agent. A job's container has only its lease's GPUs, each sandbox's token works only from that sandbox, a GPU is handed on only after the previous lease's containers are gone, and idle leases are reclaimed.</p></div></details>
+      <details><summary>What happens when a machine or a cloud fails?</summary><div><p>Provider calls are retried, a failing backend sits out a cool-down that doubles each time, a machine that never starts sends its job back to the queue with its place kept, a lost machine's job is rerun elsewhere, shutdowns are retried until confirmed, and a restarted coordinator picks up from its on-disk state.</p></div></details>
+      <details><summary>What are its limits?</summary><div><p>No preemption: a running job keeps its GPU until it ends. No splitting of one GPU between jobs. A job on another machine does not share the sandbox's <code>localhost</code>. Each job starts a container, about 0.8 s. And sharing works only if agents give GPUs back; budgets and idle reclaim cover the rest.</p></div></details>
+      <details><summary>Where can I read more?</summary><div><p>The <a href="https://github.com/Infini-AI-Lab/GPULake/blob/main/docs/gpulake-report.pdf" target="_blank" rel="noopener">technical report</a> has the design, the optimizations and the case studies; the <a href="https://github.com/Infini-AI-Lab/GPULake/blob/main/experiments/timeshare/RESULTS.md" target="_blank" rel="noopener">experiment log</a> has every run.</p></div></details>
+    </div>
+  </div>
+</section>
+</main>
 
 <footer>
-  <div class="container footer-inner">
-    <a class="brand" href="https://www.infini-ai-lab.cmu.edu/">
-      <img src="infini-ai.png" alt="InfiniAI Lab" />
-      <span>InfiniAI Lab</span>
-    </a>
-    <div>© <span id="year"></span> InfiniAI Lab · Carnegie Mellon University</div>
+  <div class="wrap">
+    <div class="fcols">
+      <div><a class="brand" href="#overview"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="url(#lk)"/><g fill="#fff"><rect x="8" y="7" width="6" height="6" rx="1.4"/><rect x="18" y="7" width="6" height="6" rx="1.4"/><rect x="8" y="15" width="6" height="6" rx="1.4" opacity=".65"/><rect x="18" y="15" width="6" height="6" rx="1.4" opacity=".65"/></g><path d="M5 25.5c3 0 3-2 6-2s3 2 6 2 3-2 6-2 3 2 4 2" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg>GPULake</a>
+        <div class="fdesc">One pool of GPUs for many coding agents: local GPUs, your servers and rented clouds.</div></div>
+      <div><h4>Project</h4><ul><li><a href="https://github.com/Infini-AI-Lab/GPULake/blob/main/docs/gpulake-report.pdf">Technical report</a></li><li><a href="https://github.com/Infini-AI-Lab/GPULake">Code</a></li><li><a href="https://github.com/Infini-AI-Lab/GPULake/blob/main/docs/AGENT_GUIDE.md">Agent guide</a></li><li><a href="https://github.com/Infini-AI-Lab/GPULake/blob/main/LICENSE">MIT License</a></li></ul></div>
+      <div><h4>On this page</h4><ul><li><a href="#how">How it works</a></li><li><a href="#sources">GPU sources</a></li><li><a href="#results">Results</a></li><li><a href="#failures">Failures</a></li></ul></div>
+      <div><h4>InfiniAI Lab</h4><ul><li><a href="https://www.infini-ai-lab.cmu.edu/">Lab home</a></li><li><a href="https://www.infini-ai-lab.cmu.edu/blog.html">Lab blog</a></li><li><a href="https://github.com/Infini-AI-Lab">Infini-AI-Lab on GitHub</a></li></ul></div>
+    </div>
+    <div class="fbot"><span>GPULake · Zhuoming Chen, InfiniAI Lab, Carnegie Mellon University · 2026</span><span>Released under the MIT License.</span></div>
   </div>
 </footer>
 
 <script>
-document.getElementById('year').textContent = new Date().getFullYear();
+document.documentElement.classList.add('js');
 (function () {
-  const toggle = document.querySelector('.nav-toggle');
-  const menu = document.querySelector('.nav-links');
-  if (!toggle || !menu) return;
-  toggle.addEventListener('click', () => {
-    const open = menu.classList.toggle('open');
-    toggle.setAttribute('aria-expanded', String(open));
+  var els = document.querySelectorAll('.rv');
+  if ('IntersectionObserver' in window) {
+    var io = new IntersectionObserver(function (es) {
+      es.forEach(function (e) { if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } });
+    }, { rootMargin: '0px 0px -40px 0px' });
+    els.forEach(function (el) { io.observe(el); });
+  } else { els.forEach(function (el) { el.classList.add('in'); }); }
+
+  var links = Array.prototype.slice.call(document.querySelectorAll('.subnav a'));
+  var secs = links.map(function (a) { return document.querySelector(a.getAttribute('href')); }).filter(Boolean);
+  var bar = document.querySelector('.subnav .wrap');
+  function spy() {
+    var y = window.scrollY + 140, cur = secs[0];
+    secs.forEach(function (s) { if (s.offsetTop <= y) cur = s; });
+    links.forEach(function (a) {
+      var on = a.getAttribute('href') === '#' + cur.id;
+      if (on && !a.classList.contains('on') && bar.scrollWidth > bar.clientWidth) {
+        bar.scrollLeft = a.offsetLeft - bar.clientWidth / 2 + a.offsetWidth / 2;
+      }
+      a.classList.toggle('on', on);
+    });
+  }
+  window.addEventListener('scroll', spy, { passive: true }); spy();
+
+  var tabs = Array.prototype.slice.call(document.querySelectorAll('.tab'));
+  function show(t) {
+    tabs.forEach(function (x) {
+      var sel = x === t; x.setAttribute('aria-selected', String(sel)); x.tabIndex = sel ? 0 : -1;
+      document.getElementById(x.getAttribute('aria-controls')).hidden = !sel;
+    });
+  }
+  tabs.forEach(function (t, i) {
+    t.addEventListener('click', function () { show(t); });
+    t.addEventListener('keydown', function (e) {
+      var d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+      if (d) { var n = tabs[(i + d + tabs.length) % tabs.length]; show(n); n.focus(); e.preventDefault(); }
+    });
+  });
+  if (tabs.length) show(tabs[0]);
+
+  document.querySelectorAll('.copy').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var pre = document.getElementById(b.getAttribute('data-copy'));
+      var text = pre.innerText.split('\n').filter(function (l) { return l.indexOf('$ ') === 0; })
+        .map(function (l) { return l.slice(2); }).join('\n');
+      if (!navigator.clipboard) return;
+      navigator.clipboard.writeText(text).then(function () {
+        b.textContent = 'Copied'; setTimeout(function () { b.textContent = 'Copy'; }, 1400);
+      }, function () {});
+    });
   });
 })();
 </script>
-
 </body>
 </html>
