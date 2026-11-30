@@ -3,6 +3,7 @@ name = "gpulake"
 version = "0.1.0"
 description = "One GPU pool for sandboxed coding agents: local GPUs, your servers and rented GPUs behind one lease API"
 requires-python = ">=3.10"
+license = {text = "MIT"}
 dependencies = ["aiohttp>=3.9", "pyyaml", "nvidia-ml-py"]
 
 [project.optional-dependencies]

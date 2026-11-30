@@ -1,43 +1,142 @@
-# gpulake — one GPU pool for sandboxed coding agents: local GPUs, your servers and rented GPUs behind one lease API
+<div align="center">
 
-gpulake does two things: it **coordinates** GPU access among many agents (leases, queue, budgets, hard
-limits), and it **unifies GPU backends**, so a lease is the same whether its GPU is on this host, on another
-server over SSH, or rented on RunPod, Vast.ai, Modal or Daytona. Its daemon is the *coordinator*
-(`gpu-coordinatord`); agents use `gpurun`, admins `gpuctl`.
+<img src="blog/infini-ai.png" height="56" alt="InfiniAI Lab" />
 
-Agents run in Docker sandboxes **without GPUs**. They ask the coordinator for
-`N GPUs × T hours`; when a lease is granted, their GPU commands run in a **job
-container** next to the sandbox that has exactly the leased GPUs:
+# GPULake
 
-```
-┌─ agent sandbox (no GPUs) ───────────┐  HTTP + bearer token  ┌─ host: gpu-coordinatord ─────────────┐
-│ agent ── MCP tools ─────────────────┼─────────────────────▶ │ /mcp   MCP (streamable HTTP)          │
-│       └─ $ gpurun L3 -- python b.py ┼─────────────────────▶ │ /v1    REST                           │
-│ /work  (volume)                     │ ◀── output, exit code │ scheduler · policy · SQLite ledger   │
-└─────────────────────────────────────┘                       │ docker run --gpus device=<leased>     │
-            ▲ shares volumes + network namespace               │   --volumes-from <sandbox>            │
-            └──────────────── job container ◀──────────────────│   --network container:<sandbox>       │
-                                                               │ pool: the GPUs you give it (e.g. 4,5) │
-                                                               └───────────────────────────────────────┘
-```
+**Pool fragmented GPUs for many coding agents.**<br/>
+Local GPUs, your own servers and rented clouds behind one lease API, for agents whose sandboxes have no GPU.
 
-* **Same image, same files, same localhost.** The job uses the sandbox's image, its
-  volumes at the same paths, and its network namespace. A server started in a job
-  is on `localhost` from the sandbox. The sandbox's user, dropped capabilities,
-  seccomp/AppArmor options, read-only rootfs and tmpfs mounts are copied onto the job.
-* **Hard enforcement.** A job sees only its leased GPUs. When the lease expires
-  (plus a grace period), is released, or is reclaimed, its job containers are stopped.
+[![License: MIT](https://img.shields.io/badge/license-MIT-b76cd9.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-d96fae.svg)](pyproject.toml)
+[![Blog](https://img.shields.io/badge/blog-post-8e3fb3.svg)](https://infini-ai-lab.github.io/GPULake/)
+[![Technical report](https://img.shields.io/badge/technical%20report-PDF-b2448a.svg)](docs/gpulake-report.pdf)
 
-## Run it
+[**Blog post**](https://infini-ai-lab.github.io/GPULake/) ·
+[**Technical report**](docs/gpulake-report.pdf) ·
+[**Agent guide**](docs/AGENT_GUIDE.md) ·
+[**Integrations**](integrations/README.md) ·
+[**Experiments**](experiments/timeshare/RESULTS.md)
+
+</div>
+
+---
+
+Coding agents now write the kernels, inference servers and experiments behind the next models, and every step of
+that loop runs on GPUs. Two things waste the GPUs a lab has:
+
+- **Agents hold GPUs they are not using.** An agent spends most of its session reading, thinking, editing and
+  compiling. In our runs, a GPU attached to an agent's session ran jobs only 28–43% of the time it was held, while
+  other agents waited up to 73 minutes for one.
+- **The GPUs a lab can reach are fragmented:** a few free cards on servers shared with people, other servers it
+  owns, and credits at several clouds, each with its own interface, start-up time and billing.
+
+**GPULake pools them.** Agents work in sandboxes with no GPU, compile there, and submit short GPU jobs. Each job runs
+with the agent's own files and software, on whichever GPU the scheduler picks: a local GPU, a container on an owned
+server, or a rented machine on RunPod, Vast.ai, Modal or Daytona. A GPU is held only while it computes, and the
+operator's limits and budgets are enforced from outside the agent.
+
+<p align="center">
+  <img src="blog/hold-vs-share.png" width="88%" alt="Eight agents holding GPUs for their sessions vs. sharing them through GPULake" />
+</p>
+<p align="center"><sub>Eight Claude Code and Codex agents build an inference server on two H200s. <b>(a)</b> Each agent holds a GPU
+for its session: 57% of held GPU time runs no job, and agents wait up to 73 minutes. <b>(b)</b> With GPULake, agents submit
+short jobs: every agent has a GPU within 1.5 minutes, and no GPU time is held without a job.</sub></p>
+
+## Highlights
+
+| Result | Setting |
+|---|---|
+| **49 → 0.4 min** | median wait for an agent's first GPU, holding vs. sharing two H200s (8 real agents) |
+| **57% → 0%** | of held GPU time with no job running, in the same runs |
+| **8 agents, 1 GPU** | build LLM and TTS inference servers on one H200; all pass their quality gates, at 7–24× (Qwen) and 415–665× (TTS) the reference |
+| **98%** | of a 5-hour run one L40 was held, by four agents on kernel, image and video tasks that each beat SGLang |
+| **4 / 4 graded** | with a rented machine killed every 2 minutes under real agents |
+
+## How it works
+
+<p align="center">
+  <img src="blog/architecture.png" width="92%" alt="GPULake architecture" />
+</p>
+
+- **Short jobs, not sessions.** `gpurun submit` queues a GPU step with its own short lease and returns at once; the
+  agent keeps working and collects the result later. Leases remain for interactive work, such as a server the agent
+  queries from its sandbox.
+- **Scheduling.** Priorities and EASY backfilling, so short jobs with honest limits fill gaps; a GPU passes to the
+  next job 0.07 s after the last exits; idle leases are reclaimed; other users' processes are detected and left alone.
+- **The environment travels with the work.** Locally, a job shares the sandbox's image, files and `localhost`.
+  Remotely, the machine runs the sandbox's image, only changed files are sent, and each agent's environment is saved
+  between machines.
+- **One pool, many sources.** Local GPUs, servers you own (SSH), RunPod, Vast.ai, Modal and Daytona behind one lease
+  interface, in your order of preference. The coordinator does not even need a GPU of its own.
+- **Limits enforced from outside the agent.** Per-agent and per-user limits, GPU-hour budgets, spending caps, tokens
+  bound to their sandbox, and job containers that see only their own GPUs. Agents are charged only for usable time.
+- **Written for models.** A CLI and MCP tools with the same operations, an Agent Skill for Claude Code and Codex, and
+  replies that say why a request waits, when to retry and what changed.
+- **Built to fail safely.** Retries, cool-downs, reruns of lost jobs, a sweep for leaked machines, and a coordinator
+  that picks up where it left off after a restart.
+
+## Quick start
 
 ```bash
+git clone https://github.com/Infini-AI-Lab/GPULake && cd GPULake
 uv venv .venv && uv pip install -e '.[test]'
-cp examples/config.yaml ~/.gpulake.yaml      # set pool.initial to the GPUs agents may use
+cp examples/config.yaml ~/.gpulake.yaml        # set pool.initial to the GPUs agents may use
 .venv/bin/gpu-coordinatord -c ~/.gpulake.yaml
 .venv/bin/gpuctl -c ~/.gpulake.yaml status
 ```
 
-### No GPUs of your own (a laptop, a CPU server)
+Start an agent's sandbox. `gpuctl docker-args` issues a token bound to that container and mounts the client:
+
+```bash
+docker run -d $(gpuctl docker-args --user alice --agent agent-17 --container agent-17) \
+  -v /path/to/ws:/work -w /work my-agent-image sleep infinity
+```
+
+Inside the sandbox, the agent compiles without a GPU and submits GPU steps:
+
+```bash
+gpurun gpus                                                # the GPUs, and what to compile for
+nvcc -arch=sm_90 -O3 -o bench bench.cu
+J=$(gpurun submit -q -g 1 -t 3m -p "bench v3" -- ./bench)  # returns at once
+gpurun job $J --wait 600                                   # exits with the job's exit code
+```
+
+Add rented GPUs by listing them in the pool after your own (local GPUs first, the cloud takes the overflow):
+
+```yaml
+pool:
+  initial: [6, 7, "runpod:0", "modal:0"]
+backends:
+  runpod:
+    {provider: runpod, api_key_file: ~/.gpulake/runpod_key,
+     gpu_type: "NVIDIA H100 80GB HBM3", slots: 1, spend_limit_usd: 20}
+  modal:
+    {provider: modal, token_file: ~/.gpulake/modal, gpu_type: [L4, A10G], slots: 1}
+```
+
+## Use it with Claude Code, Codex and Harbor
+
+- **[`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md):** the guide written for models. It covers how leases
+  and jobs work, the rules, recipes, and what to do for each error.
+- **[`integrations/`](integrations/README.md):** a shared Agent Skill, `CLAUDE.md` / `AGENTS.md`
+  blocks, MCP and harness configs, an in-sandbox installer, and `launch_agent.py`, which runs Claude
+  Code or Codex in a gpulake sandbox:
+  ```bash
+  integrations/launch_agent.py --agent claude --name alice-t7 --workspace ~/work/t7 --image IMG --prompt "..."
+  ```
+- **[`integrations/harbor/`](integrations/harbor/README.md):** Harbor evaluation jobs. Set
+  `environment.import_path: gpulake_harbor:GpulakeDockerEnvironment`. Each trial then runs in a GPU-less
+  sandbox with its own gpulake identity and the harness files above. The verifier leases the task's
+  `gpus = N` for the tests. Leases, job containers and tokens are cleaned up at trial end, and per-trial
+  GPU-hours go to `gpulake_usage.json`.
+
+## Reference
+
+The details behind each part, for operators and developers.
+
+<details>
+<summary><b>Running without local GPUs (a laptop, a CPU server)</b></summary>
 
 The coordinator does not need local GPUs. On a machine without NVIDIA drivers it starts with an empty local
 inventory (`server.local_gpus: auto`, the default, logs `no local GPUs`; `false` skips NVML), and the pool is
@@ -62,7 +161,10 @@ also runs on a rented GPU, with `/tests` copied up and `/logs/verifier` (its rew
 Validated: the coordinator in a container without NVIDIA devices or NVML (Modal T4 jobs through `gpurun`),
 and real agents with `harbor_demo.py --gpu none` (experiments/timeshare/RESULTS.md, E7).
 
-### Deploy as a service (systemd user unit)
+</details>
+
+<details>
+<summary><b>Deploying as a service, and launching sandboxes</b></summary>
 
 ```bash
 cp examples/config.yaml ~/.gpulake.yaml                  # pool.initial: [4, 5]
@@ -91,27 +193,12 @@ docker run -d $(gpuctl docker-args --user alice --agent agent-17 --container age
 `--name …  --env-file ~/.gpulake/env/<user>--<agent>.env  -v …/client/gpurun:/usr/local/bin/gpurun:ro`.
 The env file sets `GPULAKE_URL` and `GPULAKE_TOKEN`. Give each sandbox its own agent name.
 Sandboxes on any user-defined bridge network can reach the host at the docker0 IP
-(`10.100.0.1` on this host). A sandbox with `--network none` cannot reach the coordinator.
+(often `172.17.0.1`; see `ip addr show docker0`). A sandbox with `--network none` cannot reach the coordinator.
 
-## Coding-agent harnesses (Claude Code, Codex)
+</details>
 
-- **[`docs/gpulake-report.pdf`](docs/gpulake-report.pdf):** the technical report: design, optimizations and
-  case studies with real agents.
-- **[`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md):** the guide written for models. It covers how leases
-  and jobs work, the rules, recipes, and what to do for each error.
-- **[`integrations/`](integrations/README.md):** a shared Agent Skill, `CLAUDE.md` / `AGENTS.md`
-  blocks, MCP and harness configs, an in-sandbox installer, and `launch_agent.py`, which runs Claude
-  Code or Codex in a gpulake sandbox:
-  ```bash
-  integrations/launch_agent.py --agent claude --name alice-t7 --workspace ~/work/t7 --image IMG --prompt "..."
-  ```
-- **[`integrations/harbor/`](integrations/harbor/README.md):** Harbor evaluation jobs. Set
-  `environment.import_path: gpulake_harbor:GpulakeDockerEnvironment`. Each trial then runs in a GPU-less
-  sandbox with its own gpulake identity and the harness files above. The verifier leases the task's
-  `gpus = N` for the tests. Leases, job containers and tokens are cleaned up at trial end, and per-trial
-  GPU-hours go to `gpulake_usage.json`.
-
-## Agent interface
+<details>
+<summary><b>Agent interface: <code>gpurun</code>, MCP tools, notices, claim deadline</b></summary>
 
 **Shell** (`client/gpurun`, Python 3.6+ standard library only):
 
@@ -211,7 +298,10 @@ lease nears expiry, `warnings` say so.
   the agent's request returns to the end of the queue. The agent gets a notice saying so.
 - A second missed claim cancels the request.
 
-## Scheduling and policy
+</details>
+
+<details>
+<summary><b>Scheduling and policy</b></summary>
 
 * **Leases:** `queued → granted → released | expired | reclaimed | revoked | cancelled`.
 * **Scheduler:** FIFO within each priority level, with EASY backfill. The head of the
@@ -296,7 +386,10 @@ lease nears expiry, `warnings` say so.
 * **Restart-safe:** leases and jobs live in SQLite. Running job containers are
   re-attached when the daemon starts again.
 
-## GPU backends: local GPUs, your other servers (SSH), RunPod, Vast.ai, Modal, Daytona
+</details>
+
+<details>
+<summary><b>GPU backends: local GPUs, your servers (SSH), RunPod, Vast.ai, Modal, Daytona</b></summary>
 
 Every pool GPU belongs to a backend, and the coordinator talks to all of them through one interface
 (`gpulake/backends.py`): an inventory of GPUs, and a runner that starts, follows, signals and stops jobs.
@@ -331,8 +424,8 @@ backends:
   # daytona: {provider: daytona, api_key_file: ~/.gpulake/daytona, gpu_type: RTX-4090, usd_per_hour: 0.6,
   #          slots: 1, image: nvidia/cuda:12.8.1-devel-ubuntu24.04}
   # sim:    {provider: docker, gpus: [3], image: my-cuda-image, slots: 1}
-  # lovelace: {provider: ssh, host: lovelace.example.edu, user: me, gpus: [4, 5, 6, 7],
-  #            keep_warm: 10m}   # image: sandbox by default; pool: "lovelace:0", ...
+  # lab:    {provider: ssh, host: gpu-server.example.edu, user: me, gpus: [4, 5, 6, 7],
+  #          keep_warm: 10m}   # image: sandbox by default; pool: "lab:0", ...
 ```
 
 **Your own GPU servers over SSH** (`provider: ssh`). For GPUs on machines other than the coordinator's host,
@@ -489,7 +582,10 @@ How a lease on remote GPUs works:
 * Each backend gets its own SSH key (`<db dir>/keys/<backend>_ed25519`, created on first start); RunPod
   receives it as `PUBLIC_KEY` (RunPod's images start sshd with it), Vast.ai attaches it to the instance.
 
-## Fault tolerance
+</details>
+
+<details>
+<summary><b>Fault tolerance</b></summary>
 
 No backend is 100% reliable: rented machines fail to start, get preempted, hang, or vanish; provider APIs
 error and rate-limit; terminate calls fail; local GPUs fall off the bus. What the coordinator does:
@@ -512,7 +608,10 @@ in 4 s, the job rerun on RunPod, the agent's one `--wait-end` call returned exit
 deleted under an interactive lease (detected in 10 s), and a Modal sandbox killed under another lease (the agent's
 next command on the same lease waited and ran on RunPod).
 
-## Admin
+</details>
+
+<details>
+<summary><b>Admin: <code>gpuctl</code></b></summary>
 
 ```bash
 gpuctl status                       # per-GPU pool/lease/busy state, open leases, running jobs
@@ -529,7 +628,10 @@ gpuctl report --since 2h [--user U] # per GPU: % held by leases / running jobs /
 every `server.sample_every` (default 5 s, kept `server.sample_keep`, default 3 d). "Held but idle" is time a
 lease kept a GPU from everyone else while none of its jobs ran.
 
-## Tests
+</details>
+
+<details>
+<summary><b>Tests and the stress test</b></summary>
 
 ```bash
 .venv/bin/pytest tests/test_core.py                         # scheduler/policy/enforcement, fake clock
@@ -539,7 +641,7 @@ GPULAKE_HARBOR_PYTHON=/path/to/harbor/.venv/bin/python [GPULAKE_HARBOR_E2E=1] \
     .venv/bin/pytest tests/test_harbor.py                   # Harbor environment (+ oracle job end to end)
 ```
 
-### Stress test against a running service
+#### Stress test against a running service
 
 ```bash
 .venv/bin/python tests/stress/stress.py -c ~/.gpulake.yaml --out /some/dir \
@@ -572,9 +674,24 @@ The run has these parts:
 CUDA context. Use it with a test instance whose `pool.respect_foreign` is false when the pool GPUs
 are busy with other people's work.
 
-## Not in v1
+</details>
+
+## Limitations
 
 * Fair-share priority (decaying recent usage) and topology-aware placement.
   GPUs are currently picked in pool order.
 * Preemption and fractional GPUs (MPS / MIG).
-* Multiple GPU hosts of our own (rented machines: see GPU backends).
+* Splitting one lease across several machines (a lease's GPUs are on one machine).
+* A job on a remote machine does not share the sandbox's network: a server it starts is reachable on that machine,
+  not on the agent's `localhost`.
+
+## Learn more
+
+- **[Technical report](docs/gpulake-report.pdf)**: the design, the optimizations, and case studies with real agents.
+- **[Blog post](https://infini-ai-lab.github.io/GPULake/)**: the story and the main results.
+- **[Agent guide](docs/AGENT_GUIDE.md)**: what the models read; leases, jobs, rules, recipes and errors.
+- **[Experiments](experiments/timeshare/RESULTS.md)**: every run behind the numbers above, with scripts.
+
+## License
+
+GPULake is released under the [MIT License](LICENSE).
