@@ -1,0 +1,3098 @@
+#!/usr/bin/env python3
+"""film: review tools and the finish gate of the native filmmaking harness (see /harness/AGENTS.md).
+
+  film probe VIDEO                         duration, size, frame rate, codecs, audio
+  film sheets VIDEO [--fps 2]              contact sheets with timecodes
+  film strip VIDEO --at T [--n 12] [--step 1] [--width 640]
+                                           consecutive frames from time T
+  film faces VIDEO [--every 0.5]           faces found, cropped at full resolution
+  film motion VIDEO                        cuts, pops, jitter, stutter, frozen stretches; jerkiness per shot
+  film joints MOTION.json [--save OUT]     pops, teleports and foot sliding in exported rig motion
+  film critic VIDEO [--focus film|faces|motion|vfx] [--brief FILE]   (vfx: explosions, fire, damage, vehicles, people in vehicles, period)
+  film critic PLATE.png --focus plate [--note T]   (a picture checked part by part against the reference photos and
+                                           cast before H3 may use it; required when the plate gate is on)
+  film critic VIDEO --focus shots          (every shot on its own against the references; major faults block the gate)
+  film critic PLAN.md --focus story          (a story editor reviews the written story plan against the brief)
+                                           independent blind review by a separate Codex session
+  film gate [--check]                      what the finish gate still needs
+  film h3 ...                              MiniMax-H3 video and FLUX images from the GPU pool (only when enabled; see the h3 skill):
+                                           ref2va, fl2va, image, cast, restyle, check, match, get, tail, join, pool
+  film refs search "QUERY" | keep FILE --as THING/NAME | sources
+                                           reference photos from the internet (Wikimedia Commons, Openverse; free
+                                           licenses, no login), recorded in /work/refs/sources.jsonl
+  film shots add|rm|list|sheet             the shot register /work/shots.json (source, file, take of every shot)
+  film identity VIDEO [--cast A B]         every large face against the cast sheets (who, how sure, strangers)
+  film speech VIDEO [--script F]           what is said (transcript) and whether each scripted line is spoken
+  film audio VIDEO                         loudness, peaks, silent gaps, waveform + spectrogram picture
+  film voice check VIDEO | fix VIDEO --out OUT | ref ID --from TAKE | refs
+                                           is each line said in its character's reference voice (bible/voices/ID.wav);
+                                           fix converts failing lines to that voice keeping their timing (GPU service)
+  long films: film show check (plan) | film assemble, seams, storyboard, redo ID --why, critic --focus seams|long (edit)
+Images go to /work/review/<video>-<hash>/ and their paths are printed: open every one."""
+import argparse, glob, hashlib, json, math, os, re, shutil, subprocess, sys, tempfile, time
+
+import numpy as np
+
+H = os.environ.get("FILM_HARNESS", "/harness")
+WORK = "/work"
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+
+def die(msg):
+    print(json.dumps({"error": msg}))
+    sys.exit(1)
+
+
+AGENT = os.environ.get("FILM_AGENT", "codex")   # codex | opencode: which CLI runs the filmmaker and the critic
+VIEWER = "the read tool" if AGENT == "opencode" else "view_image"
+
+
+def viewer(text):
+    """Tool hints and critic prompts name the agent's image viewer: view_image in Codex, read in OpenCode."""
+    return text.replace("view_image", VIEWER) if AGENT != "codex" else text
+
+
+def out(obj):
+    print(viewer(json.dumps(obj, indent=1, ensure_ascii=False)))
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def probe(path):
+    if not os.path.exists(path):
+        die(f"{path} not found")
+    p = subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+                       capture_output=True, text=True)
+    if p.returncode:
+        die(f"ffprobe failed: {p.stderr[-300:]}")
+    d = json.loads(p.stdout)
+    v = next((s for s in d["streams"] if s["codec_type"] == "video"), None)
+    a = next((s for s in d["streams"] if s["codec_type"] == "audio"), None)
+    if v is None:
+        die(f"{path} has no video stream")
+    num, den = (v.get("r_frame_rate") or "0/1").split("/")
+    fps = float(num) / float(den or 1)
+    dur = float(d["format"].get("duration") or v.get("duration") or 0)
+    return {"path": path, "duration": round(dur, 3), "width": v["width"], "height": v["height"], "fps": round(fps, 3),
+            "frames": int(v.get("nb_frames") or round(dur * fps)), "video_codec": v.get("codec_name"),
+            "pix_fmt": v.get("pix_fmt"), "audio": None if a is None else
+            {"codec": a.get("codec_name"), "channels": a.get("channels"), "rate": a.get("sample_rate"),
+             "duration": round(float(a.get("duration") or 0), 3)}}
+
+
+def review_dir(video):
+    d = os.path.join(WORK, "review", f"{os.path.splitext(os.path.basename(video))[0]}-{sha(video)[:8]}")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def frames(video, fps=None, size=None, start=None, n=None, gray=False):
+    """Decoded frames as numpy arrays (H, W, 3) uint8 (or (H, W) if gray), via ffmpeg."""
+    info = probe(video)
+    w, h = size or (info["width"], info["height"])
+    vf = []
+    if fps:
+        vf.append(f"fps={fps}")
+    if size:
+        vf.append(f"scale={w}:{h}")
+    cmd = ["ffmpeg", "-v", "error"]
+    if start is not None:
+        cmd += ["-ss", f"{start:.4f}"]
+    cmd += ["-i", video]
+    if n is not None:
+        cmd += ["-frames:v", str(n)]
+    if vf:
+        cmd += ["-vf", ",".join(vf)]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "gray" if gray else "rgb24", "-"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    c = 1 if gray else 3
+    sz = w * h * c
+    while True:
+        b = p.stdout.read(sz)
+        if len(b) < sz:
+            break
+        yield np.frombuffer(b, np.uint8).reshape((h, w) if gray else (h, w, 3))
+    p.wait()
+
+
+def label(img, text):
+    from PIL import Image, ImageDraw, ImageFont
+    im = Image.fromarray(img) if not hasattr(img, "save") else img
+    d = ImageDraw.Draw(im)
+    f = ImageFont.truetype(FONT, max(12, im.size[1] // 18))
+    tw = d.textlength(text, font=f)
+    d.rectangle([0, 0, tw + 8, f.size + 6], fill=(0, 0, 0))
+    d.text((4, 2), text, font=f, fill=(255, 230, 120))
+    return im
+
+
+def tile(images, cols, path, gap=4):
+    from PIL import Image
+    w, h = images[0].size
+    rows = (len(images) + cols - 1) // cols
+    g = Image.new("RGB", (cols * (w + gap) - gap, rows * (h + gap) - gap), (12, 12, 12))
+    for i, im in enumerate(images):
+        g.paste(im, ((i % cols) * (w + gap), (i // cols) * (h + gap)))
+    g.save(path, quality=88)
+    return path
+
+
+def tc(t):
+    return f"{int(t // 60)}:{t % 60:05.2f}"
+
+
+# ---------------------------------------------------------------- sheets, strips, faces
+def cmd_sheets(a):
+    d = review_dir(a.video)
+    for f in glob.glob(os.path.join(d, "sheet_*.jpg")):
+        os.remove(f)
+    ims = [label(fr, tc(i / a.fps)) for i, fr in enumerate(frames(a.video, fps=a.fps, size=(480, 270)))]
+    paths = [tile(ims[s:s + 12], 4, os.path.join(d, f"sheet_{s // 12 + 1:02d}.jpg")) for s in range(0, len(ims), 12)]
+    out({"video": a.video, "frames_shown": len(ims), "every_s": round(1 / a.fps, 3), "sheets": paths,
+         "next": "open every sheet with view_image"})
+    return paths
+
+
+def cmd_strip(a):
+    info = probe(a.video)
+    d = review_dir(a.video)
+    fps = info["fps"]
+    f0 = int(round(a.at * fps))
+    w = a.width
+    h = int(round(w * info["height"] / info["width"] / 2) * 2)
+    ims = []
+    for i, fr in enumerate(frames(a.video, size=(w, h), start=f0 / fps, n=a.n * a.step)):
+        if i % a.step == 0:
+            ims.append(label(fr, f"f{f0 + i} {tc((f0 + i) / fps)}"))
+    if not ims:
+        die(f"no frames at {a.at} s")
+    path = tile(ims, 4, os.path.join(d, f"strip_f{f0:04d}_n{len(ims)}_s{a.step}.jpg"))
+    out({"video": a.video, "from_frame": f0, "frames": len(ims), "step": a.step, "strip": path,
+         "next": "open it with view_image"})
+    return path
+
+
+def face_detector(w, h):
+    import cv2
+    m = os.path.join(H, "models", "face_detection_yunet_2023mar.onnx")
+    det = cv2.FaceDetectorYN.create(m, "", (w, h), 0.75, 0.3, 50)
+    return det
+
+
+def cmd_faces(a, quiet=False):
+    import cv2
+    from PIL import Image
+    info = probe(a.video)
+    d = review_dir(a.video)
+    for f in glob.glob(os.path.join(d, "faces_*.jpg")):
+        os.remove(f)
+    W, Hh = info["width"], info["height"]
+    det = face_detector(W, Hh)
+    crops, rows = [], []
+    for i, fr in enumerate(frames(a.video, fps=1 / a.every)):
+        t = i * a.every
+        _, faces = det.detect(cv2.cvtColor(fr, cv2.COLOR_RGB2BGR))
+        found = []
+        for fc in (faces if faces is not None else []):
+            x, y, w, h = [float(v) for v in fc[:4]]
+            if w < 28:
+                continue
+            cx, cy, s = x + w / 2, y + h / 2, max(w, h) * 1.7
+            x0, y0 = int(max(0, cx - s / 2)), int(max(0, cy - s / 2))
+            x1, y1 = int(min(W, cx + s / 2)), int(min(Hh, cy + s / 2))
+            im = Image.fromarray(fr[y0:y1, x0:x1]).resize((320, 320), Image.LANCZOS)
+            crops.append(label(im, f"{tc(t)} {int(w)}px"))
+            found.append({"x": int(x), "y": int(y), "w": int(w), "h": int(h), "score": round(float(fc[-1]), 2)})
+        rows.append({"t": round(t, 2), "faces": found})
+    paths = [tile(crops[s:s + 20], 5, os.path.join(d, f"faces_{s // 20 + 1:02d}.jpg")) for s in range(0, len(crops), 20)]
+    res = {"video": a.video, "samples": len(rows), "face_crops": len(crops),
+           "largest_face_px": max([f["w"] for r in rows for f in r["faces"]] or [0]), "sheets": paths,
+           "times_without_faces": [r["t"] for r in rows if not r["faces"]],
+           "note": "crops are 1.7x the detected face box, from the full-resolution frame, resized to 320 px",
+           "next": "open every sheet with view_image" if paths else "no faces detected: check framing or the faces"}
+    if not quiet:
+        out(res)
+    return res
+
+
+# ---------------------------------------------------------------- motion of the picture
+def analyse_motion(video):
+    import cv2
+    info = probe(video)
+    fps = info["fps"]
+    W, Hh = 480, int(round(480 * info["height"] / info["width"] / 2) * 2)
+    prev, prev_hist, prev_flow = None, None, None
+    mean_mag, p95, vec, diff, cut, acc_f = [], [], [], [], [], []
+    for fr in frames(video, size=(W, Hh)):
+        g = cv2.cvtColor(fr, cv2.COLOR_RGB2GRAY)
+        hsv = cv2.cvtColor(fr, cv2.COLOR_RGB2HSV)
+        hist = cv2.calcHist([hsv], [0, 1], None, [32, 32], [0, 180, 0, 256])
+        cv2.normalize(hist, hist)
+        if prev is None:
+            mean_mag.append(0.0); p95.append(0.0); vec.append((0.0, 0.0)); diff.append(0.0); cut.append(False); acc_f.append(0.0)
+        else:
+            corr = cv2.compareHist(prev_hist, hist, cv2.HISTCMP_CORREL)
+            dd = float(np.mean(cv2.absdiff(g, prev)))
+            is_cut = corr < 0.55 or dd > 40
+            flow = cv2.calcOpticalFlowFarneback(prev, g, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+            mag = np.linalg.norm(flow, axis=2)
+            mean_mag.append(float(mag.mean())); p95.append(float(np.percentile(mag, 95)))
+            vec.append((float(flow[..., 0].mean()), float(flow[..., 1].mean()))); diff.append(dd); cut.append(is_cut)
+            # change of the whole motion field from one frame to the next (stepped, stuttering or jittery motion)
+            acc_f.append(float(np.linalg.norm(flow - prev_flow, axis=2).mean()) if prev_flow is not None and not is_cut else 0.0)
+            prev_flow = flow
+        prev, prev_hist = g, hist
+    n = len(mean_mag)
+    m = np.array(mean_mag); q = np.array(p95); v = np.array(vec); df = np.array(diff); c = np.array(cut)
+    flags = []
+    shots, s0 = [], 0
+    for i in range(1, n):
+        if c[i]:
+            shots.append([s0, i - 1]); s0 = i
+    shots.append([s0, n - 1])
+    for i in range(2, n - 1):
+        if c[i] or c[i - 1] or c[i + 1]:
+            continue
+        lo, hi = max(1, i - 12), min(n, i + 13)
+        win = [m[k] for k in range(lo, hi) if k != i and not c[k]]
+        med = float(np.median(win)) if win else 0.0
+        if m[i] > max(3.5 * med, med + 2.5) and m[i - 1] < m[i] * 0.6 and m[i + 1] < m[i] * 0.6:
+            flags.append({"frame": i, "t": round(i / fps, 3), "kind": "pop",
+                          "detail": f"motion {m[i]:.2f}px vs {med:.2f}px around it: a one-frame jump"})
+        acc = v[i] - v[i - 1]
+        nxt = v[i + 1] - v[i]
+        if np.linalg.norm(acc) > 1.0 and np.linalg.norm(nxt) > 1.0 and float(np.dot(acc, nxt)) < -0.8 * np.linalg.norm(acc) * np.linalg.norm(nxt):
+            flags.append({"frame": i, "t": round(i / fps, 3), "kind": "jitter",
+                          "detail": f"image motion reverses frame to frame ({np.linalg.norm(acc):.1f}px then {np.linalg.norm(nxt):.1f}px)"})
+        if df[i] < 0.02 and m[i] < 0.01:
+            flags.append({"frame": i, "t": round(i / fps, 3), "kind": "repeat", "detail": "identical to the previous frame (stutter)"})
+    run = 0
+    for i in range(1, n + 1):
+        still = i < n and not c[i] and q[i] < 0.15
+        if still:
+            run += 1
+        else:
+            if run >= int(0.75 * fps):
+                flags.append({"frame": i - run, "t": round((i - run) / fps, 3), "kind": "frozen",
+                              "detail": f"{run / fps:.2f} s with almost no motion anywhere in the picture"})
+            run = 0
+    flags.sort(key=lambda x: x["frame"])
+    shot_rows = []
+    for a0, b0 in shots:
+        mm = m[a0 + 1:b0 + 1]
+        af = np.array(acc_f[a0 + 2:b0 + 1])
+        jerk = round(float(af.mean() / (np.mean(mm) + 0.5)), 3) if len(af) >= 3 else None
+        shot_rows.append({"from": int(a0), "to": int(b0), "t": round(a0 / fps, 2), "seconds": round((b0 - a0 + 1) / fps, 2),
+                          "mean_motion_px": round(float(mm.mean()), 2) if len(mm) else 0.0, "jerkiness": jerk})
+    energy = [(float(np.mean(m[i:i + 12])), i) for i in range(1, max(2, n - 12), 6)]
+    energy.sort(reverse=True)
+    return {"video": video, "frames": n, "fps": fps, "shots": shot_rows,
+            "jerkiness_note": "per shot: how much the motion field changes from one frame to the next, relative to how much "
+                              "moves; compare shots of similar action: an outlier has stepped, stuttering or jittery motion",
+            "mean_motion_px": round(float(m[1:].mean()) if n > 1 else 0.0, 3), "flags": flags,
+            "busiest_moments": sorted({round(i / fps, 2) for _, i in energy[:6]}),
+            "per_frame": {"mean_px": [round(x, 3) for x in m], "cut": [bool(x) for x in c]}}
+
+
+def cmd_motion(a):
+    res = analyse_motion(a.video)
+    d = review_dir(a.video)
+    p = os.path.join(d, "motion.json")
+    json.dump(res, open(p, "w"))
+    kinds = {}
+    for f in res["flags"]:
+        kinds[f["kind"]] = kinds.get(f["kind"], 0) + 1
+    out({"video": a.video, "frames": res["frames"], "shots": res["shots"], "mean_motion_px": res["mean_motion_px"],
+         "flag_counts": kinds, "flags": res["flags"][:60], "busiest_moments": res["busiest_moments"], "saved": p,
+         "next": "look at every flag with film strip VIDEO --at T (a hit or a cut may be intended; a pop or jitter is not)"})
+
+
+# ---------------------------------------------------------------- motion of the rig
+def cmd_joints(a):
+    d = json.load(open(a.motion))
+    fps = float(d.get("fps") or 24)
+    start = int(d.get("start") or 0)
+    tracks = d["tracks"]
+    kinds = d.get("kinds", {})
+    pops, teleports, slides = [], [], []
+    for name, pts in tracks.items():
+        P = np.array(pts, float)
+        if len(P) < 4 or "cam" in name.lower():
+            continue
+        dp = np.linalg.norm(np.diff(P, axis=0), axis=1)
+        for i in np.where(dp > 0.3)[0]:
+            teleports.append({"track": name, "frame": start + int(i) + 1, "jump_m": round(float(dp[i]), 3)})
+        A = np.linalg.norm(np.diff(P, 2, axis=0), axis=1) * fps * fps
+        for i in range(len(A)):
+            lo, hi = max(0, i - 12), min(len(A), i + 13)
+            med = float(np.median(A[lo:hi]))
+            if A[i] > 30 and A[i] > 6 * max(med, 1.0):
+                pops.append({"track": name, "frame": start + i + 1, "accel": round(float(A[i]), 1), "around": round(med, 1)})
+        if kinds.get(name, "bone") == "bone" and re.search(r"foot|toe|heel|ball", name, re.I):
+            z = P[:, 2]
+            hv = np.linalg.norm(np.diff(P[:, :2], axis=0), axis=1) * fps
+            vz = np.abs(np.diff(z)) * fps
+            span = None
+            for i in range(len(hv)):
+                lo, hi = max(0, i - int(fps)), min(len(z), i + int(fps) + 1)
+                planted = z[i] <= z[lo:hi].min() + 0.02 and vz[i] < 0.1
+                sliding = planted and hv[i] > 0.08
+                if sliding:
+                    span = span or {"track": name, "from": start + i, "to": start + i, "max_speed": 0.0, "dist": 0.0}
+                    span["to"] = start + i + 1
+                    span["max_speed"] = round(max(span["max_speed"], float(hv[i])), 3)
+                    span["dist"] = round(span["dist"] + float(hv[i]) / fps, 3)
+                elif span:
+                    if span["to"] - span["from"] >= 2:
+                        slides.append(span)
+                    span = None
+            if span and span["to"] - span["from"] >= 2:
+                slides.append(span)
+
+    def by_frame(items, key="frame"):
+        g = {}
+        for x in items:
+            g.setdefault(x[key], []).append(x)
+        return [{"frame": f, "tracks": sorted({x["track"] for x in v})[:6], "n": len(v),
+                 "max": max(x.get("accel", x.get("jump_m", 0)) for x in v)} for f, v in sorted(g.items())]
+
+    res = {"motion": a.motion, "fps": fps, "frames": f"{start}-{d.get('end')}", "tracks": len(tracks),
+           "pops": by_frame(pops)[:60], "teleports": by_frame(teleports)[:40], "foot_slides": slides[:40],
+           "summary": {"pop_frames": len({x['frame'] for x in pops}), "teleport_frames": len({x['frame'] for x in teleports}),
+                       "foot_slide_spans": len(slides)},
+           "note": "pop: acceleration > 30 m/s^2 and 6x its surroundings; teleport: > 0.3 m in one frame; foot slide: "
+                   "a foot within 2 cm of its lowest point (planted) moving > 8 cm/s sideways for 2+ frames"}
+    if a.save:
+        os.makedirs(os.path.dirname(os.path.abspath(a.save)), exist_ok=True)
+        json.dump({**res, "saved_t": time.time()}, open(a.save, "w"), indent=1)
+        res["saved"] = a.save
+    out(res)
+
+
+# ---------------------------------------------------------------- the independent critic
+CRITIC = """You are an independent film critic and animation supervisor. A filmmaker (another AI) made the short film
+below entirely with code (3D rendering), and you work for the audience, not for the filmmaker. You see only the story
+and frames drawn from the film. Judge only what is on screen; missing a real problem is worse than reporting a doubtful
+one.
+
+## The brief the film was made from
+{story}
+(The brief gives a premise; the filmmaker wrote the plot. Judge the story that is on screen.)
+
+## The film
+{duration:.2f} s, {width}x{height}, {fps:g} fps, {nshots} shots (cuts at {cuts}).
+
+Use your image viewer (view_image) to open EVERY file listed here (this is checked):
+{listing}
+
+- sheet_*.jpg: the whole film at {sheet_fps:g} frames per second, time-coded.
+- faces_*.jpg: every face found every half second, cropped from the full-resolution frame.
+- strip_*.jpg: consecutive frames at full frame rate, at the busiest moments and at moments an automatic analysis
+  flagged (pops, jitter, frozen stretches). Use them to judge motion: arcs, weight, contacts, feet, hands, smoothness.
+- still_*.jpg: the middle frame of the longest shots at full resolution (up to 1600 px wide). Use them for detail:
+  objects, materials, faces in wides.
+Automatic motion flags (for reference; judge them yourself): {flags}
+
+Then score each from 1 to 10 (10 = indistinguishable from a well-shot live-action film; 7 = good, small flaws a
+viewer would notice; 5 = clearly flawed; 3 = broken in places):
+- motion: smooth, physical, weighted movement; feet planted; hands holding things; no pops, jitter or merging bodies
+- faces: faces read as real people (skin, eyes, hair, expression), consistent across shots
+- readability: every action and beat is clear (who does what to whom, cause before effect)
+- story: is it a story worth watching, and does it make sense on screen? the brief's premise at its heart, a hook,
+  rising tension, a turn and a payoff, cause before effect, people acting plausibly, {words} within the
+  brief; an uneventful, confusing, strange or contrived film scores low
+- space: the world is solid: walls, stairs and props keep their shape and scale (no warping, breathing or bending
+  lines, no sliding backgrounds, no scale jumps), bodies, limbs and props never stretch or morph, and every person and
+  object rests on what supports it (no floating feet, bodies or props), unless the film clearly intends it
+- look: lighting, lenses, composition, continuity, rendering quality
+- photoreal: could these frames pass for live-action footage shot on a cinema camera? (physically believable light,
+  real-world materials and wear, lens behaviour, grain, no CG tells such as plastic skin, too-clean surfaces, flat
+  light or floating contacts)
+- objects: real things look like the real thing. Every vehicle, weapon, machine, building, tool or prop that stands for
+  a real kind (one the brief names, or one you recognise on screen) must match that exact kind as an expert or
+  enthusiast knows it: silhouette, proportions, the number and layout of its parts (road wheels, hatches, doors,
+  windows), size against people and against the other things, materials, period, and how it moves, works and breaks.
+  Use what you know about the real thing; a generic, toy-like, box-built or wrongly sized version scores low, and so
+  does one you cannot identify. 8 = an enthusiast would accept it. null only if the film shows no real-world kind.
+- scale: size ratios are right, above all where people and things share a frame. A person is 1.6-1.9 m tall, a head
+  about 0.23 m, shoulders about 0.45 m; use what you know of each thing's real height, length and its door, hatch,
+  window, seat and wheel sizes, and compare: a person's head and shoulders against the hatch or window they are in, a
+  person against the vehicle, doorway or building beside them, hands against what they hold, and things against each
+  other (a tank against a truck, a street against a house). Also: does a person or thing keep the same size from shot
+  to shot? A doll in a full-size vehicle, a giant in a toy one, a shrinking hatch all score low. 8 = an attentive viewer
+  would never notice a wrong size. null only if no person or real-world thing of known size appears.
+- overall: for a viewer
+
+Your FINAL message must end with exactly one JSON object (no code fence):
+{{"scores": {{"motion": n, "faces": n, "readability": n, "story": n, "look": n, "photoreal": n, "space": n,
+  "objects": n | null, "scale": n | null, "overall": n}},
+ "objects": [{{"thing": "<what it should be, e.g. T-34/85 tank>", "at": "0:03", "match": n,
+              "off": "<what differs from the real one, with numbers where you can (part counts, sizes)>"}}],
+ "scale": [{{"at": "0:05", "pair": "<person vs. thing, or thing vs. thing>", "expected": "<real ratio, e.g. head 0.23 m
+            vs. hatch 0.65 m: hatch about 2.8 heads wide>", "seen": "<what the frame shows>", "ok": "yes" | "no"}}],
+ "beats": [{{"beat": "<each story beat you saw, in order>", "clear": "yes" | "partly" | "no", "at": "0:05"}}],
+ "problems": [{{"t": "0:07", "severity": "major" | "minor", "area": "motion" | "faces" | "readability" | "story" | "look" |
+               "photoreal" | "space" | "objects" | "scale", "what": "...", "fix": "..."}}],
+ "best": "...", "verdict": "<the three changes that would most improve the film>"}}
+"""
+
+
+CRITIC_VFX = """You are an independent visual-effects supervisor on a live-action war feature. A filmmaker (another
+AI) made the short film below with code and generative tools, and you decide whether its effects shots would pass in a
+cinema. You work for the audience, not for the filmmaker. Judge against real footage of practical effects and real
+vehicles (war films shot with full-scale pyrotechnics, archive footage), never against games or animation. Missing a
+real problem is worse than reporting a doubtful one.
+
+## The brief the film was made from
+{story}
+
+## The film
+{video}: {duration:.2f} s, {width}x{height}, {fps:g} fps, {nshots} shots (cuts at {cuts}).
+
+Use your image viewer (view_image) to open EVERY file listed here (this is checked):
+{listing}
+
+- sheet_*.jpg: the whole film at {sheet_fps:g} frames per second, time-coded, for context.
+- still_*.jpg: full-resolution frames at the brightest flashes and fires, the biggest changes, and every moment where a
+  small figure shares the frame with a vehicle or a large set. Look at them closely, at 100 %.
+- strip_*.jpg: 12 consecutive frames at full frame rate around each effects moment: judge how the effect evolves.
+You may extract more frames yourself (ffmpeg -ss SECONDS -i {video} -frames:v 1 /tmp/x.jpg, then view_image) when
+something needs a closer look.
+
+Check, for every effect and every vehicle:
+- explosions and impacts: a real blast is a very short flash (2-4 frames), then a fast-expanding, self-shadowing mass of
+  fire that turns to dark smoke within a second, with dust, debris thrown on ballistic arcs, light thrown on the
+  surroundings and the camera, and a scale that matches the charge. Tells: glowing blobs or sprites, soft featureless
+  fire, a flat orange cloud pasted over the plate, smoke that does not occlude or self-shadow, no light on nearby
+  surfaces, debris that floats, slows or tumbles like paper, effects that do not interact with the ground or snow.
+- fire and smoke: real flames flicker fast with structure and transparency; smoke has volume, density gradients and
+  wind; fires light their surroundings.
+- damage and destruction: is it what that weapon really does to that target? (an armour-piercing hit: a small entry
+  hole, spall, an internal fire or ammunition cook-off with flame jetting from hatches, blackened paint; a turret blown
+  off is a solid multi-ton block that flies, lands and stays as heavy steel.) Tells: armour that bends or crumples like
+  cardboard or foil, panels that peel like paper, parts that change shape, a damaged object that no longer matches the
+  intact one, damage that appears without a cause.
+- vehicles: recognisable as the real types the story names (silhouette, proportions, wheels and tracks, guns), at real
+  scale against people and buildings, heavy (suspension, tracks and wheels that grip, dust and snow kicked up), not
+  toy-like, box-like or simplified.
+- people in and on vehicles and sets (integration): real sizes, e.g. a man is 1.7-1.8 m, a tank commander's hatch is
+  about 0.6-0.7 m across, a tank is 2.5-3 m tall, a bus window is about 1 m wide; a person standing in a hatch shows
+  the chest and arms above the rim, braced on it, at the scale of the turret; same light, shadows, perspective, focus,
+  grain and colour as the vehicle; correct occlusion by rims, windows and frames; contact (sitting, leaning, gripping)
+  with no gap or intersection. Tells: a head too big or too small for the vehicle, a body that sits in the hatch like a
+  manhole, a person who looks pasted on, mismatched light or sharpness, people behind glass without reflections.
+- water and liquids: splashes, shell bursts in water, waves, wakes, rain, spray. A shell or bomb in water throws up a
+  sudden, ragged, asymmetric column of dirty white water (dark at the base where silt is lifted), whose top tears into
+  droplets and mist; it falls back under gravity as heavy curtains and a rain of drops, leaving a spreading ring of foam
+  and waves that reach the banks. Scale reads from droplet size, fall speed and how slowly the column rises and falls.
+  Tells: a smooth fountain or geyser, a symmetric mushroom, a solid white trunk, a painted flat foam ring, water that
+  rises like smoke or never falls, missing waves and reflections, things in the water that the shot did not have.
+- period: costume, equipment and props of the story's period and side (no modern headphones, radios, cars, fabrics).
+
+Score each from 1 to 10 (10 = indistinguishable from real footage; 8 = a VFX supervisor would pass it, flaws only an
+expert sees on a still; 6 = clearly visual effects to an ordinary viewer; 4 = cheap or broken; 2 = unusable). Use
+null only when the film has nothing of that kind at all:
+- explosions: blasts, muzzle flashes, shell impacts
+- fire_smoke: sustained fires and smoke
+- water: splashes, water columns, waves, spray and other liquids
+- damage: destruction of vehicles, buildings and props
+- vehicles: every vehicle on screen
+- integration: people with vehicles, sets and effects
+- period: costume, equipment and props
+- overall: would these effects pass in a cinema?
+
+Your FINAL message must end with exactly one JSON object (no code fence):
+{{"scores": {{"explosions": n, "fire_smoke": n, "water": n, "damage": n, "vehicles": n, "integration": n, "period": n,
+  "overall": n}},
+ "problems": [{{"t": "0:07", "severity": "major" | "minor", "area": "explosions" | "fire_smoke" | "water" | "damage" | "vehicles" |
+               "integration" | "period", "what": "...", "fix": "..."}}],
+ "best": "...", "verdict": "<the three changes that would most improve the effects>"}}
+"""
+
+
+def _vfx_moments(video, info, k=4):
+    """times of the strongest effects: fire-coloured area, sudden flashes and the largest frame changes"""
+    fire, lum = [], []
+    for fr in frames(video, size=(192, 108)):
+        f = fr.astype(np.int16)
+        r, g, b = f[..., 0], f[..., 1], f[..., 2]
+        fire.append(float(((r > 180) & (r - b > 90) & (g > 60)).mean()))
+        lum.append(float(f.mean()))
+    fire, lum = np.array(fire), np.array(lum)
+    jump = np.maximum(0, np.diff(lum, prepend=lum[:1]))
+    score = fire / (fire.max() + 1e-6) + jump / (jump.max() + 1e-6)
+    picks = []
+    for i in np.argsort(-score):
+        if len(picks) >= k or score[i] <= 0.05:
+            break
+        if all(abs(i - j) > info["fps"] * 0.8 for j in picks):
+            picks.append(int(i))
+    return [i / info["fps"] for i in sorted(picks)], fire, jump
+
+
+
+def critic_home():
+    main = os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))
+    ch = os.path.join(WORK, ".film", "critic-home")
+    os.makedirs(ch, exist_ok=True)
+    src = os.path.join(main, "auth.json")
+    dst = os.path.join(ch, "auth.json")
+    try:
+        if not os.path.exists(dst) or json.load(open(src)).get("last_refresh", "") >= json.load(open(dst)).get("last_refresh", ""):
+            shutil.copy(src, dst); os.chmod(dst, 0o600)
+    except Exception:
+        shutil.copy(src, dst); os.chmod(dst, 0o600)
+    open(os.path.join(ch, "config.toml"), "w").write(
+        f'model = "{os.environ.get("FILM_CRITIC_MODEL", "gpt-6.3-astra")}"\n'
+        f'model_reasoning_effort = "{os.environ.get("FILM_CRITIC_EFFORT", "high")}"\n'
+        'web_search = "disabled"\ncheck_for_update_on_startup = false\n\n[features]\nimage_generation = false\n')
+    return main, ch
+
+
+def sync_auth_back(main, ch):
+    try:
+        a, b = json.load(open(os.path.join(ch, "auth.json"))), json.load(open(os.path.join(main, "auth.json")))
+        if a.get("last_refresh", "") > b.get("last_refresh", ""):
+            shutil.copy(os.path.join(ch, "auth.json"), os.path.join(main, "auth.json"))
+    except Exception:
+        pass
+
+
+def last_json(text, key):
+    for s in [m.start() for m in re.finditer(r"\{", text)]:
+        depth = 0
+        for j in range(s, len(text)):
+            depth += text[j] == "{"
+            depth -= text[j] == "}"
+            if depth == 0:
+                try:
+                    obj = json.loads(text[s:j + 1])
+                except Exception:
+                    break
+                if isinstance(obj, dict) and key in obj:
+                    return obj
+                break
+    return None
+
+
+CRITIC_STORY = """You are an independent story editor for short action films. A filmmaker (another AI) will make a
+{seconds:g}-second live-action-style film {dialogue} from the brief below, and wrote the story plan below. You
+work for the audience, not for the filmmaker. Judge the story as a viewer will experience it on screen: anything a
+viewer cannot see or hear in the film does not exist, however well the plan explains it. Missing a real problem is
+worse than reporting a doubtful one.
+
+## The brief
+{brief}
+
+## The filmmaker's story plan
+{plan}
+
+Score each from 1 to 10 (10 = a story an audience would remember and retell; 8 = clear and gripping, weaknesses only
+an editor would notice; 6 = followable but flat, contrived or odd in places; 4 = confusing or strange; 2 = no story):
+- premise: the brief's premise is the heart of the film (its conflict and stakes drive every beat), with the brief's
+  characters, world and limits
+- clarity: from pictures and sound alone a viewer knows who wants what, what is at stake, where everyone is, and why
+  each thing happens; cause before effect; nothing a viewer would find puzzling, random or silly
+- logic: people act plausibly for who they are in a real war (soldiers, tactics, weapons, vehicles, the physical
+  world); no convenient coincidences, no gimmicks that only work because the plot needs them
+- excitement: a hook in the first seconds, real stakes, tension that rises, a turn the audience does not expect but
+  accepts at once, and a payoff that lands before the end card
+- feasibility: it fits {seconds:g} s at a readable pace and can be shot convincingly (photoreal people, solid physical
+  space, few complex body contacts); an ambitious beat that cannot be made to look real scores low
+{extra_keys}- overall: would an audience find this story clear and exciting?
+
+Your FINAL message must end with exactly one JSON object (no code fence):
+{{"scores": {{"premise": n, "clarity": n, "logic": n, "excitement": n, "feasibility": n,{extra_json} "overall": n}},
+ "logline": "<the story in one sentence, as a viewer would retell it>",
+ "problems": [{{"beat": "...", "severity": "major" | "minor",
+               "area": "premise" | "clarity" | "logic" | "excitement" | "feasibility", "what": "...", "fix": "..."}}],
+ "best": "...", "verdict": "<the three changes that would most improve the story>"}}
+"""
+
+
+CRITIC_FACES = """You are an independent casting director and visual-effects supervisor judging digital humans made
+with code (3D rendering) by another AI. You work for the audience, not for the maker. You see only the description of
+the person and images drawn from a test reel. Missing a real problem is worse than reporting a doubtful one.
+
+## Who this should be
+{story}
+
+## The reel
+{duration:.2f} s, {width}x{height}, {fps:g} fps.
+
+Use your image viewer (view_image) to open EVERY file listed here (this is checked):
+{listing}
+
+- sheet_*.jpg: the whole reel at {sheet_fps:g} frames per second, time-coded.
+- faces_*.jpg: every face found every quarter second, cropped from the full-resolution frame (read them in order to
+  judge blinks, eye movement, breathing and expression changes).
+- still_*.jpg: the largest faces at full resolution.
+
+Score each from 1 to 10 (10 = indistinguishable from a real person filmed with a cinema camera; 8 = convincing, flaws
+only an expert would notice; 6 = clearly computer-made but good; 4 = a game character or a doll; 2 = broken):
+- faces: the face as a real human face (shape, proportions, asymmetry, skin with pores and colour variation, eyes
+  with depth, wetness and catchlights, lids, lashes, brows, teeth and lips)
+- hair: hair as many real strands (hairline, flyaways, braid, shading), not a shell
+- body: anatomy and proportions of head, neck, shoulders, hands and body; clothing that fits and folds like cloth
+- life: the person is alive (blinks, saccades, breath, small expression changes), nothing frozen or puppet-like
+- consistency: the same person in every view and light, and the person described
+- photoreal: could this reel pass for footage of a real actor shot on a cinema camera? (physically believable light,
+  skin, eyes, hair and costume materials, lens behaviour and grain; no CG tells such as waxy or plastic skin, dead
+  eyes, shell hair, too-clean cloth or flat light)
+- overall: would a viewer accept this person as a real actor?
+
+Your FINAL message must end with exactly one JSON object (no code fence):
+{{"scores": {{"faces": n, "hair": n, "body": n, "life": n, "consistency": n, "photoreal": n, "overall": n}},
+ "problems": [{{"t": "0:03", "severity": "major" | "minor", "area": "faces" | "hair" | "body" | "life" | "consistency" |
+               "photoreal",
+               "what": "...", "fix": "..."}}],
+ "best": "...", "verdict": "<the three changes that would most improve realism>"}}
+"""
+
+CRITIC_MOTION = """You are an independent animation supervisor judging body motion made with code (3D animation) by
+another AI. You work for the audience, not for the maker. You see only the description of the action and frames drawn
+from the video. Missing a real problem is worse than reporting a doubtful one.
+
+## The action
+{story}
+
+## The video
+{duration:.2f} s, {width}x{height}, {fps:g} fps, {nshots} shots (cuts at {cuts}).
+
+Use your image viewer (view_image) to open EVERY file listed here (this is checked):
+{listing}
+
+- strip_*.jpg: 16 consecutive frames at full frame rate (read left to right, top to bottom; each is labelled with its
+  frame number), covering the moments with the most motion and every moment an automatic analysis flagged. Judge
+  motion here: compare each frame with the next.
+- sheet_*.jpg: the whole video at {sheet_fps:g} frames per second, for context.
+Automatic analysis (for reference; judge it yourself): flags {flags}; per-shot jerkiness {jerk}
+
+Score each from 1 to 10 (10 = indistinguishable from real performers captured on camera; 8 = smooth and physical,
+flaws only an expert would notice; 6 = noticeably animated or stiff; 4 = jerky or broken; 2 = unusable):
+- motion: smoothness (continuous arcs, ease in and out, no pops, jitter, stutter, snapping poses or frozen stretches)
+- weight: mass and momentum, balance over the feet, gravity in falls, impacts that transfer force
+- contacts: feet planted without sliding or floating, hands that hold and never pass through things, bodies that
+  touch without merging, the set and props holding their shape (no warping, stretching or morphing)
+- timing: anticipation, follow-through, overlapping action (head, torso, limbs, cloth, hair settle at different times)
+- readability: every action is clear (who does what, cause before effect)
+- overall: would a viewer accept this as real people moving?
+
+Your FINAL message must end with exactly one JSON object (no code fence):
+{{"scores": {{"motion": n, "weight": n, "contacts": n, "timing": n, "readability": n, "overall": n}},
+ "problems": [{{"t": "0:07", "frames": "f168-f172", "severity": "major" | "minor",
+               "area": "motion" | "weight" | "contacts" | "timing" | "readability", "what": "...", "fix": "..."}}],
+ "best": "...", "verdict": "<the three changes that would most improve the motion>"}}
+"""
+
+
+def _sheets_into(video, mat, sheet_fps, limit=None):
+    ims = [label(fr, tc(i / sheet_fps)) for i, fr in enumerate(frames(video, fps=sheet_fps, size=(480, 270)))]
+    paths = []
+    for s_ in range(0, len(ims), 12):
+        if limit and len(paths) >= limit:
+            break
+        paths.append(tile(ims[s_:s_ + 12], 4, os.path.join(mat, f"sheet_{s_ // 12 + 1:02d}.jpg")))
+    return paths
+
+
+def _strip_into(video, info, mat, f0, n, width, cols, tag):
+    h = int(round(width * info["height"] / info["width"] / 2) * 2)
+    st = [label(fr, f"f{f0 + i} {tc((f0 + i) / info['fps'])}")
+          for i, fr in enumerate(frames(video, size=(width, h), start=f0 / info["fps"], n=n))]
+    return tile(st, cols, os.path.join(mat, f"strip_{tag}_f{f0:04d}.jpg")) if st else None
+
+
+def _run_critic_opencode(prompt, files, mat):
+    """The blind critic as a fresh OpenCode session (same model as the filmmaker unless FILM_CRITIC_MODEL says
+    otherwise), in its own data dir so the filmmaker's sessions are never visible to it. Checks that it opened every
+    file with the read tool (from the JSON events)."""
+    ch = os.path.join(WORK, ".film", "critic-oc")
+    os.makedirs(ch, exist_ok=True)
+    # its own config home (no playbook, no skills: blind), data and state
+    env = dict(os.environ, XDG_DATA_HOME=os.path.join(ch, "data"), XDG_STATE_HOME=os.path.join(ch, "state"),
+               XDG_CONFIG_HOME=os.environ.get("FILM_CRITIC_CONFIG", os.path.expanduser("~/.critic-config")),
+               OPENCODE_DISABLE_PROJECT_CONFIG="1", OPENCODE_DISABLE_EXTERNAL_SKILLS="1",
+               OPENCODE_DISABLE_CLAUDE_CODE_SKILLS="1")
+    model = os.environ.get("FILM_CRITIC_MODEL", "")
+    prompt = viewer(prompt)
+    res, missing = None, files
+    for attempt in range(2):
+        note = "" if attempt == 0 else ("\n\nYour previous review did not open these files: " + ", ".join(missing) +
+                                         ". Open every file with the read tool before you answer.")
+        cmd = ["opencode", "run", "--format", "json", "--dir", mat, "--agent", "critic"] + (["-m", model] if model else []) \
+            + [prompt + note]
+        try:
+            p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=3600, stdin=subprocess.DEVNULL, cwd=mat)
+            stdout = p.stdout
+        except subprocess.TimeoutExpired as e:
+            stdout = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+        open(os.path.join(mat, f"events-{attempt}.jsonl"), "w").write(stdout)
+        viewed, texts = set(), []
+        for line in stdout.splitlines():
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            part = ev.get("part") or {}
+            if ev.get("type") == "tool_use" and part.get("tool") == "read":
+                fp = ((part.get("state") or {}).get("input") or {}).get("filePath", "")
+                if fp:
+                    viewed.add(os.path.normpath(fp if os.path.isabs(fp) else os.path.join(mat, fp)))
+            elif ev.get("type") == "text":
+                texts.append(part.get("text", ""))
+        final = "\n".join(texts)
+        open(os.path.join(mat, "final.txt"), "w").write(final)
+        missing = [f for f in files if os.path.normpath(f if os.path.isabs(f) else os.path.join(mat, f)) not in viewed]
+        res = last_json(final, "scores")
+        if res and not missing:
+            break
+    return res, missing
+
+
+def _run_critic(prompt, files, mat):
+    if AGENT == "opencode":
+        return _run_critic_opencode(prompt, files, mat)
+    main, ch = critic_home()
+    env = dict(os.environ, CODEX_HOME=ch)
+    res, missing = None, files
+    for attempt in range(2):
+        note = "" if attempt == 0 else ("\n\nYour previous review did not open these files: " + ", ".join(missing) +
+                                         ". Open every file before you answer.")
+        p = subprocess.run(["codex", "exec", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
+                            "-C", mat, "-o", os.path.join(mat, "final.txt"), prompt + note],
+                           env=env, capture_output=True, text=True, timeout=3600, stdin=subprocess.DEVNULL)
+        open(os.path.join(mat, f"events-{attempt}.jsonl"), "w").write(p.stdout)
+        tid = next((json.loads(l).get("thread_id") for l in p.stdout.splitlines() if '"thread.started"' in l), None)
+        viewed = set()
+        for rf in glob.glob(os.path.join(ch, "sessions", "*", "*", "*", f"rollout-*{tid}.jsonl")) if tid else []:
+            for line in open(rf):
+                if '"ImageView"' in line:
+                    try:
+                        it = json.loads(line)["payload"]["item"]
+                        viewed.add(os.path.normpath(str(it.get("path", "")).replace("file://", "")))
+                    except Exception:
+                        pass
+        missing = [f for f in files if os.path.normpath(f) not in viewed]
+        final = open(os.path.join(mat, "final.txt")).read() if os.path.exists(os.path.join(mat, "final.txt")) else ""
+        res = last_json(final, "scores")
+        if res and not missing:
+            break
+    sync_auth_back(main, ch)
+    return res, missing
+
+
+STORY_DIALOGUE_KEYS = """- characters: each person is distinct and alive (wants, fears, habits, a voice of their own), changes or is
+  revealed over the film, and is someone an audience will care about; no stock types
+- dialogue: lines sound like real people under pressure (short, subtext, interruptions, humour), reveal character and
+  move the story; no speeches, no exposition dumps, nothing a person would never say; the film still shows rather than
+  tells
+"""
+
+
+def _critic_story(a):
+    """review a written story plan (markdown) against the brief: no images"""
+    digest = sha(a.video)
+    t0 = time.time()
+    n, mat = _critic_slot(digest)
+    brief = a.brief or os.path.join(WORK, "story.md")
+    prompt = CRITIC_STORY.format(seconds=float(os.environ.get("FILM_SECONDS", "15")),
+                                 brief=open(brief).read() if os.path.exists(brief) else "(none)",
+                                 plan=open(a.video).read(),
+                                 dialogue="with spoken English dialogue (generated with lip sync)" if DIALOGUE else "with no dialogue",
+                                 extra_keys=STORY_DIALOGUE_KEYS if DIALOGUE else "",
+                                 extra_json=' "characters": n, "dialogue": n,' if DIALOGUE else "")
+    open(os.path.join(mat, "prompt.md"), "w").write(prompt)
+    res, _ = _run_critic(prompt, [], mat)
+    rec = {"video": a.video, "sha256": digest, "focus": "story", "brief": brief, "status": "done" if res else "incomplete",
+           "model": os.environ.get("FILM_CRITIC_MODEL", "gpt-6.3-astra"), "seconds": round(time.time() - t0),
+           "materials": mat, "images": 0, "missing_views": [], **(res or {})}
+    path = os.path.join(WORK, "review", f"critic-{digest[:8]}-{n}.json")
+    json.dump(rec, open(path, "w"), indent=1, ensure_ascii=False)
+    out({k: rec.get(k) for k in ("status", "focus", "scores", "logline", "verdict", "problems", "seconds")} | {"saved": path})
+
+
+def cmd_critic(a):
+    from PIL import Image
+    if a.focus == "story":
+        return _critic_story(a)
+    if a.focus in ("seams", "long"):
+        return _critic_long(a, a.focus)
+    if a.focus == "plate":
+        return _critic_plate(a)
+    if a.focus == "shots":
+        return _critic_shots(a)
+    info = probe(a.video)
+    digest = sha(a.video)
+    t0 = time.time()
+    focus = a.focus
+    n, mat = _critic_slot(digest)
+    brief = a.brief or os.path.join(WORK, "story.md")
+    story = open(brief).read() if os.path.exists(brief) else "(none)"
+    if focus in ("film", "faces") and os.environ.get("FILM_MODE") == "segment":
+        names = _id_cast_default()[:5]
+        for nm in names:
+            mv = _cast_meta(nm)["views"]
+            for v in ("front", "full_body"):
+                if mv.get(v) and os.path.exists(mv[v]):
+                    im = Image.open(mv[v]).convert("RGB")
+                    im.thumbnail((900, 900))
+                    im.save(os.path.join(mat, f"zcast_{nm}_{v}.jpg"), quality=90)
+        if names:
+            story += ("\n\n## The cast (files zcast_<name>_*.jpg): this film is one part of a long film; every person on "
+                      "screen must be exactly these people (face, hair, costume) as in every other part. Count a person "
+                      "who looks different from their sheet as a faces problem.")
+    if DIALOGUE and focus == "film":
+        story += ("\n\n## What is said (you cannot hear the film; an automatic transcript of its soundtrack, with times)\n"
+                  + _heard(a.video))
+    mo = analyse_motion(a.video)
+    cuts = [s_["t"] for s_ in mo["shots"][1:]]
+    flags = [{"t": f["t"], "kind": f["kind"]} for f in mo["flags"][:30]]
+    if focus == "faces":
+        sheet_fps = 2.0
+        _sheets_into(a.video, mat, sheet_fps, limit=3)
+        fa = cmd_faces(argparse.Namespace(video=a.video, every=0.25), quiet=True)
+        for p_ in fa["sheets"][:8]:
+            shutil.copy(p_, os.path.join(mat, os.path.basename(p_)))
+        # the largest faces at full resolution, at least a second apart
+        import cv2
+        det = face_detector(info["width"], info["height"])
+        cands = []
+        for i, fr in enumerate(frames(a.video, fps=4)):
+            _, fs = det.detect(cv2.cvtColor(fr, cv2.COLOR_RGB2BGR))
+            for fc in (fs if fs is not None else []):
+                cands.append((float(fc[2]), i / 4.0, [float(v) for v in fc[:4]]))
+        cands.sort(reverse=True)
+        picked = []
+        for w_, t_, box in cands:
+            if len(picked) >= 6:
+                break
+            if any(abs(t_ - x[1]) < 1.0 for x in picked):
+                continue
+            picked.append((w_, t_, box))
+        for k, (w_, t_, (x, y, w, h)) in enumerate(sorted(picked, key=lambda x: x[1])):
+            fr = next(frames(a.video, start=t_, n=1))
+            cx, cy, s2 = x + w / 2, y + h / 2, max(w, h) * 2.2
+            x0, y0 = int(max(0, cx - s2 / 2)), int(max(0, cy - s2 / 2))
+            x1, y1 = int(min(info["width"], cx + s2 / 2)), int(min(info["height"], cy + s2 / 2))
+            im = Image.fromarray(fr[y0:y1, x0:x1])
+            if max(im.size) > 1024:
+                im.thumbnail((1024, 1024), Image.LANCZOS)
+            label(im, f"{tc(t_)} face {int(w)}px").save(os.path.join(mat, f"still_{k + 1:02d}.jpg"), quality=92)
+        files = sorted(glob.glob(os.path.join(mat, "*.jpg")))
+        prompt = CRITIC_FACES.format(story=story, duration=info["duration"], width=info["width"], height=info["height"],
+                                     fps=info["fps"], listing="\n".join(f"- {p_}" for p_ in files), sheet_fps=sheet_fps)
+    elif focus == "motion":
+        sheet_fps = 2.0
+        _sheets_into(a.video, mat, sheet_fps, limit=2)
+        m = np.array(mo["per_frame"]["mean_px"]); c = mo["per_frame"]["cut"]
+        nfr = len(m)
+        wins = []
+        for f0 in range(0, max(1, nfr - 16), 8):
+            if any(c[f0 + 1:f0 + 16]):
+                continue
+            wins.append((float(m[f0:f0 + 16].mean()), f0))
+        wins.sort(reverse=True)
+        chosen = []
+        for f in mo["flags"]:
+            if f["kind"] in ("pop", "jitter", "repeat", "frozen"):
+                f0 = max(0, min(nfr - 16, f["frame"] - 6))
+                if all(abs(f0 - x) >= 12 for x in chosen):
+                    chosen.append(f0)
+            if len(chosen) >= 4:
+                break
+        for _, f0 in wins:
+            if len(chosen) >= 12:
+                break
+            if all(abs(f0 - x) >= 12 for x in chosen):
+                chosen.append(f0)
+        for k, f0 in enumerate(sorted(chosen)):
+            _strip_into(a.video, info, mat, f0, 16, 480, 4, f"{k + 1:02d}")
+        files = sorted(glob.glob(os.path.join(mat, "*.jpg")))
+        jerk = [{"t": s_["t"], "jerkiness": s_["jerkiness"]} for s_ in mo["shots"]]
+        prompt = CRITIC_MOTION.format(story=story, duration=info["duration"], width=info["width"], height=info["height"],
+                                      fps=info["fps"], nshots=len(mo["shots"]), cuts=cuts or "none",
+                                      listing="\n".join(f"- {p_}" for p_ in files), sheet_fps=sheet_fps,
+                                      flags=json.dumps(flags), jerk=json.dumps(jerk))
+    elif focus == "vfx":
+        from PIL import Image
+        import cv2
+        sheet_fps = 2.0 if info["duration"] > 30 else 3.0
+        _sheets_into(a.video, mat, sheet_fps, limit=4)
+        vt, _, _ = _vfx_moments(a.video, info)
+        # small figures sharing the frame with vehicles or large sets (faces under 6 % of the frame width)
+        det = face_detector(info["width"], info["height"])
+        small = []
+        for i, fr in enumerate(frames(a.video, fps=2)):
+            _, fs = det.detect(cv2.cvtColor(fr, cv2.COLOR_RGB2BGR))
+            if fs is not None and len(fs) and min(float(x[2]) for x in fs) < 0.06 * info["width"]:
+                small.append(i / 2.0)
+        sm = []
+        for t in small:
+            if len(sm) < 4 and all(abs(t - x) > 1.5 for x in sm + vt):
+                sm.append(t)
+        busy = [t for t in mo["busiest_moments"] if all(abs(t - x) > 1.0 for x in vt + sm)][:2]
+        for k, t in enumerate(sorted(vt + sm + busy)):
+            fr = next(frames(a.video, start=t, n=1))
+            im = Image.fromarray(fr)
+            if im.size[0] > 1600:
+                im.thumbnail((1600, 1600), Image.LANCZOS)
+            label(im, f"{tc(t)}").save(os.path.join(mat, f"still_{k + 1:02d}.jpg"), quality=92)
+        for k, t in enumerate(vt):
+            f0 = max(0, int(round((t - 0.15) * info["fps"])))
+            _strip_into(a.video, info, mat, f0, 12, 640, 4, f"{k + 1:02d}")
+        files = sorted(glob.glob(os.path.join(mat, "*.jpg")))
+        prompt = CRITIC_VFX.format(story=story, video=os.path.abspath(a.video), duration=info["duration"],
+                                   width=info["width"], height=info["height"], fps=info["fps"], nshots=len(mo["shots"]),
+                                   cuts=cuts or "none", listing="\n".join(f"- {p_}" for p_ in files), sheet_fps=sheet_fps)
+    else:
+        sheet_fps = 2.0 if info["duration"] > 30 else 3.0
+        _sheets_into(a.video, mat, sheet_fps)
+        fa = cmd_faces(argparse.Namespace(video=a.video, every=0.5), quiet=True)
+        for p_ in fa["sheets"][:6]:
+            shutil.copy(p_, os.path.join(mat, os.path.basename(p_)))
+        moments = [f["t"] for f in mo["flags"] if f["kind"] in ("pop", "jitter")][:4] + mo["busiest_moments"][:4]
+        moments += [f["t"] for f in mo["flags"] if f["kind"] == "frozen"][:2]
+        seen = []
+        for t in moments:
+            t = max(0.0, min(info["duration"] - 0.5, t - 0.2))
+            if any(abs(t - x) < 0.4 for x in seen):
+                continue
+            seen.append(t)
+            _strip_into(a.video, info, mat, int(round(t * info["fps"])), 12, 640, 4, f"{len(seen):02d}")
+        # full-resolution middle frames of the longest shots (detail: objects, materials, small faces)
+        longest = sorted(mo["shots"], key=lambda r: -r["seconds"])[:6]
+        for k, r in enumerate(sorted(longest, key=lambda r: r["t"])):
+            t = min(info["duration"] - 0.05, r["t"] + r["seconds"] / 2)
+            im = Image.fromarray(next(frames(a.video, start=t, n=1)))
+            if im.size[0] > 1600:
+                im.thumbnail((1600, 1600), Image.LANCZOS)
+            label(im, f"{tc(t)}").save(os.path.join(mat, f"still_{k + 1:02d}.jpg"), quality=92)
+        files = sorted(glob.glob(os.path.join(mat, "*.jpg")))
+        prompt = CRITIC.format(story=story, duration=info["duration"], width=info["width"], height=info["height"],
+                               fps=info["fps"], nshots=len(mo["shots"]), cuts=cuts or "none",
+                               listing="\n".join(f"- {p_}" for p_ in files), sheet_fps=sheet_fps, flags=json.dumps(flags),
+                               words="readable without words," if not DIALOGUE else
+                               "dialogue (heard in the transcript below) carrying character and plot but never replacing what must be seen,")
+    open(os.path.join(mat, "prompt.md"), "w").write(prompt)
+    res, missing = _run_critic(prompt, files, mat)
+    rec = {"video": a.video, "sha256": digest, "focus": focus, "brief": brief,
+           "status": "done" if res and not missing else "incomplete",
+           "model": os.environ.get("FILM_CRITIC_MODEL", "gpt-6.3-astra"), "seconds": round(time.time() - t0),
+           "materials": mat, "images": len(files), "missing_views": [os.path.basename(f) for f in missing],
+           **(res or {})}
+    path = os.path.join(WORK, "review", f"critic-{digest[:8]}-{n}.json")
+    json.dump(rec, open(path, "w"), indent=1, ensure_ascii=False)
+    out({k: rec.get(k) for k in ("status", "focus", "scores", "verdict", "problems", "missing_views", "seconds")} | {"saved": path})
+
+
+# ---------------------------------------------------------------- long films: plan, segment and edit modes
+# (spliced into bin/film before the finish gate; uses its helpers)
+DIALOGUE = os.environ.get("FILM_DIALOGUE") == "1"
+MAX_MBPS = float(os.environ.get("FILM_MAX_MBPS", "20"))
+SEG_PLACES = os.path.join(WORK, "bible", "places")
+
+
+def _mod(name):
+    d = os.path.dirname(os.path.realpath(__file__))
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    return __import__(name)
+
+
+def _load_json(path, default=None):
+    try:
+        return json.load(open(path))
+    except Exception:
+        return default
+
+
+def _script_lines(path=None):
+    s = _load_json(path or os.path.join(WORK, "script.json"))
+    if s is None:
+        return None
+    return s.get("lines", []) if isinstance(s, dict) else s
+
+
+def _mbps(path, dur):
+    return os.path.getsize(path) * 8 / max(dur, 0.1) / 1e6
+
+
+def _speech_path(video):
+    return os.path.join(WORK, "review", f"speechmatch-{sha(video)[:8]}.json")
+
+
+def _speech(video, script=None):
+    """transcribe (cached by content) and match the script's lines; saved next to the critic reviews"""
+    fs = _mod("film_speech")
+    os.makedirs(os.path.join(WORK, "review"), exist_ok=True)
+    tr = fs.transcribe(video, os.path.join(WORK, "review"))
+    if tr.get("error"):
+        return tr
+    rec = {"video": video, "sha256": sha(video), "text": tr.get("text", ""),
+           "segments": [{"start": round(s["start"], 1), "end": round(s["end"], 1), "text": s["text"]}
+                        for s in tr.get("segments", [])]}
+    lines = _script_lines(script)
+    if lines:
+        rec["match"] = fs.match_script(tr, lines)
+    json.dump(rec, open(_speech_path(video), "w"), indent=1, ensure_ascii=False)
+    return rec
+
+
+def _heard(video):
+    """the transcript as text for a critic who cannot hear (empty when no speech tools)"""
+    try:
+        rec = _load_json(_speech_path(video)) or _speech(video)
+    except Exception as e:
+        return f"(no transcript: {e})"
+    segs = rec.get("segments") or []
+    return "\n".join(f"[{tc(s['start'])}-{tc(s['end'])}] {s['text'].strip()}" for s in segs) or "(no speech heard)"
+
+
+def cmd_speech(a):
+    rec = _speech(a.video, a.script)
+    if rec.get("error"):
+        out(rec)
+        return
+    m = rec.get("match") or {}
+    out({"video": a.video, "transcript": rec["segments"], "lines_found": m.get("found"), "lines_total": m.get("total"),
+         "all_found": m.get("all_found"), "lines": m.get("lines"), "extra_speech_s": m.get("extra_speech_s"),
+         "saved": _speech_path(a.video)})
+
+
+def cmd_audio(a):
+    fs = _mod("film_speech")
+    d = review_dir(a.video)
+    rep = fs.audio_report(a.video, d)
+    rep["sha256"] = sha(a.video)
+    json.dump(rep, open(os.path.join(WORK, "review", f"audio-{rep['sha256'][:8]}.json"), "w"), indent=1)
+    out(rep)
+
+
+def cmd_stems(a):
+    """dialogue / everything-else stems of a sound (htdemucs on the astra-media GPU service)"""
+    import zipfile, io
+    fm = _mod("film_media")
+    os.makedirs(a.out, exist_ok=True)
+    try:
+        z = fm.call("separate", [("file", a.file)])
+    except fm.MediaError as e:
+        die(str(e))
+    with zipfile.ZipFile(io.BytesIO(z)) as zf:
+        zf.extractall(a.out)
+    out({"vocals": os.path.join(a.out, "vocals.wav"), "no_vocals": os.path.join(a.out, "no_vocals.wav")})
+
+
+def _voice_path(video):
+    return os.path.join(WORK, "review", f"voice-{sha(video)[:8]}.json")
+
+
+def _voice_lines(script=None):
+    return [l for l in (_script_lines(script) or []) if isinstance(l, dict) and l.get("speaker") and l.get("text")]
+
+
+def cmd_voice(a):
+    fv = _mod("film_voice")
+    R = fv.refs(WORK)
+    try:
+        if a.voicecmd == "ref":
+            info = fv.make_ref(a.id, a.src, WORK, a.start, a.end)
+            out(info)
+            return
+        if a.voicecmd == "refs":
+            if not R:
+                die("no reference voices yet: film voice ref ID --from TAKE.mp4 for each speaking character")
+            out(fv.compare(WORK))
+            return
+        lines = _voice_lines(a.script)
+        if not lines:
+            die("no scripted lines (/work/script.json or --script)")
+        if not R:
+            die("no reference voices in /work/bible/voices (the showrunner makes them with film voice ref)")
+        if a.voicecmd == "check":
+            rec = fv.check(a.video, lines, R)
+            rec.update(video=os.path.abspath(a.video), sha256=sha(a.video))
+            os.makedirs(os.path.join(WORK, "review"), exist_ok=True)
+            json.dump(rec, open(_voice_path(a.video), "w"), indent=1, ensure_ascii=False)
+            rec["saved"] = _voice_path(a.video)
+            if not rec["ok"]:
+                rec["next"] = ("lines not in their character's voice: if the right person speaks on screen, film voice fix "
+                               "VIDEO --out NEW.mp4 converts them to the reference voice (same timing, lip sync kept); if "
+                               "the wrong person speaks, or a fixed line still fails, re-take it")
+            out(rec)
+        elif a.voicecmd == "fix":
+            if os.path.abspath(a.out) == os.path.abspath(a.video):
+                die("--out must be a new file")
+            res = fv.fix(a.video, lines, R, a.out, a.speaker, a.steps)
+            if res.get("out"):
+                chk = fv.check(a.out, lines, R)
+                chk.update(video=os.path.abspath(a.out), sha256=sha(a.out))
+                json.dump(chk, open(_voice_path(a.out), "w"), indent=1, ensure_ascii=False)
+                res["note"] = ("look at the mouths on a full-rate strip and run film speech on the result: conversion "
+                               "keeps the timing but can blur words")
+            out(res)
+    except fv.VoiceError as e:
+        die(str(e))
+
+
+def _voice_problem(film, elapsed, hours):
+    """every scripted line in its character's reference voice (dialogue films with reference voices)"""
+    lines = _voice_lines()
+    if not lines or not _mod("film_voice").refs(WORK):
+        return None
+    rec = _load_json(_voice_path(film))
+    if not rec or rec.get("sha256") != sha(film):
+        return "voice check: no check of the current film.mp4: run film voice check /work/film.mp4"
+    if rec.get("ok") or elapsed >= hours:
+        return None
+    bad = [f"{r['speaker']}: \"{r['text']}\" ({r['voice']}, score {r.get('score')})" for r in rec.get("lines", [])
+           if str(r.get("voice", "")).startswith("wrong")]
+    bad += [f"{s}: all {v['lines']} lines together score {v['score']} (their voice scores {rec['thresholds']['character']}+)"
+            for s, v in (rec.get("speakers") or {}).items() if v.get("voice") == "not their voice"]
+    return (f"voice check: lines not said in their character's reference voice (bible/voices/): {'; '.join(bad[:8])}. "
+            f"Where the right person speaks on screen, film voice fix on the take (or film.mp4) converts the lines to the "
+            f"reference voice with their timing kept; where the wrong person speaks, re-take the shot. Then run film "
+            f"voice check /work/film.mp4 again ({elapsed:.1f} of {hours:g} h used)")
+
+
+def _voice_ref_problems(speakers):
+    """plan: a reference voice for every speaking character, all distinct"""
+    vd = os.path.join(WORK, "bible", "voices")
+    have = {f[:-4] for f in os.listdir(vd) if f.endswith(".wav")} if os.path.isdir(vd) else set()
+    probs = []
+    miss = sorted(set(speakers) - have)
+    if miss:
+        probs.append(f"no reference voice for {', '.join(miss)}: for each speaking character make an H3 take of them "
+                     f"alone saying a few lines in character (voices.md wording), then film voice ref ID --from TAKE.mp4 "
+                     f"(every crew's lines are checked against it)")
+    if have:
+        rec = _load_json(os.path.join(vd, "check.json"))
+        fv = _mod("film_voice")
+        if not rec or set(rec.get("refs", {})) != have or any(
+                rec["refs"].get(i) != fv._sha(os.path.join(vd, i + ".wav")) for i in have):
+            probs.append("reference voices changed since the last comparison: run film voice refs")
+        elif not rec.get("ok"):
+            probs.append(f"reference voices too alike to tell apart (limit {rec.get('limit')}): {'; '.join(rec['too_alike'])}. "
+                         f"Make one of each pair clearly different (age, pitch, timbre, accent in voices.md), re-take "
+                         f"its voice take and run film voice ref again")
+    return probs
+
+
+def _show_problems(work=WORK):
+    """checks of the show plan /work/segments.json against the bible (cast sheets, places, voices)"""
+    probs = []
+    S = _load_json(os.path.join(work, "segments.json"))
+    if not isinstance(S, dict) or not isinstance(S.get("segments"), list) or not S["segments"]:
+        return ["/work/segments.json is missing, does not parse, or has no \"segments\" list (see the show section of "
+                "AGENTS.md for the format)"], None
+    segs = S["segments"]
+    target = float(os.environ.get("FILM_SECONDS", "1800"))
+    lo, hi = float(os.environ.get("FILM_SEG_MIN", "30")), float(os.environ.get("FILM_SEG_MAX", "60"))
+    seen, total, speakers = [], 0.0, set()
+    voices = open(os.path.join(work, "bible", "voices.md")).read() if os.path.exists(os.path.join(work, "bible", "voices.md")) else ""
+    no_cast, no_place = set(), set()
+    for i, s in enumerate(segs):
+        sid = s.get("id") or f"#{i + 1}"
+        miss = [k for k in ("id", "seconds", "act", "scene", "place", "cast", "summary", "beats", "start_state", "end_state")
+                if s.get(k) in (None, "", [])]
+        if miss:
+            probs.append(f"segment {sid}: missing {', '.join(miss)}")
+        if sid in seen:
+            probs.append(f"segment id {sid} is used twice")
+        sec = float(s.get("seconds") or 0)
+        total += sec
+        if not lo <= sec <= hi:
+            probs.append(f"segment {sid}: {sec:g} s; segments must be {lo:g}-{hi:g} s")
+        cf = s.get("continues_from")
+        if cf and cf not in seen:
+            probs.append(f"segment {sid}: continues_from {cf} must name an earlier segment")
+        if cf and seen and cf != seen[-1]:
+            probs.append(f"segment {sid}: continues_from {cf} is not the segment right before it")
+        for c in s.get("cast") or []:
+            if not os.path.exists(os.path.join(work, "cast", c, "front.png")):
+                no_cast.add(c)
+        pl = s.get("place")
+        if pl and not glob.glob(os.path.join(work, "bible", "places", pl, "*.png")):
+            no_place.add(pl)
+        tr = str(s.get("transition_in") or "cut")
+        if not re.fullmatch(r"cut|(dissolve|fade|j|l):\d+(\.\d+)?", tr):
+            probs.append(f"segment {sid}: transition_in '{tr}' is not cut, dissolve:S, fade:S, j:S or l:S")
+        prev = segs[i - 1] if i else None
+        if prev and pl and pl == prev.get("place") and cf != prev.get("id") and tr == "cut":
+            probs.append(f"segment {sid} is in the same place as {prev.get('id')} right before it, but neither continues "
+                         f"it nor marks a time jump: a hard cut there reads as a broken join (people and props jump). "
+                         f"Either set continues_from: {prev.get('id')} (made after it, from its last frames) or set "
+                         f"transition_in to fade:S or dissolve:S and say in start_state how much later it is")
+        words = 0
+        if (s.get("lines") or []) and not DIALOGUE:
+            probs.append(f"segment {sid}: this film has no dialogue: \"lines\" must be []")
+        for ln in s.get("lines") or []:
+            if not isinstance(ln, dict) or not ln.get("speaker") or not ln.get("text"):
+                probs.append(f"segment {sid}: every line needs speaker and text")
+                continue
+            speakers.add(ln["speaker"])
+            words += len(str(ln["text"]).split())
+            if ln["speaker"] not in (s.get("cast") or []) and not ln.get("offscreen"):
+                probs.append(f"segment {sid}: speaker {ln['speaker']} is not in its cast (add it, or mark the line "
+                             f"\"offscreen\": true)")
+        if words > 2.2 * sec:
+            probs.append(f"segment {sid}: {words} words of dialogue in {sec:g} s is more than people can say clearly "
+                         f"(at most about {int(2.2 * sec)}); cut lines or lengthen the segment")
+        seen.append(sid)
+    if abs(total - target) > 0.03 * target:
+        probs.append(f"the segments add up to {total:.0f} s; the film must be {target:.0f} s (within 3 %)")
+    if no_cast:
+        probs.append(f"no cast sheet (/work/cast/NAME/front.png, made with film h3 cast) for: {', '.join(sorted(no_cast))}")
+    if no_place:
+        probs.append(f"no place plates (/work/bible/places/PLACE/*.png) for: {', '.join(sorted(no_place))}")
+    for sp_ in sorted(speakers):
+        if sp_ not in voices:
+            probs.append(f"bible/voices.md has no voice for speaker '{sp_}'")
+    return probs, {"segments": len(segs), "total_seconds": round(total, 1), "speakers": sorted(speakers),
+                   "words": sum(len(str(l.get('text', '')).split()) for s in segs for l in (s.get('lines') or [])
+                                if isinstance(l, dict))}
+
+
+def cmd_show(a):
+    probs, st = _show_problems()
+    out({"ok": not probs, "problems": probs, **(st or {})})
+
+
+def _edit_load(path=None):
+    E = _load_json(path or os.path.join(WORK, "edit.json"))
+    if not isinstance(E, dict) or not E.get("segments"):
+        die("no usable /work/edit.json (see the edit section of AGENTS.md)")
+    return E
+
+
+def _assemble_on_l40(E, out_path):
+    """Encode the edit on an L40's video engine: a gpulake job on the lovelace backend. The job's working directory
+    (inputs hard-linked, the assembler, the edit with rewritten paths) is copied there and its output copied back.
+    Returns the assembler's result, or raises RuntimeError with the reason."""
+    import subprocess
+    D = os.path.join(WORK, ".encode", time.strftime("%Y%m%d-%H%M%S"))
+    os.makedirs(os.path.join(D, "in"))
+    E = json.loads(json.dumps(E))
+    k = [0]
+
+    def stage(path):
+        if not path:
+            return path
+        src = path if os.path.isabs(path) else os.path.join(WORK, path)
+        k[0] += 1
+        dst = os.path.join(D, "in", f"{k[0]:03d}_{os.path.basename(src)}")
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+        return dst
+    for sg in E.get("segments", []):
+        sg["file"] = stage(sg.get("file"))
+    for key in ("title", "credits"):
+        if isinstance(E.get(key), dict):
+            E[key]["image"] = stage(E[key].get("image"))
+    for m in E.get("music") or []:
+        m["file"] = stage(m.get("file"))
+    json.dump(E, open(os.path.join(D, "edit.json"), "w"), indent=1)
+    shutil.copy(os.path.join(os.path.dirname(os.path.realpath(__file__)), "film_edit.py"), D)
+    cmd = ("export FILM_ENCODER=nvenc; nvidia-smi -L | head -1; python3 film_edit.py assemble edit.json film.mp4 "
+           "--tmp \"$PWD/tmp\" > result.json")
+    try:
+        r = subprocess.run(["gpurun", "submit", "-q", "-g", "1", "-t", os.environ.get("FILM_ENCODE_LIMIT", "90m"),
+                            "--backend", os.environ.get("FILM_ENCODE_BACKEND", "lovelace"), "--gpu-type", "L40",
+                            "--cwd", D, "-p", "film assemble: H.264 on the L40 video engine", "--", "bash", "-c", cmd],
+                           capture_output=True, text=True, timeout=600)
+        job = r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else ""
+        if not job:
+            raise RuntimeError(f"gpurun submit failed: {(r.stderr or r.stdout).strip()[-300:]}")
+        print(f"film assemble: encoding on an L40 (gpulake job {job}) ...", file=sys.stderr, flush=True)
+        while True:
+            w = subprocess.run(["gpurun", "job", job, "--wait", "600"], capture_output=True, text=True)
+            try:
+                st = json.loads(w.stdout)
+            except ValueError:
+                st = {}
+            state = str(st.get("state") or st.get("status") or "")
+            if state in ("done", "failed", "cancelled", "killed", "error", "exited", "lost", "timeout"):
+                break
+            if not st and w.returncode not in (0,):
+                raise RuntimeError(f"gpurun job {job}: {(w.stderr or w.stdout).strip()[-300:]}")
+        res = _load_json(os.path.join(D, "result.json"))
+        if not isinstance(res, dict) or not res.get("out") or not os.path.exists(os.path.join(D, "film.mp4")):
+            lg = subprocess.run(["gpurun", "logs", job], capture_output=True, text=True).stdout[-600:]
+            rj = open(os.path.join(D, "result.json")).read()[-600:] if os.path.exists(os.path.join(D, "result.json")) else ""
+            raise RuntimeError(f"the L40 job {job} ended {state or 'without a result'}: {rj.strip()} {lg.strip()}")
+        shutil.move(os.path.join(D, "film.mp4"), out_path)
+        res["out"] = out_path
+        res["encoder"] = f"h264_nvenc on an L40 (gpulake job {job})"
+        return res
+    except Exception:
+        if os.environ.get("FILM_ENCODE_KEEP") != "1":
+            shutil.rmtree(D, ignore_errors=True)
+        raise
+    finally:
+        if os.path.exists(os.path.join(D, "edit.json")) and os.environ.get("FILM_ENCODE_KEEP") != "1":
+            shutil.rmtree(D, ignore_errors=True)
+
+
+def cmd_assemble(a):
+    fe = _mod("film_edit")
+    E = _edit_load(a.edit)
+    if not glob.glob("/dev/nvidia[0-9]*") and os.environ.get("FILM_ENCODE_GPU", "1") == "1":
+        fe.plan(E)                      # check the edit here first: a bad edit fails fast, not on the GPU
+        try:
+            out(_assemble_on_l40(E, a.out))
+            return
+        except Exception as e:          # no L40 free or the job failed: the capped CPU encode, said out loud
+            why = str(e)
+            print(f"film assemble: the L40 encode failed ({why[:300]}); encoding on 2 CPU threads instead",
+                  file=sys.stderr, flush=True)
+    else:
+        why = None
+    tmp = os.path.join(WORK, ".assemble")
+    os.makedirs(tmp, exist_ok=True)
+    res = fe.assemble(E, a.out, tmp)
+    shutil.rmtree(tmp, ignore_errors=True)
+    if why:
+        res["encoder"] = f"libx264 on 2 CPU threads (L40 encode failed: {why[:200]})"
+    out(res)
+
+
+def cmd_seams(a):
+    fe = _mod("film_edit")
+    d = os.path.join(WORK, "review", "seams")
+    os.makedirs(d, exist_ok=True)
+    out(fe.seams(_edit_load(a.edit), d))
+
+
+def cmd_storyboard(a):
+    fe = _mod("film_edit")
+    d = os.path.join(WORK, "review", "storyboard")
+    os.makedirs(d, exist_ok=True)
+    out(fe.storyboard(_edit_load(a.edit), d))
+
+
+def cmd_redo(a):
+    d = os.path.join(WORK, ".film", "redo")
+    os.makedirs(d, exist_ok=True)
+    if a.id:
+        S = _load_json(os.path.join(WORK, "segments.json"), {})
+        if a.id not in [s.get("id") for s in S.get("segments", [])]:
+            die(f"no segment {a.id} in /work/segments.json")
+        reqs = glob.glob(os.path.join(d, "*.json"))
+        limit = int(os.environ.get("FILM_MAX_REDOS", "6"))
+        if len(reqs) >= limit:
+            die(f"the redo budget ({limit}) is used up: fix the rest in the edit (trims, transitions, sound)")
+        if not a.why or len(a.why) < 40:
+            die("give --why: what is wrong with the segment and what the new version must do differently (a sentence or more)")
+        p = os.path.join(d, f"{len(reqs) + 1:02d}-{a.id}.json")
+        json.dump({"id": a.id, "why": a.why, "at": time.time(), "status": "requested"}, open(p, "w"), indent=1)
+    recs = [_load_json(f, {}) | {"file": os.path.basename(f)} for f in sorted(glob.glob(os.path.join(d, "*.json")))]
+    out({"redos": recs, "note": "the harness remakes requested segments in parallel (about the segment's original time); "
+         "the new version replaces /work/segments/ID.mp4 and its status here becomes done. Keep editing meanwhile."})
+
+
+CRITIC_SEAMS = """You are an independent film editor checking the joins of a {minutes:.0f}-minute live-action film that was
+made in {n} separate segments, each by a different crew (other AIs), and then cut together. You work for the audience.
+For every join you get one strip: the TOP row is the last second of the outgoing segment, the BOTTOM row the first second
+of the incoming one, labelled with segment ids and times. Open EVERY file listed here with your image viewer (view_image)
+(this is checked):
+{listing}
+
+The planned joins (same_scene = the action is meant to continue without a jump; otherwise it is a scene change):
+{joins}
+
+Judge each join as a viewer would see it:
+- inside a scene: the same people look exactly the same (face, hair, costume, props, wounds, dirt), positions, screen
+  direction, eyelines and movement continue, light, time of day and weather match, and nothing jumps that reads as an
+  error (a person teleporting, a prop appearing, a costume change, a camera jump of under 30 degrees)
+- at a scene change: the change of place or time reads at once (an establishing image, a sound change, a transition),
+  it is not confusing, and the pace feels intended
+
+Score from 1 to 10 (10 = invisible joins; 7 = a few joins an attentive viewer notices; 5 = several jarring joins):
+- continuity: joins inside scenes
+- flow: scene changes and pacing across joins
+- overall
+
+Your FINAL message must end with exactly one JSON object (no code fence):
+{{"scores": {{"continuity": n, "flow": n, "overall": n}},
+ "joins": [{{"after": "<outgoing id>", "before": "<incoming id>", "ok": "yes" | "no", "what": "...",
+             "fix": "<trim N s of the outgoing/incoming, change the transition to ..., or redo <id>: ...>"}}],
+ "verdict": "<the three fixes that matter most>"}}
+"""
+
+CRITIC_LONG = """You are an independent film critic reviewing a {minutes:.0f}-minute live-action film made by AI crews in {n}
+segments. You work for the audience. You cannot watch or hear it: you get a storyboard (one sheet per segment: frames
+from its start, middle and end, labelled with its id and start time in the film), the screenplay it was shot from, and
+for each segment what an automatic speech transcript heard. Open EVERY file listed here with your image viewer
+(view_image) (this is checked):
+{listing}
+
+## The brief
+{brief}
+
+## The screenplay
+{screenplay}
+
+## What was heard, per segment (automatic transcript)
+{heard}
+
+Judge the film as a whole, as it is on screen and on the soundtrack (not as the screenplay hopes):
+- story: the plot is clear and engaging from start to end: setup, rising tension, turns, climax and payoff, each scene
+  earning its place; scenes that are missing, unreadable or out of order on screen count against it
+- characters: each person is distinct, recognisable and the SAME person (face, hair, costume) in every segment, with
+  wants, a voice and an arc; dialogue that was heard sounds like real people and fits who they are
+- consistency: places, vehicles, props, time of day, weather, damage and look stay consistent across segments
+- look: photographic, cinematic quality across the whole film
+- pacing: scenes have the right length; quiet and loud scenes alternate; no stretch drags or rushes
+- overall: would an audience watch this to the end and care?
+
+Score from 1 to 10. Your FINAL message must end with exactly one JSON object (no code fence):
+{{"scores": {{"story": n, "characters": n, "consistency": n, "look": n, "pacing": n, "overall": n}},
+ "segments": [{{"id": "s07", "severity": "major" | "minor", "what": "...", "fix": "<edit fix, or redo s07: ...>"}}],
+ "best": "...", "verdict": "<the three changes that would most improve the film>"}}
+"""
+
+
+def _critic_long(a, focus):
+    fe = _mod("film_edit")
+    E = _edit_load()
+    digest = sha(a.video)
+    t0 = time.time()
+    n, mat = _critic_slot(digest)
+    dur = probe(a.video)["duration"]
+    nseg = len(E["segments"])
+    if focus == "seams":
+        items = fe.seams(E, mat)
+        S = {s.get("id"): s for s in (_load_json(os.path.join(WORK, "segments.json"), {}) or {}).get("segments", [])}
+        joins = "\n".join(f"- {x['after']} -> {x['before']}: {x.get('transition', 'cut')}, "
+                          f"{'same_scene' if (S.get(x['before']) or {}).get('continues_from') == x['after'] else 'scene change'}"
+                          for x in items)
+        files = [x["image"] for x in items]
+        prompt = CRITIC_SEAMS.format(minutes=dur / 60, n=nseg, listing="\n".join(f"- {f}" for f in files), joins=joins)
+    else:
+        items = fe.storyboard(E, mat)
+        files = [x["image"] for x in items]
+        heard = []
+        for sg in E["segments"]:
+            mp = os.path.join(WORK, "segments", f"{sg['id']}.json")
+            meta = _load_json(mp, {})
+            heard.append(f"{sg['id']}: {(meta.get('speech') or {}).get('text') or '(no transcript)'}")
+        sp_ = os.path.join(WORK, "screenplay.md")
+        brief = os.path.join(WORK, "story.md")
+        prompt = CRITIC_LONG.format(minutes=dur / 60, n=nseg, listing="\n".join(f"- {f}" for f in files),
+                                    brief=open(brief).read() if os.path.exists(brief) else "(none)",
+                                    screenplay=open(sp_).read() if os.path.exists(sp_) else "(none)",
+                                    heard="\n".join(heard))
+    open(os.path.join(mat, "prompt.md"), "w").write(prompt)
+    res, missing = _run_critic(prompt, files, mat)
+    rec = {"video": a.video, "sha256": digest, "focus": focus, "status": "done" if res and not missing else "incomplete",
+           "model": os.environ.get("FILM_CRITIC_MODEL", "gpt-6.3-astra"), "seconds": round(time.time() - t0),
+           "materials": mat, "images": len(files), "missing_views": [os.path.basename(f) for f in missing], **(res or {})}
+    path = os.path.join(WORK, "review", f"critic-{digest[:8]}-{n}.json")
+    json.dump(rec, open(path, "w"), indent=1, ensure_ascii=False)
+    out({k: rec.get(k) for k in ("status", "focus", "scores", "verdict", "joins", "segments", "missing_views", "seconds")}
+        | {"saved": path})
+
+
+# ---------------------------------------------------------------- identity across a film (long films: same people everywhere)
+ID_MIN_PX = float(os.environ.get("FILM_ID_MIN_FACE", "0.05"))      # faces narrower than this share of the frame are extras
+ID_MEDIAN = float(os.environ.get("FILM_ID_MEDIAN", "0.45"))        # each cast member's median similarity to their sheet
+ID_UNKNOWN = float(os.environ.get("FILM_ID_UNKNOWN", "0.10"))      # largest share of big faces that match nobody
+ID_SCORE = float(os.environ.get("FILM_ID_SCORE", "0.9"))          # detector confidence for a real face
+
+
+def _id_cast_default():
+    sj = _load_json(os.path.join(WORK, "script.json"), {}) or {}
+    if isinstance(sj, dict) and sj.get("cast"):
+        return [c for c in sj["cast"] if os.path.exists(os.path.join(WORK, "cast", c, "cast.json"))]
+    return sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(WORK, "cast", "*", "cast.json")))
+
+
+def cmd_identity(a):
+    """every big face in the video against the cast sheets: who it is, how sure, and faces that match nobody"""
+    from PIL import Image
+    info = probe(a.video)
+    names = a.cast or _id_cast_default()
+    if not names:
+        die("no cast sheets in /work/cast")
+    fx = _Faces()
+    cast = _cast_feats(names, fx)
+    W = info["width"]
+    min_px = max(40, int(ID_MIN_PX * W))
+    rows, unknown_t, unknown_crops = [], [], []
+    for i, fr in enumerate(frames(a.video, fps=1.0 / a.every)):
+        t = round(i * a.every, 2)
+        for f in fx.find(fr, min_px=min_px):
+            if f.get("score", 1.0) < ID_SCORE:
+                continue                     # fire, gun barrels and rubble that look like a face to the detector
+            sim, who = max((max(fx.sim(f["feat"], g) for g in gs), nm) for nm, gs in cast.items())
+            ok = sim >= SFACE_SAME
+            rows.append({"t": t, "who": who if ok else "?", "nearest": who, "sim": round(sim, 3), "px": f["box"][2]})
+            if not ok:
+                unknown_t.append(t)
+                if len(unknown_crops) < 12:
+                    x, y, w, h = f["box"]
+                    pad = int(0.4 * w)
+                    crop = Image.fromarray(fr[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad]).resize((200, 240))
+                    unknown_crops.append(label(crop, f"{tc(t)} ~{who} {sim:.2f}"))
+    per = {}
+    for nm in names:
+        sims = [r["sim"] for r in rows if r["who"] == nm]
+        per[nm] = {"samples": len(sims), "median_sim": round(float(np.median(sims)), 3) if sims else None,
+                   "min_sim": round(float(min(sims)), 3) if sims else None}
+    big = len(rows)
+    unk = len(unknown_t)
+    problems = []
+    for nm, v in per.items():
+        if v["median_sim"] is not None and v["median_sim"] < ID_MEDIAN:
+            problems.append(f"{nm} looks only loosely like their cast sheet (median similarity {v['median_sim']} < {ID_MEDIAN}): "
+                            f"pass --cast {nm} on every take with them and start plates from the sheet")
+    if big and unk / big > ID_UNKNOWN:
+        problems.append(f"{unk} of {big} large faces match nobody in the cast (at {sorted(set(unknown_t))[:10]}): a main "
+                        f"character drifted, or an extra is too prominent; look at the crops")
+    d = review_dir(a.video)
+    sheet = None
+    if unknown_crops:
+        ims = []
+        for nm in names:
+            fp = _cast_meta(nm)["views"].get("front")
+            if fp and os.path.exists(fp):
+                ims.append(label(Image.open(fp).convert("RGB").resize((200, 240)), f"sheet: {nm}"))
+        sheet = tile(ims + unknown_crops, 6, os.path.join(d, "identity_unknown.jpg"))
+    rec = {"video": a.video, "sha256": sha(a.video), "cast": names, "every_s": a.every, "min_face_px": min_px,
+           "per_cast": per, "large_faces": big, "unknown": unk, "problems": problems, "ok": not problems,
+           "sheet": sheet}
+    json.dump(rec, open(os.path.join(WORK, "review", f"identity-{rec['sha256'][:8]}.json"), "w"), indent=1)
+    out(rec)
+
+
+def _identity_problem(film, elapsed, hours):
+    if not glob.glob(os.path.join(WORK, "cast", "*", "cast.json")):
+        return None
+    rec = _load_json(os.path.join(WORK, "review", f"identity-{sha(film)[:8]}.json"))
+    if not rec:
+        return "identity check: no check of the current film.mp4: run film identity /work/film.mp4"
+    if rec.get("ok") or elapsed >= hours:
+        return None
+    return ("identity check: " + " ".join(rec.get("problems", [])) +
+            f" (look at {rec.get('sheet')}; {elapsed:.1f} of {hours:g} h used)")
+
+
+# ---------------------------------------------------------------- grounded reviews: plates before takes, every shot after
+CRITIC_GROUND_FILES = """- ref_<thing>.jpg: reference photos of the real things this film shows (from the filmmaker's research; the name says
+  what each is). Judge things against THESE, part by part, not against a general idea of them.
+- cast_<name>.jpg: the cast sheets: every person on screen must look exactly like one of these."""
+
+CRITIC_PLATE = """You are an independent props, vehicles and continuity supervisor on a live-action period film. A filmmaker
+(another AI) made the picture plate_full.jpg with an image generator. A video model will turn it into a moving shot and
+copies everything it shows, right or wrong, so every fault must be caught now. You work for the audience: missing a
+real fault is worse than reporting a doubtful one.
+
+What the picture is for: {note}
+
+Open EVERY file listed here with your image viewer (view_image) (this is checked):
+{listing}
+- plate_full.jpg: the picture; plate_q1.jpg .. plate_q4.jpg: its four quarters enlarged, for detail.
+{ground}
+
+Compare the picture with the references and the cast, part by part, as an expert on each thing would:
+- every real thing in it (vehicle, weapon, building, prop): silhouette and proportions; the number, shape, size and
+  placement of each of its parts (as the reference photos show them); its size against the people and other things;
+- every person: face, hair, costume and kit against their sheet; their size against what they stand in or by;
+- anything strange or impossible: duplicated, merged or oversized parts, things passing through each other, impossible
+  geometry, a part where the reference has none, text, flags or insignia.
+Severity: major = anyone paying attention, or anyone who knows the thing, would see it is wrong; minor = only an expert
+looking closely. verdict is "fail" if there is any major fault.
+
+Your FINAL message must end with exactly one JSON object (no code fence):
+{{"scores": {{"match": n, "overall": n}},
+ "faults": [{{"what": "...", "where": "<part of the picture>", "severity": "major" | "minor", "fix": "..."}}],
+ "verdict": "pass" | "fail", "summary": "..."}}
+(scores 1-10: match = how closely the things and people match their references.)
+"""
+
+CRITIC_SHOTS = """You are an independent supervising editor checking a live-action film shot by shot, for the audience.
+Missing a real fault is worse than reporting a doubtful one. A single wrong shot spoils a film however good the rest
+is, so judge every shot on its own.
+
+## What the film is
+{story}
+
+## The film
+{duration:.2f} s, {nshots} shots. Open EVERY file listed here with your image viewer (view_image) (this is checked):
+{listing}
+- shot_NN.jpg: one image per shot: its middle frame large, its first and last frames small below, labelled with the
+  shot number and its times.
+{ground}
+
+For EVERY shot, compare what it shows with the references and the cast, part by part, as an expert would:
+- every real thing in it: silhouette, proportions, the number, shape, size and placement of each part as the
+  reference photos show them, its size against people and other things;
+- every person: the same face, hair and costume as their sheet; plausible size against what they stand in or by;
+- anything strange or impossible: duplicated, merged or oversized parts, things passing through each other, a part
+  where the reference has none, impossible geometry, text, flags or insignia;
+- inside the shot: does a thing or person change shape or size between its first, middle and last frame?
+Severity: major = anyone paying attention, or anyone who knows the thing, would see it is wrong; minor = only an expert.
+
+Your FINAL message must end with exactly one JSON object (no code fence), with EVERY shot in "shots":
+{{"scores": {{"overall": n}},
+ "shots": [{{"shot": n, "t": "<start>-<end>", "ok": "yes" | "no",
+            "faults": [{{"what": "...", "severity": "major" | "minor", "fix": "..."}}]}}],
+ "verdict": "<the shots that most need fixing, and how>"}}
+(overall 1-10: how free of faults the shots are, the worst shots weighing most.)
+"""
+
+
+def _ground_into(mat, max_things=8, per=3):
+    """one contact image per kept reference subject and one per cast member, copied into the review materials"""
+    from PIL import Image
+    files = []
+    for root in (REFS, os.path.join(WORK, "bible", "refs")):
+        if not os.path.isdir(root):
+            continue
+        for d in sorted(glob.glob(os.path.join(root, "*"))):
+            name = os.path.basename(d)
+            if not os.path.isdir(d) or name.startswith("_") or len(files) >= max_things:
+                continue
+            ims = sorted(glob.glob(os.path.join(d, "*.jpg")) + glob.glob(os.path.join(d, "*.png")))[:per]
+            if not ims:
+                continue
+            tiles = []
+            for f in ims:
+                im = Image.open(f).convert("RGB")
+                im.thumbnail((640, 480))
+                tiles.append(label(im, f"{name}: {os.path.basename(f)}"))
+            out_p = os.path.join(mat, f"ref_{name}.jpg")
+            if not os.path.exists(out_p):
+                files.append(tile(tiles, len(tiles), out_p))
+    for cj in sorted(glob.glob(os.path.join(WORK, "cast", "*", "cast.json")))[:6]:
+        nm = os.path.basename(os.path.dirname(cj))
+        mv = (_load_json(cj, {}) or {}).get("views", {})
+        tiles = []
+        for v in ("front", "full_body"):
+            if mv.get(v) and os.path.exists(mv[v]):
+                im = Image.open(mv[v]).convert("RGB")
+                im.thumbnail((480, 640))
+                tiles.append(label(im, f"{nm} ({v})"))
+        if tiles:
+            files.append(tile(tiles, len(tiles), os.path.join(mat, f"cast_{nm}.jpg")))
+    return files
+
+
+def _critic_mat(path):
+    digest = sha(path)
+    n, mat = _critic_slot(digest)
+    return digest, n, mat
+
+
+def _critic_slot(digest):
+    """claim the next review number atomically: critics may run in parallel (seams + long, film + motion)"""
+    rd = os.path.join(WORK, "review")
+    os.makedirs(rd, exist_ok=True)
+    n = len(glob.glob(os.path.join(rd, "critic-*.json"))) + 1
+    while True:
+        mat = os.path.join(rd, f"critic-{digest[:8]}-{n}")
+        if not glob.glob(os.path.join(rd, f"critic-*-{n}.json")):
+            try:
+                os.mkdir(mat)
+                return n, mat
+            except FileExistsError:
+                pass
+        n += 1
+
+
+def _critic_save(a, focus, digest, n, mat, files, res, missing, t0, extra=None):
+    rec = {"video": a.video, "sha256": digest, "focus": focus, "status": "done" if res and not missing else "incomplete",
+           "model": os.environ.get("FILM_CRITIC_MODEL", "gpt-6.3-astra"), "seconds": round(time.time() - t0),
+           "materials": mat, "images": len(files), "missing_views": [os.path.basename(f) for f in missing],
+           **(extra or {}), **(res or {})}
+    path = os.path.join(WORK, "review", f"critic-{digest[:8]}-{n}.json")
+    json.dump(rec, open(path, "w"), indent=1, ensure_ascii=False)
+    return rec, path
+
+
+def _critic_plate(a):
+    from PIL import Image
+    t0 = time.time()
+    digest, n, mat = _critic_mat(a.video)
+    im = Image.open(a.video).convert("RGB")
+    full = im.copy()
+    full.thumbnail((1600, 1600))
+    full.save(os.path.join(mat, "plate_full.jpg"), quality=92)
+    W, Hh = im.size
+    for k, (x, y) in enumerate(((0, 0), (W // 2, 0), (0, Hh // 2), (W // 2, Hh // 2))):
+        q = im.crop((x, y, x + W // 2, y + Hh // 2)).resize((W, Hh), Image.LANCZOS)
+        q.thumbnail((1600, 1600))
+        q.save(os.path.join(mat, f"plate_q{k + 1}.jpg"), quality=92)
+    files = sorted(glob.glob(os.path.join(mat, "plate_*.jpg"))) + _ground_into(mat)
+    prompt = CRITIC_PLATE.format(note=a.note or "(not given)", listing="\n".join(f"- {f}" for f in files),
+                                 ground=CRITIC_GROUND_FILES)
+    open(os.path.join(mat, "prompt.md"), "w").write(prompt)
+    res, missing = _run_critic(prompt, files, mat)
+    if res and str(res.get("verdict", "")).lower() not in ("pass", "fail"):
+        res["verdict"] = "fail" if any(f.get("severity") == "major" for f in res.get("faults", []) if isinstance(f, dict)) else "pass"
+    rec, path = _critic_save(a, "plate", digest, n, mat, files, res, missing, t0, {"note": a.note})
+    out({k: rec.get(k) for k in ("status", "verdict", "faults", "summary", "scores", "missing_views", "seconds")} | {"saved": path})
+
+
+def _critic_shots(a):
+    from PIL import Image
+    t0 = time.time()
+    info = probe(a.video)
+    digest, n, mat = _critic_mat(a.video)
+    mo = analyse_motion(a.video)
+    shots = mo["shots"][:40]
+    for k, r in enumerate(shots):
+        t_a, t_b = r["t"], min(info["duration"] - 0.05, r["t"] + r["seconds"])
+        mid = min(info["duration"] - 0.05, t_a + r["seconds"] / 2)
+        big = Image.fromarray(next(frames(a.video, start=mid, n=1)))
+        big.thumbnail((1280, 1280))
+        small = []
+        for t in (t_a + 0.05, max(t_a, t_b - 0.1)):
+            sm = Image.fromarray(next(frames(a.video, start=t, n=1)))
+            sm.thumbnail((640, 640))
+            small.append(label(sm, f"{tc(t)}"))
+        canvas = Image.new("RGB", (big.width, big.height + small[0].height + 4), (0, 0, 0))
+        canvas.paste(label(big, f"shot {k + 1}  {tc(t_a)}-{tc(t_b)}  (middle {tc(mid)})"), (0, 0))
+        canvas.paste(small[0], (0, big.height + 4))
+        canvas.paste(small[1], (big.width - small[1].width, big.height + 4))
+        canvas.save(os.path.join(mat, f"shot_{k + 1:02d}.jpg"), quality=90)
+    files = sorted(glob.glob(os.path.join(mat, "shot_*.jpg"))) + _ground_into(mat)
+    brief = a.brief or os.path.join(WORK, "story.md")
+    story = open(brief).read() if os.path.exists(brief) else "(none)"
+    prompt = CRITIC_SHOTS.format(story=story[:6000], duration=info["duration"], nshots=len(shots),
+                                 listing="\n".join(f"- {f}" for f in files), ground=CRITIC_GROUND_FILES)
+    open(os.path.join(mat, "prompt.md"), "w").write(prompt)
+    res, missing = _run_critic(prompt, files, mat)
+    rec, path = _critic_save(a, "shots", digest, n, mat, files, res, missing, t0, {"brief": brief})
+    bad = [x for x in rec.get("shots", []) if isinstance(x, dict) and x.get("ok") == "no"]
+    out({k: rec.get(k) for k in ("status", "scores", "verdict", "missing_views", "seconds")} |
+        {"bad_shots": bad, "saved": path})
+
+
+def _major_shots(rec):
+    bad = []
+    for x in rec.get("shots", []) or []:
+        if not isinstance(x, dict):
+            continue
+        maj = [f for f in x.get("faults", []) if isinstance(f, dict) and f.get("severity") == "major"]
+        if maj:
+            bad.append(f"shot {x.get('shot')} ({x.get('t')}): " + "; ".join(f.get("what", "") for f in maj))
+    return bad
+
+
+def _shots_problem(film, elapsed, hours):
+    if os.environ.get("FILM_SHOT_GATE") != "1":
+        return None
+    rec = _reviews(film, "shots")
+    if rec is None:
+        return "shot review: no completed review of the current file: run film critic /work/film.mp4 --focus shots"
+    bad = _major_shots(rec)
+    if bad and elapsed < hours:
+        return ("shot review: shots with major faults (each must be fixed, whatever the overall scores): " + " | ".join(bad) +
+                f". Fix the plate or take behind each one (film critic PLATE --focus plate first), re-cut and ask again "
+                f"({elapsed:.1f} of {hours:g} h used)")
+    return None
+
+
+def _plate_gate(paths):
+    """H3 copies its pictures: no take from a picture that has not passed a plate review"""
+    if os.environ.get("FILM_PLATE_GATE") != "1":
+        return
+    st = os.path.join(WORK, ".film", "start")
+    if os.path.exists(st) and (time.time() - float(open(st).read())) / 3600 >= float(os.environ.get("FILM_HOURS", "8")):
+        return                                   # wrap-up: no new reviews needed to finish
+    for p in paths:
+        if not p:
+            continue
+        ap = os.path.abspath(p)
+        if ap.startswith(os.path.join(WORK, "cast") + "/") or ap.startswith(os.path.join(WORK, "handoff") + "/"):
+            continue                             # canonical cast sheets and the previous segment's own frames
+        if not ap.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+            continue
+        rec = _reviews(ap, "plate")
+        if rec is None:
+            die(f"{p} has no plate review. H3 copies whatever a picture shows, so every picture is checked against your "
+                f"reference photos and the cast first: film critic {p} --focus plate --note 'what the shot is for' "
+                f"(1-3 minutes; keep reference photos of every real thing in /work/refs/THING/ so it can compare)")
+        if str(rec.get("verdict", "")).lower() != "pass":
+            fl = "; ".join(f.get("what", "") for f in rec.get("faults", []) if isinstance(f, dict) and f.get("severity") == "major")
+            die(f"{p} failed its plate review: {fl or rec.get('summary', '')}. Make a corrected picture (FLUX with the "
+                f"reference photos as --ref, another seed, a clearer prompt, or paint/composite the fix), review it, then use it")
+
+
+def _speech_problem(film, elapsed, hours):
+    lines = _script_lines()
+    if not lines:
+        return None
+    rec = _load_json(_speech_path(film))
+    if not rec or rec.get("sha256") != sha(film) or "match" not in rec:
+        return "speech check: no check of the current film.mp4: run film speech /work/film.mp4"
+    m = rec["match"]
+    if m.get("all_found") or elapsed >= hours:
+        return None
+    miss = [f"{l['speaker']}: \"{l['text']}\" (heard: \"{l.get('heard') or ''}\")" for l in m.get("lines", []) if not l.get("found")]
+    return (f"speech check: {m.get('found')} of {m.get('total')} scripted lines are clearly spoken in film.mp4; missing or "
+            f"garbled: {'; '.join(miss)}. Re-take those shots with the lines in the H3 speaker format (skill h3, Dialogue) "
+            f"and check the take with film speech TAKE before cutting it in ({elapsed:.1f} of {hours:g} h used)")
+
+
+def _bitrate_problem(film, dur):
+    mb = _mbps(film, dur)
+    if mb > MAX_MBPS:
+        return (f"{os.path.basename(film)} is {mb:.0f} Mbit/s; keep it at most {MAX_MBPS:g} (re-encode with libx264 -crf 18-20 "
+                f"-preset medium; the disk is shared)")
+    return None
+
+
+def _gate_plan(probs, elapsed, hours, need):
+    need_story = float(os.environ.get("FILM_STORY_MIN", str(need)))
+    sp_ = os.path.join(WORK, "screenplay.md")
+    if not os.path.exists(sp_):
+        probs.append("no /work/screenplay.md: write the screenplay (see the show section of AGENTS.md)")
+    else:
+        keys = ("premise", "clarity", "logic", "excitement", "overall") + (("characters", "dialogue") if DIALOGUE else ())
+        p = _score_problem("story critic (screenplay)", _reviews(sp_, "story"), keys, need_story, elapsed, hours,
+                           "film critic /work/screenplay.md --focus story")
+        p and probs.append(p)
+    sp2, stats = _show_problems()
+    probs += sp2
+    if DIALOGUE and stats:
+        probs += _voice_ref_problems(stats.get("speakers") or [])
+    for f in ("look.md", "sound.md") + (("voices.md",) if DIALOGUE else ()):
+        if not os.path.exists(os.path.join(WORK, "bible", f)):
+            probs.append(f"no /work/bible/{f}")
+    # every crew copies the place plates: a wrong plate is wrong in every segment, so each one passes a plate review
+    if os.environ.get("FILM_PLATE_GATE") == "1" and elapsed < hours:
+        bad, unrev = [], []
+        for pl in sorted(glob.glob(os.path.join(WORK, "bible", "places", "*", "*.png"))):
+            rec = _reviews(pl, "plate")
+            rel = os.path.relpath(pl, WORK)
+            if rec is None:
+                unrev.append(rel)
+            elif str(rec.get("verdict", "")).lower() != "pass":
+                fl = "; ".join(f.get("what", "") for f in rec.get("faults", []) if isinstance(f, dict) and f.get("severity") == "major")
+                bad.append(f"{rel} ({fl[:200] or rec.get('summary', '')[:200]})")
+        if unrev:
+            probs.append(f"{len(unrev)} place plate(s) have no plate review; every segment crew copies these, so each is "
+                         f"checked against the reference photos first: film critic PLATE --focus plate --note 'what the "
+                         f"place is' (run several in the background): {', '.join(unrev[:12])}")
+        if bad:
+            probs.append(f"place plate(s) failed their plate review; replace them with corrected pictures (FLUX with the "
+                         f"reference photos as --ref, another seed, a clearer prompt) and review again, or remove them: "
+                         + "; ".join(bad[:8]))
+    nt = os.path.join(WORK, "notes.md")
+    txt = open(nt).read() if os.path.exists(nt) else ""
+    segp = os.path.join(WORK, "segments.json")
+    if not txt or (os.path.exists(segp) and os.path.getmtime(nt) < os.path.getmtime(segp)):
+        probs.append("notes.md is missing or older than segments.json")
+    elif "## Sources" not in txt:
+        probs.append("notes.md needs a '## Sources' section")
+    elif os.path.exists(os.path.join(REFS, "sources.jsonl")) and any(
+            (json.loads(l).get("page") or "") not in txt for l in open(os.path.join(REFS, "sources.jsonl")) if l.strip()):
+        probs.append("notes.md '## Sources' must list every reference photo you kept: paste the output of film refs sources")
+    return {"show": stats}
+
+
+def _gate_edit(probs, elapsed, hours, need):
+    film = os.path.join(WORK, "film.mp4")
+    target = float(os.environ.get("FILM_SECONDS", "1800"))
+    if not os.path.exists(film):
+        probs.append("film.mp4 does not exist: write /work/edit.json and run film assemble")
+        return {}
+    i = probe(film)
+    if abs(i["duration"] - target) > 0.05 * target:
+        probs.append(f"film.mp4 is {i['duration']:.0f} s; it must be {target:.0f} s within 5 %")
+    if (i["width"], i["height"]) != (1920, 1080) or abs(i["fps"] - 24) > 0.01 or i["video_codec"] != "h264" or not i["audio"]:
+        probs.append("film.mp4 must be 1920x1080, 24 fps, H.264 with an audio track (film assemble makes it so)")
+    p = _bitrate_problem(film, i["duration"])
+    p and probs.append(p)
+    E = _load_json(os.path.join(WORK, "edit.json"), {}) or {}
+    S = _load_json(os.path.join(WORK, "segments.json"), {}) or {}
+    used = [s.get("id") for s in E.get("segments", [])]
+    dropped = {d.get("id") for d in E.get("dropped", []) if isinstance(d, dict) and len(str(d.get("why", ""))) > 20}
+    missing = [s.get("id") for s in S.get("segments", []) if s.get("id") not in used and s.get("id") not in dropped]
+    if missing:
+        probs.append(f"edit.json leaves out segments {', '.join(missing)}: use them, or list them under \"dropped\" with "
+                     f"a \"why\"")
+    seams = _reviews(film, "seams")
+    p = _score_problem("seams critic", seams, ("continuity", "overall"), need, elapsed, hours,
+                       "film critic /work/film.mp4 --focus seams")
+    p and probs.append(p)
+    lng = _reviews(film, "long")
+    p = _score_problem("film critic (whole film)", lng, ("story", "characters", "consistency", "overall"), need, elapsed,
+                       hours, "film critic /work/film.mp4 --focus long")
+    p and probs.append(p)
+    au = _load_json(os.path.join(WORK, "review", f"audio-{sha(film)[:8]}.json"))
+    if not au:
+        probs.append("sound: no audio report of the current film.mp4: run film audio /work/film.mp4")
+    elif elapsed < hours:
+        lufs, tp = au.get("integrated_lufs"), au.get("true_peak_dbtp")
+        if lufs is None or not -18 <= lufs <= -13 or (tp is not None and tp > -1.0):
+            probs.append(f"sound: integrated loudness {lufs} LUFS, true peak {tp} dBTP; deliver -16 LUFS (-18 to -13) with "
+                         f"true peak at most -1 dBTP (normalise the final mix; keep dialogue on top)")
+    pend = [r for r in (_load_json(f, {}) for f in glob.glob(os.path.join(WORK, ".film", "redo", "*.json")))
+            if r.get("status") not in ("done", "failed")]
+    if pend and elapsed < hours:
+        probs.append(f"redos still running: {', '.join(r['id'] for r in pend)} (they land in /work/segments/; re-assemble "
+                     f"when they do)")
+    nt = os.path.join(WORK, "notes.md")
+    txt = open(nt).read() if os.path.exists(nt) else ""
+    if not txt or os.path.getmtime(nt) < os.path.getmtime(film):
+        probs.append("notes.md is missing or older than film.mp4")
+    else:
+        for sec in ("## Sources", "## Segments", "## Sound"):
+            if sec not in txt:
+                probs.append(f"notes.md needs a '{sec}' section")
+    return {"seams_critic": None if seams is None else seams.get("scores"),
+            "film_critic": None if lng is None else lng.get("scores")}
+
+
+# ---------------------------------------------------------------- the finish gate
+def _reviews(path, focus):
+    """completed critic reviews of this exact file (by sha256) with this focus"""
+    digest = sha(path)
+    recs = []
+    for f in glob.glob(os.path.join(WORK, "review", f"critic-{digest[:8]}-*.json")):
+        try:
+            r = json.load(open(f))
+        except Exception:
+            continue
+        if r.get("sha256") == digest and r.get("status") == "done" and r.get("focus", "film") == focus:
+            recs.append(r)
+    return max(recs, key=lambda r: (r.get("scores") or {}).get("overall", 0), default=None)
+
+
+def _score_problem(what, rec, keys, need, elapsed, hours, cmd):
+    if rec is None:
+        return f"{what}: no completed review of the current file: run {cmd}"
+    if elapsed >= hours:
+        return None
+    sc = rec.get("scores") or {}
+    low = [f"{k} {sc.get(k)}" for k in keys if (sc.get(k) or 0) < need]
+    if low:
+        return (f"{what}: the critic scored it below {need:g} on {', '.join(low)}. Its notes: {rec.get('verdict', '')} "
+                f"Fix them, re-render and ask again ({elapsed:.1f} of {hours:g} h used)")
+    return None
+
+
+def _rig_problem(path, what, explained):
+    """a saved `film joints --save` report: no teleports or foot slides unless explained"""
+    if not os.path.exists(path):
+        return (f"{what}: no rig check: export the motion (/harness/blender/export_motion.py) and run "
+                f"film joints MOTION.json --save {path}")
+    try:
+        j = json.load(open(path))
+        sm = j["summary"]
+    except Exception:
+        return f"{what}: {path} is not a film joints --save report"
+    bad = [f"{k} {sm.get(k)}" for k in ("teleport_frames", "foot_slide_spans") if sm.get(k)]
+    if bad and not explained:
+        return (f"{what}: the rig check found {', '.join(bad)}: fix them (lock planted feet, remove jumps) or explain "
+                f"each one where the playbook says")
+    return None
+
+
+def _disk_problem():
+    budget = float(os.environ.get("FILM_DISK_GB", "30"))
+    try:
+        used = int(subprocess.run(["du", "-sk", WORK], capture_output=True, text=True, timeout=300).stdout.split()[0]) / 1e6
+    except Exception:
+        return None, None
+    if used > budget:
+        return used, (f"/work uses {used:.1f} GB, over the {budget:g} GB budget (the disk is shared): delete frame "
+                      f"sequences and tests you have encoded or no longer need")
+    return used, None
+
+
+def _gate_film(probs, elapsed, hours, need):
+    target = float(os.environ.get("FILM_SECONDS", "15"))
+    need_motion = float(os.environ.get("FILM_MOTION_MIN", str(need)))
+    film = os.path.join(WORK, "film.mp4")
+    notes = os.path.join(WORK, "notes.md")
+    crit = mcrit = None
+    if not os.path.exists(film):
+        probs.append("film.mp4 does not exist")
+        return {}
+    i = probe(film)
+    if abs(i["duration"] - target) > 0.3:
+        probs.append(f"film.mp4 is {i['duration']} s; it must be {target:g} s (within 0.3 s)")
+    if (i["width"], i["height"]) != (1920, 1080) or abs(i["fps"] - 24) > 0.01:
+        probs.append(f"film.mp4 is {i['width']}x{i['height']} at {i['fps']} fps; it must be 1920x1080 at 24 fps")
+    if i["video_codec"] != "h264" or not i["audio"]:
+        probs.append("film.mp4 must be H.264 with an audio track")
+    crit = _reviews(film, "film")
+    need_story = float(os.environ.get("FILM_STORY_MIN", str(need)))
+    seg = os.environ.get("FILM_MODE") == "segment"
+    p = _bitrate_problem(film, i["duration"])
+    p and probs.append(p)
+    if DIALOGUE:
+        p = _speech_problem(film, elapsed, hours)
+        p and probs.append(p)
+        p = _voice_problem(film, elapsed, hours)
+        p and probs.append(p)
+    p = _shots_problem(film, elapsed, hours)
+    p and probs.append(p)
+    if os.environ.get("FILM_MODE") == "segment" or os.environ.get("FILM_IDENTITY") == "1":
+        p = _identity_problem(film, elapsed, hours)
+        p and probs.append(p)
+    plan = os.path.join(WORK, "story-plan.md")
+    if seg:
+        pass                                   # the show's screenplay was reviewed; the segment brief is the plan
+    elif not os.path.exists(plan):
+        probs.append("no /work/story-plan.md: write the story plan (see the playbook) and get it reviewed with "
+                     "film critic /work/story-plan.md --focus story")
+    else:
+        p = _score_problem("story critic (plan)", _reviews(plan, "story"),
+                           ("premise", "clarity", "logic", "excitement", "overall"), need_story, elapsed, hours,
+                           "film critic /work/story-plan.md --focus story")
+        p and probs.append(p)
+    p = _score_problem("film critic", crit, ("overall", "faces"), need, elapsed, hours, "film critic /work/film.mp4")
+    p and probs.append(p)
+    p = _score_problem("film critic (story on screen)", crit, ("story", "readability"), need_story, elapsed, hours,
+                       "film critic /work/film.mp4")
+    p and probs.append(p)
+    p = _score_problem("film critic (space)", crit, ("space",), need_motion, elapsed, hours, "film critic /work/film.mp4")
+    p and probs.append(p)
+    need_obj = float(os.environ.get("FILM_OBJECTS_MIN", str(need)))
+    if crit is not None and elapsed < hours:
+        ob = (crit.get("scores") or {}).get("objects")
+        if ob is not None and ob < need_obj:
+            bad = "; ".join(f"{o.get('thing')} ({o.get('match')}): {o.get('off')}" for o in (crit.get("objects") or [])
+                            if isinstance(o, dict) and (o.get("match") or 0) < need_obj)
+            probs.append(f"film critic (objects): real things scored {ob} (< {need_obj:g}): {bad or crit.get('verdict', '')} "
+                         f"Get references of each (playbook bar 4), rebuild or restage, re-render and ask again "
+                         f"({elapsed:.1f} of {hours:g} h used)")
+        sc_ = (crit.get("scores") or {}).get("scale")
+        if sc_ is not None and sc_ < need_obj:
+            bad = "; ".join(f"{o.get('at')} {o.get('pair')}: expected {o.get('expected')}, seen {o.get('seen')}"
+                            for o in (crit.get("scale") or []) if isinstance(o, dict) and o.get("ok") == "no")
+            probs.append(f"film critic (scale): size ratios scored {sc_} (< {need_obj:g}): {bad or crit.get('verdict', '')} "
+                         f"Fix the sizes against the real numbers (playbook bar 4: real-scale layout with a person "
+                         f"stand-in, person and thing in one picture, measure on stills), re-render and ask again "
+                         f"({elapsed:.1f} of {hours:g} h used)")
+    pmin = os.environ.get("FILM_PHOTOREAL_MIN")
+    if pmin:
+        p = _score_problem("film critic (photorealism)", crit, ("photoreal", "look"), float(pmin), elapsed, hours,
+                           "film critic /work/film.mp4")
+        p and probs.append(p)
+    vmin = os.environ.get("FILM_VFX_MIN")
+    if vmin and float(vmin) > 0:
+        vrec = _reviews(film, "vfx")
+        if vrec is None:
+            probs.append("vfx critic: no completed review of the current file: run film critic /work/film.mp4 --focus vfx")
+        elif elapsed < hours:
+            sc = vrec.get("scores") or {}
+            low = [f"{k} {sc.get(k)}" for k in ("explosions", "fire_smoke", "water", "damage", "vehicles", "integration", "period",
+                                                  "overall") if sc.get(k) is not None and sc.get(k) < float(vmin)]
+            if low:
+                probs.append(f"vfx critic: scored below {float(vmin):g} on {', '.join(low)}. Its notes: "
+                             f"{vrec.get('verdict', '')} Fix them (see the vfx skill), re-render and ask again "
+                             f"({elapsed:.1f} of {hours:g} h used)")
+    mcrit = _reviews(film, "motion")
+    p = _score_problem("motion critic", mcrit, ("motion", "contacts", "overall"), need_motion, elapsed, hours,
+                       "film critic /work/film.mp4 --focus motion")
+    p and probs.append(p)
+    nt = open(notes).read() if os.path.exists(notes) else ""
+    if not seg or os.path.exists(os.path.join(WORK, "review", "joints-final.json")) or glob.glob(os.path.join(WORK, "**", "*.blend"), recursive=True):
+        p = _rig_problem(os.path.join(WORK, "review", "joints-final.json"), "rig check of the final scenes",
+                         "## Rig check" in nt)
+        p and probs.append(p)
+    if not nt or os.path.getmtime(notes) < os.path.getmtime(film):
+        probs.append("notes.md is missing or older than film.mp4")
+    elif "## Sources" not in nt:
+        probs.append("notes.md needs a '## Sources' section (every downloaded asset with its URL and license, or 'none')")
+    elif os.path.exists(os.path.join(REFS, "sources.jsonl")) and any(
+            (json.loads(l).get("page") or "") not in nt for l in open(os.path.join(REFS, "sources.jsonl")) if l.strip()):
+        probs.append("notes.md '## Sources' must list every reference photo you kept (its page URL and license): paste "
+                     "the output of film refs sources")
+    elif crit is not None and (crit.get("scores") or {}).get("objects") is not None and "## Real objects" not in nt:
+        probs.append("notes.md needs a '## Real objects' section: each real-world thing on screen, its references and key "
+                     "facts (real dimensions, distinctive features), and how you checked your version against them")
+    return {"critic": None if crit is None else crit.get("scores"),
+            "motion_critic": None if mcrit is None else mcrit.get("scores")}
+
+
+def _gate_cast(probs, elapsed, hours, need):
+    lib = os.path.join(WORK, "library")
+    man = os.path.join(lib, "manifest.json")
+    req_p = os.path.join(WORK, ".film", "required.json")
+    req = json.load(open(req_p)) if os.path.exists(req_p) else {"characters": [], "motions": []}
+    if not os.path.exists(man):
+        probs.append("library/manifest.json does not exist")
+        return {}
+    try:
+        M = json.load(open(man))
+    except Exception as e:
+        probs.append(f"library/manifest.json does not parse: {e}")
+        return {}
+    status = {}
+    for kind, focus, keys in (("characters", "faces", ("faces", "hair", "life", "overall")),
+                              ("motions", "motion", ("motion", "contacts", "overall"))):
+        items = {x.get("id"): x for x in M.get(kind, []) if isinstance(x, dict)}
+        for rid in req.get(kind, []):
+            if rid not in items:
+                probs.append(f"{kind}: '{rid}' is required but not in manifest.json")
+        for iid, x in items.items():
+            what = f"{kind[:-1]} {iid}"
+            missing = [k for k in ("blend", "reel", "brief") if not x.get(k) or not os.path.exists(os.path.join(lib, x[k]))]
+            if missing:
+                probs.append(f"{what}: manifest entry missing or pointing at missing files: {', '.join(missing)}")
+                continue
+            reel = os.path.join(lib, x["reel"])
+            rec = _reviews(reel, focus)
+            p = _score_problem(what, rec, keys, need, elapsed, hours,
+                               f"film critic /work/library/{x['reel']} --focus {focus} --brief /work/library/{x['brief']}")
+            p and probs.append(p)
+            pmin = os.environ.get("FILM_PHOTOREAL_MIN")
+            if pmin and kind == "characters":
+                p = _score_problem(f"{what} (photorealism)", rec, ("photoreal",), float(pmin), elapsed, hours,
+                                   f"film critic /work/library/{x['reel']} --focus faces --brief /work/library/{x['brief']}")
+                p and probs.append(p)
+            if kind == "motions":
+                jp = os.path.join(lib, x.get("joints") or f"motions/{iid}/joints.json")
+                p = _rig_problem(jp, what, bool(x.get("joints_notes")))
+                if not p and os.path.getmtime(jp) < os.path.getmtime(os.path.join(lib, x["blend"])) - 60:
+                    p = f"{what}: {os.path.relpath(jp, lib)} is older than its .blend: run the rig check again"
+                p and probs.append(p)
+            status[iid] = None if rec is None else rec.get("scores")
+    rd = os.path.join(lib, "README.md")
+    rt = open(rd).read() if os.path.exists(rd) else ""
+    for sec in ("## Use", "## Sources"):
+        if sec not in rt:
+            probs.append(f"library/README.md needs a '{sec}' section")
+    if elapsed >= hours and "## Limits" not in rt:
+        probs.append("library/README.md needs a '## Limits' section: what still falls short, item by item")
+    return {"items": status}
+
+
+def cmd_gate(a):
+    probs = []
+    hours = float(os.environ.get("FILM_HOURS", "8"))
+    need = float(os.environ.get("FILM_MIN_SCORE", "7"))
+    mode = os.environ.get("FILM_MODE", "film")
+    st = os.path.join(WORK, ".film", "start")
+    elapsed = (time.time() - float(open(st).read())) / 3600 if os.path.exists(st) else 0.0
+    extra = {"cast": _gate_cast, "plan": _gate_plan, "edit": _gate_edit}.get(mode, _gate_film)(probs, elapsed, hours, need)
+    used, p = _disk_problem()
+    p and probs.append(p)
+    ck = os.path.join(WORK, ".film", "cpu-killed.jsonl")
+    if os.path.exists(ck):
+        recs = [json.loads(l) for l in open(ck) if l.strip()]
+        if recs:
+            probs.append(f"{len(recs)} process(es) were stopped for heavy CPU use (the CPUs are shared by the whole cluster): "
+                         + "; ".join(f"{r['time'][11:16]} {r['program']} ({r['cores']} cores): {r['command'][:120]}" for r in recs[-3:])
+                         + ". Run that work on a GPU instead (the 'Hard rule' table at the top of AGENTS.md: gpurun jobs, "
+                         "film speech, film stems, film h3), then delete /work/.film/cpu-killed.jsonl")
+    # at the deadline, scores become advice; but the run must still deliver its final version once
+    if elapsed >= hours and not os.path.exists(os.path.join(WORK, ".film", "delivered")):
+        probs.append("time is up: deliver your final version now. " + (
+            "Make /work/library consistent (manifest lists only existing items, every reel current and reviewed) "
+            "and update library/README.md" if mode == "cast" else
+            "Make /work/segments.json, the screenplay, the bible and notes.md consistent and complete (film show check)" if mode == "plan" else
+            "Make /work/film.mp4 your best complete cut (film assemble from edit.json), run film critic /work/film.mp4 "
+            "--focus seams and --focus long and film audio on it, and update notes.md" if mode == "edit" else
+            "Make /work/film.mp4 your best complete cut (assemble it from your newest rendered shots if it is older "
+            "than them), run film critic /work/film.mp4 and film critic /work/film.mp4 --focus motion" +
+            (" and --focus vfx" if float(os.environ.get("FILM_VFX_MIN") or 0) > 0 else "") + " on it, "
+            "and update notes.md") + "; then run `touch /work/.film/delivered` to confirm.")
+    res = {"complete": not probs, "mode": mode, "problems": probs, "elapsed_h": round(elapsed, 2), "budget_h": hours,
+           "disk_gb": None if used is None else round(used, 1), **extra}
+    out(res)
+    if not a.check and probs:
+        sys.exit(2)
+
+
+# ---------------------------------------------------------------- H3 (Ref2VA / FL2VA) and FLUX on the GPU pool
+H3_URL = os.environ.get("FILM_H3_URL", "")
+
+
+def _http(method, url, body=None, timeout=120, raw=False):
+    import urllib.request
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json",
+                                 **({"X-Run": os.environ["FILM_RUN"]} if os.environ.get("FILM_RUN") else {})})
+    import urllib.error
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            b = r.read()
+    except urllib.error.HTTPError as e:      # the pool answers errors with a JSON body (e.g. an unknown job: status failed)
+        b = e.read()
+        try:
+            j = json.loads(b or b"{}")
+        except Exception:
+            die(f"pool error {e.code}: {b[:300]!r}")
+        if raw:
+            die(f"pool error {e.code}: {j}")
+        return j
+    return b if raw else json.loads(b or b"{}")
+
+
+def _b64(path):
+    import base64
+    if not os.path.exists(path):
+        die(f"{path} not found")
+    return base64.b64encode(open(path, "rb").read()).decode()
+
+
+def _h3_log(rec):
+    os.makedirs(os.path.join(WORK, "h3"), exist_ok=True)
+    with open(os.path.join(WORK, "h3", "jobs.jsonl"), "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def _h3_pending_cap():
+    """several films share the pool: at most FILM_H3_MAX_PENDING of this film's takes queued or running at once"""
+    cap = int(os.environ.get("FILM_H3_MAX_PENDING", "0") or 0)
+    lp = os.path.join(WORK, "h3", "jobs.jsonl")
+    if cap <= 0 or not os.path.exists(lp):
+        return
+    fin_p = os.path.join(WORK, "h3", "finished.txt")
+    fin = set(open(fin_p).read().split()) if os.path.exists(fin_p) else set()
+    pending = []
+    for l in open(lp):
+        try:
+            r = json.loads(l)
+        except Exception:
+            continue
+        j = r.get("job")
+        if not j or j in fin or time.time() - r.get("t", 0) > 4 * 3600:
+            continue
+        try:
+            st = _http("GET", f"{H3_URL}/v1/videos/{j}", timeout=30).get("status")
+        except Exception:
+            st = "unknown"
+        if st in ("completed", "succeeded", "done", "failed", "error", "cancelled"):
+            fin.add(j)
+        else:
+            pending.append(j)
+    open(fin_p, "w").write("\n".join(sorted(fin)))
+    if len(pending) >= cap:
+        die(f"{len(pending)} of your H3 takes are still queued or running ({', '.join(pending)}); the pool is shared by "
+            f"several films, so at most {cap} at a time. Wait for one (film h3 get JOB --out FILE --wait 900, in the "
+            f"background) and review it, then submit the next")
+
+
+def _h3_wait(job, out_path, wait):
+    t0 = time.time()
+    st = {}
+    while time.time() - t0 < wait:
+        try:
+            st = _http("GET", f"{H3_URL}/v1/videos/{job}", timeout=30)
+        except Exception as e:
+            st = {"status": "unreachable", "error": str(e)[:200]}
+        if st.get("status") in ("completed", "succeeded", "done", "failed", "error", "cancelled"):
+            break
+        time.sleep(10)
+    s_ = st.get("status")
+    if s_ in ("completed", "succeeded", "done"):
+        b = _http("GET", f"{H3_URL}/v1/videos/{job}/content", timeout=600, raw=True)
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        open(out_path, "wb").write(b)
+        return {"job": job, "status": "done", "out": out_path, "seconds_waited": round(time.time() - t0),
+                "next": f"review it: film sheets {out_path}; film strip {out_path} --at T"}
+    return {"job": job, "status": s_ or "unknown", "detail": {k: st.get(k) for k in ("error", "progress", "queue_position", "eta") if st.get(k) is not None},
+            "next": f"film h3 get {job} --out {out_path} (renders take about 6-12 minutes on an L40, plus any queue)"}
+
+
+def _prompt_arg(a):
+    if a.prompt_file:
+        return open(a.prompt_file).read()
+    if a.prompt:
+        return a.prompt
+    die("give --prompt or --prompt-file")
+
+
+def cmd_h3(a):
+    if not H3_URL:
+        die("H3 is not enabled for this film")
+    if a.h3cmd == "pool":
+        h = _http("GET", f"{H3_URL}/healthz", timeout=20)
+        out({"gpus": sum(1 for v in (h.get("gpus") or {}).values() if not v.get("drained")), "queued": h.get("queued"), "queued_by_kind": h.get("queued_by_kind"),
+             "per_gpu": {g: f"{'busy' if v.get('job') else 'idle'} ({v.get('active')})" for g, v in (h.get("gpus") or {}).items()
+                         if not v.get("drained")}})
+        return
+    if a.h3cmd == "get":
+        out(_h3_wait(a.job, a.out, a.wait)); return
+    if a.h3cmd in ("check", "match"):
+        (cmd_h3_check if a.h3cmd == "check" else cmd_h3_match)(a); return
+    if a.h3cmd in ("cast", "restyle"):
+        (cmd_h3_cast if a.h3cmd == "cast" else cmd_h3_restyle)(a); return
+    if a.h3cmd == "join":
+        import cv2
+        tl = list(frames(a.tail, size=(160, 90), gray=True))
+        ov = list(frames(a.video, size=(160, 90), gray=True))
+        if not tl or not ov:
+            die("could not read the tail or the output")
+        last = tl[-1].astype(float)
+        diffs = [float(np.abs(f.astype(float) - last).mean()) for f in ov[:min(len(ov), len(tl) + 24)]]
+        best = int(np.argmin(diffs))
+        first_vs_tail0 = float(np.abs(ov[0].astype(float) - tl[0].astype(float)).mean())
+        starts_at_join = best <= 3 and diffs[0] <= first_vs_tail0
+        out({"video": a.video, "tail": a.tail, "output_frames": len(ov), "first_frame_vs_tail_end": round(diffs[0], 1),
+             "first_frame_vs_tail_start": round(first_vs_tail0, 1), "best_match_to_tail_end": best,
+             "best_match_diff": round(diffs[best], 1), "starts_at_join": starts_at_join,
+             "advice": "the output continues from the tail's last frame" if starts_at_join else
+                       f"the output replays the tail first: the join is near frame {best}; cut the frames before it "
+                       f"(e.g. ffmpeg -ss {(best + 1) / 24:.3f}) or render again with the continuation wording of the h3 skill"})
+        return
+    if a.h3cmd == "tail":
+        fps = probe(a.video)["fps"]
+        end_f = int(round(a.at * fps)); start_f = max(0, end_f - a.frames)
+        cmd = ["ffmpeg", "-v", "error", "-y", "-ss", f"{start_f / fps:.4f}", "-i", a.video, "-frames:v", str(end_f - start_f),
+               "-vf", "scale=1344:768:force_original_aspect_ratio=increase,crop=1344:768", "-r", "24", "-c:v", "libx264", "-crf", "14", "-preset", "fast", "-pix_fmt", "yuv420p"]
+        has_audio = probe(a.video)["audio"] is not None
+        cmd += (["-c:a", "aac", "-ar", "32000", "-ac", "2", "-b:a", "192k"] if has_audio else ["-an"]) + [a.out]
+        subprocess.run(cmd, check=True)
+        out({"tail": a.out, "frames": end_f - start_f, "audio": has_audio,
+             "note": "1344x768 (H3's own size: a tail of another size is treated as a video to copy, not to continue); use as --video with --tail-frames equal to its frame count (73 = 17*4+5)"})
+        return
+    if a.h3cmd == "image":
+        a.ref = (a.ref or []) + _cast_refs(a.cast, views=("front",))
+        if len(a.ref) > 4:
+            die("at most 4 reference images (each --cast adds its front view)")
+        w, h = (int(x) for x in a.size.lower().split("x"))
+        body = {"prompt": _prompt_arg(a), "reference_images": [_b64(r) for r in a.ref], "width": w, "height": h}
+        if a.seed is not None:
+            body["seed"] = a.seed
+        t0 = time.time()
+        b = _http("POST", f"{H3_URL}/generate", body, timeout=1800, raw=True)
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        open(a.out, "wb").write(b)
+        _h3_log({"t": time.time(), "task": "flux", "refs": a.ref, "out": a.out, "prompt": body["prompt"][:4000]})
+        out({"image": a.out, "seconds": round(time.time() - t0, 1), "next": "open it with view_image"})
+        return
+    prompt = _prompt_arg(a)
+    seed = a.seed if a.seed is not None else int.from_bytes(os.urandom(4), "big") % (2 ** 31)
+    target = {"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": float(a.seconds)}
+    if a.h3cmd == "ref2va":
+        a.image = _cast_refs(a.cast) + (a.image or [])
+        if len(a.image) > 4:
+            die("at most 4 reference pictures (each --cast adds its front and full_body views)")
+        refs = [{"type": "image", "image": _b64(p)} for p in a.image]
+        if a.video:
+            v = {"type": "video", "video": _b64(a.video), "with_audio": not a.no_audio}
+            if a.tail_frames:
+                v["tail_frames"] = int(a.tail_frames)
+            refs.append(v)
+        if not refs:
+            die("ref2va needs at least one --image or --video")
+        body = {"task": "ref2va", "prompt": prompt, "seed": seed, "references": refs, "target": target}
+        meta = {"images": a.image, "video": a.video, "tail_frames": a.tail_frames}
+    else:
+        conds = [{"type": "image", "frame": "first", "image": _b64(a.first)}]
+        one = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
+        two = (f"How the reference pictures align with the target video \u2014 Picture 1 (from Shot 1) aligns with the "
+               f"0.00-second mark of the target video; Picture 2 (from Shot 1) aligns with the {float(a.seconds):.2f}-second "
+               f"mark of the target video.")
+        if a.last:
+            conds.append({"type": "image", "frame": "last", "image": _b64(a.last)})
+            # H3 was trained with a two-picture alignment line when a last frame is given
+            if prompt.lstrip().startswith(one):
+                prompt = prompt.replace(one, two, 1)
+            elif not prompt.lstrip().startswith("How the reference pictures align"):
+                prompt = two + "\n\n" + prompt
+        elif not prompt.lstrip().startswith("For the target video"):
+            prompt = one + "\n\n" + prompt
+        body = {"task": "fl2va", "prompt": prompt, "seed": seed, "conditions": conds, "target": target}
+        meta = {"first": a.first, "last": a.last}
+    _plate_gate([a.first, a.last] if a.h3cmd == "fl2va" else (a.image or []))
+    _h3_pending_cap()
+    job = _http("POST", f"{H3_URL}/v1/videos", body, timeout=300).get("id")
+    if not job:
+        die("the pool did not accept the job")
+    _h3_log({"t": time.time(), "job": job, "task": a.h3cmd, "seconds": a.seconds, "seed": seed, "out": a.out, **meta,
+             "prompt": prompt[:6000]})
+    out(_h3_wait(job, a.out, a.wait) if a.wait > 0 else {"job": job, "status": "submitted",
+        "next": f"film h3 get {job} --out {a.out} --wait 600"})
+
+# ---------------------------------------------------------------- cast sheets, restyle, take checks, grade match, shots
+CAST_VIEWS = {
+    "front": ("1024x1024", "head and shoulders, facing the camera straight on, eyes to the lens, relaxed neutral expression"),
+    "three_quarter": ("1024x1024", "head and shoulders, the head turned three-quarters toward camera left, eyes following the turn"),
+    "profile": ("1024x1024", "head and shoulders in a clean left profile"),
+    "full_body": ("768x1344", "full length from the top of the head to the boots, standing relaxed and facing the camera, "
+                              "the whole costume, gear and footwear visible"),
+}
+SFACE_SAME = 0.363          # SFace cosine threshold for "same person" (OpenCV's published value)
+
+
+def _flux(prompt, refs, size, seed, out_path):
+    w, h = (int(x) for x in size.lower().split("x"))
+    body = {"prompt": prompt, "reference_images": [_b64(r) for r in refs], "width": w, "height": h, "seed": int(seed)}
+    b = _http("POST", f"{H3_URL}/generate", body, timeout=1800, raw=True)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    open(out_path, "wb").write(b)
+    _h3_log({"t": time.time(), "task": "flux", "refs": refs, "out": out_path, "seed": int(seed), "prompt": prompt[:4000]})
+    return out_path
+
+
+def _read_rgb(path):
+    from PIL import Image
+    return np.array(Image.open(path).convert("RGB"))
+
+
+class _Faces:
+    """YuNet detection + SFace identity features (OpenCV)."""
+    def __init__(self):
+        import cv2
+        self.cv2 = cv2
+        self.rec = cv2.FaceRecognizerSF.create(os.path.join(H, "models", "face_recognition_sface_2021dec.onnx"), "")
+        self.det = None
+
+    def find(self, rgb, min_px=40):
+        cv2 = self.cv2
+        h, w = rgb.shape[:2]
+        if self.det is None:
+            self.det = face_detector(w, h)
+        self.det.setInputSize((w, h))
+        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        _, faces = self.det.detect(bgr)
+        res = []
+        for fc in (faces if faces is not None else []):
+            if fc[2] < min_px:
+                continue
+            feat = self.rec.feature(self.rec.alignCrop(bgr, fc))
+            res.append({"box": [int(v) for v in fc[:4]], "feat": feat, "score": float(fc[14]) if len(fc) > 14 else 1.0})
+        return res
+
+    def sim(self, f1, f2):
+        return float(self.rec.match(f1, f2, self.cv2.FaceRecognizerSF_FR_COSINE))
+
+
+def _cast_meta(name):
+    p = os.path.join(WORK, "cast", name, "cast.json")
+    if not os.path.exists(p):
+        die(f"no cast sheet for '{name}': make it first with film h3 cast {name} --from IMG --look TEXT")
+    return json.load(open(p))
+
+
+def _cast_refs(names, views=("front", "full_body")):
+    paths = []
+    for n in names or []:
+        m = _cast_meta(n)
+        paths += [m["views"][v] for v in views if v in m["views"] and os.path.exists(m["views"][v])]
+    return paths
+
+
+def _cast_feats(names, fx):
+    """identity features per cast member, from the face views of their sheet"""
+    feats = {}
+    for n in names or []:
+        m = _cast_meta(n)
+        fs = []
+        for v in ("front", "three_quarter"):
+            p = m["views"].get(v)
+            if p and os.path.exists(p):
+                found = fx.find(_read_rgb(p))
+                if found:
+                    fs.append(max(found, key=lambda f: f["box"][2])["feat"])
+        if not fs:
+            die(f"no face found in the cast sheet of '{n}' (front / three_quarter): remake it")
+        feats[n] = fs
+    return feats
+
+
+def _edges(rgb, size=(448, 256)):
+    import cv2
+    g = cv2.cvtColor(cv2.resize(rgb, size, interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
+    g = cv2.GaussianBlur(g, (3, 3), 0)
+    v = float(np.median(g))
+    e = cv2.Canny(g, int(max(0, 0.66 * v)), int(min(255, 1.33 * v)))
+    return e > 0
+
+
+def _layout_score(a_rgb, b_rgb):
+    """how well the edges of b sit on the edges of a (F1 with a 3 px tolerance, 0..1) plus a coarse tone similarity"""
+    import cv2
+    ea, eb = _edges(a_rgb), _edges(b_rgb)
+    k = np.ones((7, 7), np.uint8)
+    da, db = cv2.dilate(ea.astype(np.uint8), k) > 0, cv2.dilate(eb.astype(np.uint8), k) > 0
+    prec = float((eb & da).sum() / max(1, eb.sum()))
+    rec = float((ea & db).sum() / max(1, ea.sum()))
+    f1 = 0.0 if prec + rec == 0 else 2 * prec * rec / (prec + rec)
+    ga = cv2.cvtColor(cv2.resize(a_rgb, (64, 36), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY).astype(float)
+    gb = cv2.cvtColor(cv2.resize(b_rgb, (64, 36), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY).astype(float)
+    tone = float(np.corrcoef(ga.ravel(), gb.ravel())[0, 1])
+    return {"edge_f1": round(f1, 3), "tone_corr": round(tone, 3)}
+
+
+def cmd_h3_cast(a):
+    name = a.name
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        die("cast names: letters, digits, _ and - only")
+    views = [v.strip() for v in a.views.split(",")]
+    bad = [v for v in views if v not in CAST_VIEWS]
+    if bad:
+        die(f"unknown views {bad}; choose from {list(CAST_VIEWS)}")
+    if not a.src or len(a.src) > 3:
+        die("give 1-3 --from images (your Blender render of the character, a portrait, a costume still)")
+    d = os.path.join(WORK, "cast", name)
+    os.makedirs(d, exist_ok=True)
+    seed = a.seed if a.seed is not None else int.from_bytes(os.urandom(4), "big") % (2 ** 31)
+    paths = {}
+    t0 = time.time()
+    for v in views:
+        size, how = CAST_VIEWS[v]
+        prompt = (f"Casting reference photograph of {name}, the same fictional person as in the reference image"
+                  f"{'s' if len(a.src) > 1 else ''}: {a.look}. {how}. Keep the face, hair, build and costume exactly as in the "
+                  f"reference. Plain mid-grey studio backdrop, soft key light with gentle fill, 85 mm lens, sharp focus, "
+                  f"real skin with pores and fine colour variation, wet eyes with catchlights, individual hair strands. "
+                  f"A live-action photograph from a cinema camera, not a render or illustration. No text, logos or insignia.")
+        paths[v] = _flux(prompt, a.src, size, seed, os.path.join(d, f"{v}.png"))
+    fx = _Faces()
+    feats, faces = {}, {}
+    for v, p in paths.items():
+        found = fx.find(_read_rgb(p))
+        faces[v] = len(found)
+        if found:
+            feats[v] = max(found, key=lambda f: f["box"][2])["feat"]
+    src_feat = None
+    for s in a.src:
+        found = fx.find(_read_rgb(s))
+        if found:
+            src_feat = max(found, key=lambda f: f["box"][2])["feat"]; break
+    sims = {}
+    if "front" in feats:
+        sims = {v: round(fx.sim(feats["front"], f), 3) for v, f in feats.items() if v != "front"}
+        if src_feat is not None:
+            sims["source"] = round(fx.sim(feats["front"], src_feat), 3)
+    from PIL import Image
+    ims = []
+    for v, p in paths.items():
+        im = Image.open(p).convert("RGB")
+        im.thumbnail((512, 512))
+        canvas = Image.new("RGB", (512, 512), (40, 40, 40)); canvas.paste(im, ((512 - im.size[0]) // 2, (512 - im.size[1]) // 2))
+        ims.append(label(canvas, v))
+    sheet = tile(ims, len(ims), os.path.join(d, "sheet.jpg"))
+    meta = {"name": name, "look": a.look, "from": a.src, "seed": seed, "views": paths, "faces_found": faces,
+            "identity_vs_front": sims, "made": time.strftime("%Y-%m-%d %H:%M")}
+    json.dump(meta, open(os.path.join(d, "cast.json"), "w"), indent=1)
+    weak = [k for k, s in sims.items() if s < SFACE_SAME]
+    out({**meta, "sheet": sheet, "seconds": round(time.time() - t0),
+         "advice": (f"identity below {SFACE_SAME} for {weak}: look at the sheet; remake with another --seed or a clearer --from "
+                    "image if the person changed") if weak else
+                   "same person across the views by the face matcher; still open the sheet and check face, hair and costume",
+         "next": f"open {sheet} with view_image; then pass --cast {name} to film h3 ref2va / image / restyle / check"})
+
+
+def cmd_h3_restyle(a):
+    import cv2
+    src = _read_rgb(a.input)
+    h0, w0 = src.shape[:2]
+    size = a.size or f"{int(round(w0 / 16) * 16)}x{int(round(h0 / 16) * 16)}"
+    refs = [a.input] + _cast_refs(a.cast, views=("front",))
+    if len(refs) > 4:
+        die("at most 3 --cast members (the frame itself is the first reference)")
+    who = ""
+    if a.cast:
+        who = " " + " ".join(f"The person who is {n} in the frame has the face, hair and costume of reference image {i + 2} "
+                             f"({_cast_meta(n)['look']})." for i, n in enumerate(a.cast))
+    prompt = (f"Turn the first reference image into a real photograph: the same scene, the same camera position, framing, "
+              f"lens and composition, every wall, edge, object, vehicle and person exactly where it is, nothing added or "
+              f"removed.{who} Real materials with wear and dirt, physically plausible light and shadow, atmosphere and depth, "
+              f"lens character and fine film grain. A live-action film frame from a cinema camera, not a render. "
+              f"{a.extra or ''} No text, logos or insignia.")
+    seeds = [a.seed + i if a.seed is not None else int.from_bytes(os.urandom(4), "big") % (2 ** 31) for i in range(a.seeds)]
+    rows = []
+    base, ext = os.path.splitext(a.out)
+    for i, s in enumerate(seeds):
+        p = a.out if a.seeds == 1 else f"{base}_s{i + 1}{ext or '.png'}"
+        _flux(prompt, refs, size, s, p)
+        res = _read_rgb(p)
+        sc = _layout_score(src, cv2.resize(res, (w0, h0), interpolation=cv2.INTER_AREA))
+        rows.append({"out": p, "seed": s, **sc})
+    rows.sort(key=lambda r: -r["edge_f1"])
+    out({"input": a.input, "results": rows,
+         "note": "edge_f1: how much of the input's edge layout survives (1 = all lines in place); it drops when FLUX moves, "
+                 "adds or removes things; tone_corr: coarse light pattern kept. Compare results of one input with each other.",
+         "next": "open the best ones next to the input with view_image; reject any that moved geometry or changed a person"})
+
+
+def cmd_h3_check(a):
+    import cv2
+    info = probe(a.video)
+    fps = info["fps"] or 24
+    d = review_dir(a.video)
+    W = 640
+    Hh = int(round(W * info["height"] / info["width"] / 2) * 2)
+    gray = [g for g in frames(a.video, size=(W, Hh), gray=True)]
+    n = len(gray)
+    if n < 8:
+        die("too few frames")
+    # --- space: track corners over windows of K frames and fit one homography per window; the rigid world (and a
+    # moving camera) follows it, so a high residual on the inliers means the picture itself bends, breathes or warps
+    K = max(6, int(round(fps / 2)))
+    # cuts break tracking: skip any window that contains one
+    d_ = [0.0] + [float(np.abs(gray[i].astype(np.int16) - gray[i - 1]).mean()) for i in range(1, n)]
+    med_d = float(np.median(d_[1:])) if n > 1 else 0.0
+    cuts = [i for i in range(1, n) if d_[i] > max(25.0, 6 * med_d)]
+    windows = []
+    fdet = face_detector(W, Hh)
+    for s in range(0, n - K, max(2, K // 2)):
+        if any(s < c <= s + K for c in cuts):
+            continue
+        # people are not rigid: leave faces, heads and shoulders out of the tracked points
+        mask = np.full((Hh, W), 255, np.uint8)
+        _, fcs = fdet.detect(cv2.cvtColor(gray[s], cv2.COLOR_GRAY2BGR))
+        for fc in (fcs if fcs is not None else []):
+            x, y, w, h = [float(v) for v in fc[:4]]
+            mask[int(max(0, y - 0.6 * h)):int(min(Hh, y + 3.5 * h)), int(max(0, x - 1.0 * w)):int(min(W, x + 2.0 * w))] = 0
+        p0 = cv2.goodFeaturesToTrack(gray[s], maxCorners=400, qualityLevel=0.01, minDistance=8, mask=mask)
+        if p0 is None or len(p0) < 30:
+            continue
+        pts, ok = p0, np.ones(len(p0), bool)
+        for t in range(s + 1, s + K + 1):
+            nxt, st, _ = cv2.calcOpticalFlowPyrLK(gray[t - 1], gray[t], pts, None, winSize=(21, 21), maxLevel=3)
+            ok &= st.ravel() == 1
+            pts = nxt
+        a0, a1 = p0[ok].reshape(-1, 2), pts[ok].reshape(-1, 2)
+        if len(a0) < 30:
+            continue
+        Hm, inl = cv2.findHomography(a0, a1, cv2.RANSAC, 8.0)   # loose: a smooth warp stays in, fast movers drop out
+        if Hm is None:
+            continue
+        inl = inl.ravel().astype(bool)
+        proj = cv2.perspectiveTransform(a0[inl].reshape(-1, 1, 2), Hm).reshape(-1, 2)
+        err = np.linalg.norm(proj - a1[inl], axis=1)
+        moved = float(np.median(np.linalg.norm(a1 - a0, axis=1)))
+        windows.append({"t": round((s + K / 2) / fps, 2), "inlier_share": round(float(inl.mean()), 2),
+                        "residual_px": round(float(np.median(err)), 2), "p90_px": round(float(np.percentile(err, 90)), 2),
+                        "moved_px": round(moved, 1)})
+    res_px = [w["residual_px"] for w in windows]
+    thr = max(a.warp_px, 2 * float(np.median(res_px))) if res_px else a.warp_px
+    warp = [w for w in windows if w["residual_px"] > thr]
+    # --- people and identity at 2 samples per second, full resolution
+    fx = _Faces()
+    cast = _cast_feats(a.cast, fx) if a.cast else {}
+    samples, unknown, extra = [], [], []
+    every = max(1, int(round(fps / 2)))
+    for i, fr in enumerate(frames(a.video)):
+        if i % every:
+            continue
+        t = round(i / fps, 2)
+        found = fx.find(fr, min_px=a.min_face)
+        row = {"t": t, "faces": len(found), "match": []}
+        for f in found:
+            if cast:
+                best = max(((max(fx.sim(f["feat"], g) for g in gs), nm) for nm, gs in cast.items()))
+                row["match"].append({"who": best[1] if best[0] >= SFACE_SAME else "?", "sim": round(best[0], 3), "px": f["box"][2]})
+                if best[0] < SFACE_SAME:
+                    unknown.append(t)
+        if a.people is not None and len(found) > a.people:
+            extra.append(t)
+        samples.append(row)
+    per_cast = {}
+    for nm in cast:
+        sims = [m["sim"] for r in samples for m in r["match"] if m["who"] == nm]
+        per_cast[nm] = {"seen_in_samples": len(sims), "median_sim": round(float(np.median(sims)), 3) if sims else None,
+                        "min_sim": round(float(min(sims)), 3) if sims else None}
+    # --- layout of the first frame against the picture it should start from
+    layout = None
+    if a.first:
+        f0 = next(frames(a.video, n=1))
+        ref = cv2.resize(_read_rgb(a.first), (f0.shape[1], f0.shape[0]), interpolation=cv2.INTER_AREA)
+        layout = _layout_score(ref, f0)
+    # --- pictures of the worst moments
+    sheets = []
+    worst = sorted(warp, key=lambda w: -w["residual_px"])[:4]
+    times = sorted({w["t"] for w in worst} | set(sorted(set(unknown))[:3]) | set(extra[:3]))
+    if times:
+        from PIL import Image
+        ims = []
+        for t in times[:8]:
+            fi = min(n - 1, int(round(t * fps)))
+            for k, fr in enumerate(frames(a.video, start=max(0, fi - 2) / fps, n=5, size=(384, int(384 * Hh / W)))):
+                ims.append(label(Image.fromarray(fr), f"{tc(t)} {k - 2:+d}"))
+        sheets.append(tile(ims, 5, os.path.join(d, "check_moments.jpg")))
+    problems = []
+    if warp:
+        problems.append(f"possible warping / breathing at {[w['t'] for w in warp][:12]} (residual over {thr:.2f} px against "
+                        f"one rigid motion): check walls, floors and fixed lines on film strip VIDEO --at T")
+    if unknown:
+        problems.append(f"faces that match nobody in the cast at {sorted(set(unknown))[:12]}: identity drift or an extra person")
+    if extra:
+        problems.append(f"more than {a.people} faces at {extra[:12]}")
+    if layout and layout["edge_f1"] < a.layout_min:
+        problems.append(f"the first frame keeps little of the layout of {a.first} (edge_f1 {layout['edge_f1']})")
+    rep = {"video": a.video, "frames": n, "fps": fps,
+           "space": {"windows": len(windows), "cuts_at": [round(c / fps, 2) for c in cuts], "median_residual_px": round(float(np.median(res_px)), 2) if res_px else None,
+                     "max_residual_px": max(res_px) if res_px else None, "threshold_px": round(thr, 2), "flagged": warp[:20]},
+           "faces": {"max_per_sample": max([r["faces"] for r in samples] or [0]), "per_cast": per_cast,
+                     "unknown_at": sorted(set(unknown))[:30], "extra_people_at": extra[:30]},
+           "layout_vs_first": layout, "problems": problems, "sheets": sheets,
+           "note": "heuristics to find what to look at, not verdicts: a fast camera, smoke, water or a cut also raise the "
+                   "residual; a turned or small face can miss the cast match. Confirm every flag on the pictures."}
+    json.dump(rep, open(os.path.join(d, "check.json"), "w"), indent=1)
+    os.makedirs(os.path.join(WORK, "h3", "checks"), exist_ok=True)
+    json.dump({**rep, "sha256": sha(a.video)}, open(os.path.join(WORK, "h3", "checks",
+              os.path.splitext(os.path.basename(a.video))[0] + ".json"), "w"), indent=1)
+    rep["next"] = ("open the sheets with view_image and confirm each flag with film strip" if sheets else
+                   "nothing flagged; still review it with film sheets and film strip like any render")
+    out(rep)
+
+
+def _lab_stats(rgbs):
+    import cv2
+    labs = [cv2.cvtColor(r, cv2.COLOR_RGB2LAB).reshape(-1, 3).astype(np.float32) for r in rgbs]
+    x = np.concatenate(labs)
+    lo, hi = np.percentile(x, 1, axis=0), np.percentile(x, 99, axis=0)
+    x = np.clip(x, lo, hi)
+    return x.mean(0), x.std(0) + 1e-3
+
+
+def _sample(path, k=12, at=None):
+    if os.path.splitext(path)[1].lower() in (".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"):
+        return [_read_rgb(path)]
+    info = probe(path)
+    if at is not None:
+        return list(frames(path, start=max(0.0, at - 0.5), n=24, size=(480, int(480 * info["height"] / info["width"]))))[::3]
+    fps = max(0.2, k / max(0.5, info["duration"]))
+    return list(frames(path, fps=fps, size=(480, int(480 * info["height"] / info["width"]))))[:k]
+
+
+def cmd_h3_match(a):
+    import cv2
+    info = probe(a.video)
+    ref = _sample(a.like, at=a.at)
+    if not ref:
+        die(f"could not read {a.like}")
+    mr, sr = _lab_stats(ref)
+    mt, st_ = _lab_stats(_sample(a.video))
+    # colour balance (a, b) fully, contrast (L spread) by half, exposure (L mean) only with --exposure: a take lit
+    # differently from its reference (an interior against an exterior) must keep its own brightness
+    ws = np.array([0.5, 1.0, 1.0], np.float32) * a.strength
+    wm = np.array([a.exposure, 1.0, 1.0], np.float32) * a.strength
+    gain = 1 + ws * (sr / st_ - 1)
+    W, Hh = (int(x) for x in a.size.lower().split("x"))
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    enc = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{Hh}", "-r", str(info["fps"]),
+           "-i", "-", "-i", a.video, "-map", "0:v", "-map", "1:a?", "-c:v", "libx264", "-crf", "14", "-preset", "medium",
+           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest", a.out]
+    p = subprocess.Popen(enc, stdin=subprocess.PIPE)
+    nfr = 0
+    for fr in frames(a.video):
+        lab = cv2.cvtColor(fr, cv2.COLOR_RGB2LAB).astype(np.float32)
+        lab = (lab - mt) * gain + mt + wm * (mr - mt)
+        rgb = cv2.cvtColor(np.clip(lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB)
+        if (rgb.shape[1], rgb.shape[0]) != (W, Hh):
+            rgb = cv2.resize(rgb, (W, Hh), interpolation=cv2.INTER_LANCZOS4)
+        p.stdin.write(rgb.tobytes()); nfr += 1
+    p.stdin.close(); p.wait()
+    if p.returncode:
+        die("ffmpeg failed while encoding")
+    ma, sa = _lab_stats(_sample(a.out))
+    dl = float(mr[0] - mt[0])
+    out({"out": a.out, "exposure_moved": a.exposure > 0,
+         "warning": (f"the reference is {abs(dl):.0f} L units {'brighter' if dl > 0 else 'darker'} than the take: if they are not "
+                     f"lit alike, keep --exposure 0 (default) or pick a reference with the same light") if abs(dl) > 20 else None, "frames": nfr, "size": f"{W}x{Hh}", "reference": a.like,
+         "lab_mean": {"reference": [round(float(v), 1) for v in mr], "take_before": [round(float(v), 1) for v in mt],
+                      "take_after": [round(float(v), 1) for v in ma]},
+         "lab_std": {"reference": [round(float(v), 1) for v in sr], "take_before": [round(float(v), 1) for v in st_],
+                     "take_after": [round(float(v), 1) for v in sa]},
+         "note": "a global Lab transfer (colour balance, some contrast; exposure only with --exposure) plus the upscale; it does not relight. Choose a "
+                 "reference with the same light (the neighbouring Blender shot, --at the cut) and judge the cut on film strip.",
+         "next": f"film strip {a.out} --at 0 next to the shot it cuts with"})
+
+
+SHOTS = os.path.join(WORK, "shots.json")
+
+
+def _shots_load():
+    if os.path.exists(SHOTS):
+        return json.load(open(SHOTS))
+    return {"fps": 24, "shots": []}
+
+
+def _shots_summary(reg, total=None):
+    sh = sorted(reg["shots"], key=lambda s: s["start"])
+    gaps, overlaps, prev_end = [], [], -1
+    for s in sh:
+        if s["start"] > prev_end + 1:
+            gaps.append([prev_end + 1, s["start"] - 1])
+        elif s["start"] <= prev_end:
+            overlaps.append([s["start"], prev_end])
+        prev_end = max(prev_end, s["end"])
+    if total and prev_end < total - 1:
+        gaps.append([prev_end + 1, total - 1])
+    by_src = {}
+    for s in sh:
+        by_src[s["source"]] = by_src.get(s["source"], 0) + s["end"] - s["start"] + 1
+    no_check = []
+    for s in sh:
+        if s["source"] == "h3" and s.get("file"):
+            ck = os.path.join(WORK, "h3", "checks", os.path.splitext(os.path.basename(s.get("take") or s["file"]))[0] + ".json")
+            if not os.path.exists(ck):
+                no_check.append(s["id"])
+    missing = [s["id"] for s in sh if s.get("file") and not os.path.exists(s["file"])]
+    return {"shots": len(sh), "frames_by_source": by_src, "gaps": gaps, "overlaps": overlaps,
+            "h3_shots_without_check": no_check, "missing_files": missing}
+
+
+def cmd_shots(a):
+    reg = _shots_load()
+    if a.shotcmd == "add":
+        reg["shots"] = [s for s in reg["shots"] if s["id"] != a.id]
+        rec = {"id": a.id, "start": a.start, "end": a.end, "source": a.source, "file": a.file, "take": a.take,
+               "note": a.note}
+        reg["shots"].append({k: v for k, v in rec.items() if v is not None})
+        json.dump(reg, open(SHOTS, "w"), indent=1)
+        out({"added": rec, **_shots_summary(reg)})
+    elif a.shotcmd == "rm":
+        reg["shots"] = [s for s in reg["shots"] if s["id"] != a.id]
+        json.dump(reg, open(SHOTS, "w"), indent=1)
+        out({"removed": a.id, **_shots_summary(reg)})
+    elif a.shotcmd == "list":
+        total = probe(a.video)["frames"] if a.video else None
+        out({"register": SHOTS, "list": sorted(reg["shots"], key=lambda s: s["start"]), **_shots_summary(reg, total)})
+    elif a.shotcmd == "sheet":
+        from PIL import Image
+        sh = sorted(reg["shots"], key=lambda s: s["start"])
+        if not sh:
+            die("the register is empty: film shots add ...")
+        fps = reg.get("fps", 24)
+        ims = []
+        for s in sh:
+            mid = (s["start"] + s["end"]) / 2 / fps
+            src = a.video
+            t = mid
+            if not src:
+                src, t = s.get("file"), (s["end"] - s["start"]) / 2 / fps
+            if not src or not os.path.exists(src):
+                continue
+            info = probe(src)
+            fr = next(frames(src, start=min(t, max(0, info["duration"] - 0.1)), n=1, size=(384, int(384 * info["height"] / info["width"]))), None)
+            if fr is not None:
+                ims.append(label(Image.fromarray(fr), f"{s['id']} {s['source']} {s['start']}-{s['end']}"))
+        d = review_dir(a.video) if a.video else os.path.join(WORK, "review")
+        os.makedirs(d, exist_ok=True)
+        paths = [tile(ims[i:i + 24], 4, os.path.join(d, f"shots_{i // 24 + 1:02d}.jpg")) for i in range(0, len(ims), 24)]
+        out({"sheets": paths, "next": "open them with view_image: check costume, props, light, screen direction and "
+                                      "geography from shot to shot, especially at every cut between Blender and H3"})
+
+
+# ---------------------------------------------------------------- reference images from the internet
+REFS = os.path.join(WORK, "refs")
+UA = {"User-Agent": "film-harness-refs/0.1 (non-commercial research; python urllib)"}
+
+
+def _get_json(url, tries=4):
+    import urllib.request
+    for k in range(tries):
+        try:
+            return json.load(urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60))
+        except Exception as e:
+            if "429" in str(e) and k < tries - 1:
+                time.sleep(5 * (k + 1)); continue
+            raise
+
+
+def _get_bytes(url, tries=4):
+    import urllib.request
+    for k in range(tries):
+        try:
+            return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60).read()
+        except Exception as e:
+            if "429" in str(e) and k < tries - 1:
+                time.sleep(5 * (k + 1)); continue
+            raise
+
+
+def _search_commons(q, n):
+    import urllib.parse
+    r = _get_json("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(
+        {"action": "query", "generator": "search", "gsrsearch": q, "gsrnamespace": 6, "gsrlimit": n, "prop": "imageinfo",
+         "iiprop": "url|extmetadata|size", "iiurlwidth": 1600, "format": "json"}))
+    out_ = []
+    for pg in sorted((r.get("query") or {}).get("pages", {}).values(), key=lambda p: p.get("index", 0)):
+        ii = (pg.get("imageinfo") or [{}])[0]
+        md = ii.get("extmetadata") or {}
+        txt = lambda k: re.sub("<[^>]+>", "", (md.get(k) or {}).get("value", "")).strip()
+        out_.append({"source": "wikimedia-commons", "title": pg["title"].replace("File:", ""), "page": ii.get("descriptionurl"),
+                     "url": ii.get("thumburl") or ii.get("url"), "width": ii.get("width"), "license": txt("LicenseShortName"),
+                     "author": txt("Artist")[:120], "description": txt("ImageDescription")[:240]})
+    return out_
+
+
+def _search_openverse(q, n):
+    import urllib.parse
+    r = _get_json("https://api.openverse.org/v1/images/?" + urllib.parse.urlencode({"q": q, "page_size": min(n, 20)}))
+    return [{"source": f"openverse/{x.get('source')}", "title": x.get("title") or "", "page": x.get("foreign_landing_url"),
+             "url": x.get("url"), "width": x.get("width"), "author": (x.get("creator") or "")[:120],
+             "license": f"{x.get('license', '').upper()} {x.get('license_version') or ''}".strip(), "description": ""}
+            for x in r.get("results", [])]
+
+
+def cmd_refs(a):
+    from PIL import Image
+    import io
+    if a.refcmd == "search":
+        slug = re.sub(r"[^a-z0-9]+", "-", a.query.lower()).strip("-")[:60]
+        d = os.path.join(REFS, "_search", slug)
+        os.makedirs(d, exist_ok=True)
+        found = []
+        for src in a.source:
+            try:
+                found += _search_commons(a.query, a.n) if src == "commons" else _search_openverse(a.query, a.n)
+            except Exception as e:
+                print(json.dumps({"warning": f"{src} search failed: {e}"}))
+        kept, ims = [], []
+        for c in found:
+            if not c.get("url") or (c.get("width") or 0) < a.min_width or not c.get("license"):
+                continue
+            try:
+                im = Image.open(io.BytesIO(_get_bytes(c["url"]))).convert("RGB")
+            except Exception:
+                continue
+            k = len(kept) + 1
+            c["file"] = os.path.join(d, f"{k:02d}.jpg")
+            im.save(c["file"], quality=92)
+            kept.append(c)
+            t = im.copy(); t.thumbnail((480, 320)); ims.append(label(t, f"{k:02d}"))
+            time.sleep(1.0)
+        if not kept:
+            die(f"nothing found for {a.query!r}: try other words (what the photo shows, the year, the place)")
+        json.dump(kept, open(os.path.join(d, "found.json"), "w"), indent=1, ensure_ascii=False)
+        sheet = os.path.join(d, "sheet.jpg")
+        tile(ims, 4, sheet)
+        out({"query": a.query, "found": len(kept), "sheet": sheet, "dir": d,
+             "candidates": [{"n": i + 1, "title": c["title"][:80], "license": c["license"], "source": c["source"]}
+                            for i, c in enumerate(kept)],
+             "next": f"open {sheet}, then film refs keep {d}/NN.jpg --as THING/NAME for each one you use"})
+    elif a.refcmd == "keep":
+        d = os.path.dirname(os.path.abspath(a.file))
+        meta = next((c for c in json.load(open(os.path.join(d, "found.json"))) if os.path.abspath(c["file"]) == os.path.abspath(a.file)), None)
+        if meta is None:
+            die(f"{a.file} is not a film refs search result")
+        dst = os.path.join(REFS, a.as_ + ("" if a.as_.lower().endswith((".jpg", ".png")) else ".jpg"))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy(a.file, dst)
+        rec = {k: meta.get(k) for k in ("title", "page", "url", "license", "author", "source", "description")}
+        rec["file"] = os.path.relpath(dst, WORK)
+        rec["note"] = a.note or ""
+        with open(os.path.join(REFS, "sources.jsonl"), "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        out({"kept": dst, "license": rec["license"], "page": rec["page"]})
+    elif a.refcmd == "sources":
+        p = os.path.join(REFS, "sources.jsonl")
+        recs = [json.loads(l) for l in open(p)] if os.path.exists(p) else []
+        print("\n".join(f"* {r.get('file')}: \"{r.get('title', '')}\" by {r.get('author') or r.get('artist') or 'unknown'}, "
+                        f"{r.get('license', '?')}, {r.get('page', '')}" for r in recs) or "(no reference images kept)")
+
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("probe"); s.add_argument("video"); s.set_defaults(fn=lambda a: out(probe(a.video)))
+    s = sp.add_parser("sheets"); s.add_argument("video"); s.add_argument("--fps", type=float, default=2.0); s.set_defaults(fn=cmd_sheets)
+    s = sp.add_parser("strip"); s.add_argument("video"); s.add_argument("--at", type=float, required=True)
+    s.add_argument("--n", type=int, default=12); s.add_argument("--step", type=int, default=1)
+    s.add_argument("--width", type=int, default=640); s.set_defaults(fn=cmd_strip)
+    s = sp.add_parser("faces"); s.add_argument("video"); s.add_argument("--every", type=float, default=0.5); s.set_defaults(fn=cmd_faces)
+    s = sp.add_parser("motion"); s.add_argument("video"); s.set_defaults(fn=cmd_motion)
+    s = sp.add_parser("joints"); s.add_argument("motion"); s.add_argument("--save"); s.set_defaults(fn=cmd_joints)
+    s = sp.add_parser("critic"); s.add_argument("video"); s.add_argument("--focus", choices=["film", "faces", "motion", "story", "vfx", "seams", "long", "plate", "shots"], default="film")
+    s.add_argument("--brief", help="who or what the video should show (default /work/story.md)")
+    s.add_argument("--note", help="plate: what the picture is for (shot, action)"); s.set_defaults(fn=cmd_critic)
+    s = sp.add_parser("gate"); s.add_argument("--check", action="store_true"); s.set_defaults(fn=cmd_gate)
+    s = sp.add_parser("identity", help="every large face against the cast sheets: same people as everywhere else?")
+    s.add_argument("video"); s.add_argument("--cast", nargs="+"); s.add_argument("--every", type=float, default=0.5)
+    s.set_defaults(fn=cmd_identity)
+    s = sp.add_parser("speech", help="transcribe a video's speech and check the script's lines are spoken")
+    s.add_argument("video"); s.add_argument("--script", help="default /work/script.json"); s.set_defaults(fn=cmd_speech)
+    s = sp.add_parser("audio", help="loudness, peaks, gaps and a waveform/spectrogram picture of a video or WAV")
+    s.add_argument("video"); s.set_defaults(fn=cmd_audio)
+    s = sp.add_parser("voice", help="each line in its character's reference voice: check, fix (Seed-VC), ref, refs")
+    vs = s.add_subparsers(dest="voicecmd", required=True)
+    x = vs.add_parser("check"); x.add_argument("video"); x.add_argument("--script", help="default /work/script.json")
+    x = vs.add_parser("fix"); x.add_argument("video"); x.add_argument("--out", required=True)
+    x.add_argument("--script"); x.add_argument("--speaker", action="append", help="convert all lines of this character")
+    x.add_argument("--steps", type=int, default=25)
+    x = vs.add_parser("ref"); x.add_argument("id"); x.add_argument("--from", dest="src", required=True)
+    x.add_argument("--start", type=float); x.add_argument("--end", type=float)
+    vs.add_parser("refs")
+    s.set_defaults(fn=cmd_voice)
+    s = sp.add_parser("stems", help="split a sound (video or audio) into vocals.wav and no_vocals.wav (GPU service)")
+    s.add_argument("file"); s.add_argument("--out", required=True); s.set_defaults(fn=cmd_stems)
+    s = sp.add_parser("show", help="check /work/segments.json against the bible (plan mode)"); s.add_argument("what", choices=["check"])
+    s.set_defaults(fn=cmd_show)
+    s = sp.add_parser("assemble", help="cut the segments together from /work/edit.json (edit mode)")
+    s.add_argument("--edit"); s.add_argument("--out", default="/work/film.mp4"); s.set_defaults(fn=cmd_assemble)
+    s = sp.add_parser("seams", help="one strip per join of edit.json: end of the outgoing over the start of the incoming")
+    s.add_argument("--edit"); s.set_defaults(fn=cmd_seams)
+    s = sp.add_parser("storyboard", help="one sheet per segment of edit.json"); s.add_argument("--edit"); s.set_defaults(fn=cmd_storyboard)
+    s = sp.add_parser("redo", help="ask the harness to remake a segment (edit mode); no id: list the requests")
+    s.add_argument("id", nargs="?"); s.add_argument("--why"); s.set_defaults(fn=cmd_redo)
+    s = sp.add_parser("h3", help="H3 video / FLUX images on the GPU pool (see the h3 skill)")
+    hs = s.add_subparsers(dest="h3cmd", required=True)
+    for name in ("ref2va", "fl2va"):
+        x = hs.add_parser(name); x.add_argument("--prompt"); x.add_argument("--prompt-file")
+        x.add_argument("--seconds", type=float, default=5.0); x.add_argument("--seed", type=int)
+        x.add_argument("--out", required=True); x.add_argument("--wait", type=int, default=0)
+        if name == "ref2va":
+            x.add_argument("--image", action="append"); x.add_argument("--video"); x.add_argument("--tail-frames", type=int)
+            x.add_argument("--cast", action="append", help="cast sheet name: adds its front and full_body views as pictures (first)")
+            x.add_argument("--no-audio", action="store_true")
+        else:
+            x.add_argument("--first", required=True); x.add_argument("--last")
+    x = hs.add_parser("get"); x.add_argument("job"); x.add_argument("--out", required=True); x.add_argument("--wait", type=int, default=600)
+    x = hs.add_parser("join"); x.add_argument("video"); x.add_argument("--tail", required=True)
+    x = hs.add_parser("tail"); x.add_argument("video"); x.add_argument("--at", type=float, required=True)
+    x.add_argument("--frames", type=int, default=73); x.add_argument("--out", required=True)
+    x = hs.add_parser("image"); x.add_argument("--prompt"); x.add_argument("--prompt-file"); x.add_argument("--ref", action="append")
+    x.add_argument("--size", default="1344x768"); x.add_argument("--seed", type=int); x.add_argument("--out", required=True)
+    x.add_argument("--cast", action="append", help="cast sheet name: adds its front view as a reference")
+    x = hs.add_parser("cast", help="a canonical reference sheet of one character (FLUX), reused by every H3 call")
+    x.add_argument("name"); x.add_argument("--from", dest="src", action="append", required=True)
+    x.add_argument("--look", required=True); x.add_argument("--views", default="front,three_quarter,profile,full_body")
+    x.add_argument("--seed", type=int)
+    x = hs.add_parser("restyle", help="a Blender frame turned photographic with its layout kept (FLUX), scored for layout")
+    x.add_argument("input"); x.add_argument("--out", required=True); x.add_argument("--cast", action="append")
+    x.add_argument("--extra", help="more words for the prompt (period, weather, mood)"); x.add_argument("--size")
+    x.add_argument("--seed", type=int); x.add_argument("--seeds", type=int, default=1)
+    x = hs.add_parser("check", help="space, identity, head-count and layout checks of a take")
+    x.add_argument("video"); x.add_argument("--cast", action="append"); x.add_argument("--people", type=int)
+    x.add_argument("--first", help="the picture the take should start from (FL2VA first frame / restyled Blender frame)")
+    x.add_argument("--warp-px", type=float, default=1.5); x.add_argument("--min-face", type=int, default=48)
+    x.add_argument("--layout-min", type=float, default=0.35)
+    x = hs.add_parser("match", help="upscale a take to the film size and match its grade to a neighbouring shot")
+    x.add_argument("video"); x.add_argument("--like", required=True); x.add_argument("--at", type=float)
+    x.add_argument("--strength", type=float, default=1.0); x.add_argument("--size", default="1920x1080")
+    x.add_argument("--exposure", type=float, default=0.0, help="0..1: also move the brightness to the reference's")
+    x.add_argument("--out", required=True)
+    hs.add_parser("pool")
+    s.set_defaults(fn=cmd_h3)
+    s = sp.add_parser("refs", help="reference photos from the internet (Wikimedia Commons, Openverse): search, keep, sources")
+    rs = s.add_subparsers(dest="refcmd", required=True)
+    x = rs.add_parser("search"); x.add_argument("query"); x.add_argument("--n", type=int, default=12)
+    x.add_argument("--source", action="append", choices=["commons", "openverse"], default=None)
+    x.add_argument("--min-width", type=int, default=500)
+    x = rs.add_parser("keep"); x.add_argument("file"); x.add_argument("--as", dest="as_", required=True, help="THING/NAME, e.g. panzer4/side")
+    x.add_argument("--note", help="what it is for")
+    rs.add_parser("sources")
+    s.set_defaults(fn=cmd_refs)
+    s = sp.add_parser("shots", help="the shot register /work/shots.json: which shot comes from where")
+    ss = s.add_subparsers(dest="shotcmd", required=True)
+    x = ss.add_parser("add"); x.add_argument("id"); x.add_argument("--start", type=int, required=True)
+    x.add_argument("--end", type=int, required=True); x.add_argument("--source", choices=["blender", "h3", "other"], required=True)
+    x.add_argument("--file"); x.add_argument("--take", help="H3 take file the shot is cut from"); x.add_argument("--note")
+    x = ss.add_parser("rm"); x.add_argument("id")
+    x = ss.add_parser("list"); x.add_argument("--video", help="the film, to find frames no shot covers")
+    x = ss.add_parser("sheet"); x.add_argument("--video", help="take each shot's middle frame from the film")
+    s.set_defaults(fn=cmd_shots)
+    a = ap.parse_args()
+    if getattr(a, "cmd", None) == "refs" and getattr(a, "refcmd", None) == "search" and not a.source:
+        a.source = ["commons", "openverse"]
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

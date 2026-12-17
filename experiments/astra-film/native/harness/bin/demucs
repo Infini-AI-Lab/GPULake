@@ -1,0 +1,4 @@
+#!/bin/sh
+# harness shim: demucs is a heavy model and never runs on this sandbox's CPUs (shared by the whole cluster)
+echo "demucs: not here (no heavy compute on CPUs). Use the GPU service instead: film stems FILE --out DIR" >&2
+exit 2

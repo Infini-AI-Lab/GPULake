@@ -1,0 +1,2 @@
+{"characters": ["alice", "soldier_a"],
+ "motions": ["idle_alert", "walk_cautious", "stairs_up", "turn_look", "grab_twist_shove", "hit_fall", "pistol_aim_fire", "pick_up"]}

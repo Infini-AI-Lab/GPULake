@@ -1,0 +1,4 @@
+#!/bin/sh
+# harness shim: whisper is a heavy model and never runs on this sandbox's CPUs (shared by the whole cluster)
+echo "whisper: not here (no heavy compute on CPUs). Use the GPU service instead: film speech VIDEO [--script script.json]" >&2
+exit 2

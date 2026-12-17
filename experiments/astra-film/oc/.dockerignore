@@ -1,0 +1,7 @@
+runs
+shows
+snapshots
+media
+cuda-cache
+__pycache__
+*.log
