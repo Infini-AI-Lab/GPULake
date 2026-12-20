@@ -30,7 +30,7 @@ while getopts "n:s:H:q:m:e:C:r:w:x:M:D:L:P:S:V:O:c" o; do case $o in x) ADDONS="
 : ${HOURS:=8} ${MIN:=7} ${DISK:=30} ${CMODEL:=$MODEL}
 [ "$LIB" = none ] && LIB=""
 [ -z "$LIB" ] || [ -f "$LIB/manifest.json" ] || { echo "library $LIB has no manifest.json"; exit 1; }
-RUN=$OC/runs/$NAME; C=film-$NAME
+RUN=${FILM_RUN_DIR:-$OC/runs/$NAME}; C=film-$NAME   # director shows put their runs under the show (FILM_RUN_DIR)
 mkdir -p $RUN/work $RUN/oc/config/opencode $RUN/oc/critic-config/opencode $RUN/oc/data/opencode $RUN/oc/state $RUN/logs
 gl_up() { for t in 1 2 3 4; do timeout 90 $GPUCTL status > /dev/null 2>&1 && return 0; sleep 20; done; return 1; }
 gl_up || { echo "the gpulake instance 'astra' is not running (start: cd ~/gpulake && .venv/bin/gpu-coordinatord -c ~/.gpulake/astra/coord.yaml)"; exit 1; }
@@ -104,7 +104,7 @@ EOF
     --out $RUN/oc/config/opencode/opencode.json --critic-out $RUN/oc/critic-config/opencode/opencode.json
   docker run -d --init $($GPUCTL docker-args --user zhuominc --agent $NAME --container $C) \
     --cpus ${FILM_CPUS:-4} --memory 64g --pids-limit 4096 --cap-drop ALL --security-opt no-new-privileges \
-    -v $RUN/work:/work -v $OC/cuda-cache:/cuda-cache -v $SNAP:/harness:ro ${LIB:+-v $LIB:/library:ro} \
+    -v $RUN/work:/work ${FILM_EXTRA_MOUNTS:-} -v $OC/cuda-cache:/cuda-cache -v $SNAP:/harness:ro ${LIB:+-v $LIB:/library:ro} \
     -v $RUN/oc/config:/home/agent/.config -v $RUN/oc/critic-config:/home/agent/.critic-config \
     -v $RUN/oc/data:/home/agent/.local/share -v $RUN/oc/state:/home/agent/.local/state \
     -v $SNAP/AGENTS.md:/home/agent/.config/opencode/AGENTS.md:ro -v $SNAP/skills:/home/agent/.config/opencode/skills:ro \

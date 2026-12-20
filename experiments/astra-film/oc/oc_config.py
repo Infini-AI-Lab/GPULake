@@ -36,8 +36,12 @@ def provider_block(models):
     return blk
 
 
+# small_model: OpenCode titles every session with a "small" model. Unset, it picks the cheapest/newest model of the
+# provider whose name says nano/flash/lite/mini/...: on OpenRouter that was google/gemini-3.8-flash and, at times, the
+# image model google/gemini-nano-banana-2.1 (~1070 title calls over the film runs to 2026-12-19, each sending the whole
+# first prompt). Pin it to the film's own model.
 base = {"$schema": "https://opencode.ai/config.json", "autoupdate": False, "share": "disabled",
-        "provider": provider_block({a.model, a.critic_model})}
+        "small_model": a.model, "provider": provider_block({a.model, a.critic_model})}
 
 film = dict(base, model=a.model,
             # headless: everything allowed (the sandbox is the boundary), nothing asks, no question tool

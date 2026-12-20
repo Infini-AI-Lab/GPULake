@@ -415,9 +415,15 @@ def _enc(crf, nframes, out):
             "-c:a", "pcm_s16le", "-ar", str(SR), "-ac", "2", "-f", "mov", out]
 
 
+_FILL = [False]   # edit "fit": "fill" -> scale up and crop the overflow (no bars) instead of fitting with black bars
+
+
 def _vchain(nframes, rescale):
-    sc = ("scale=%d:%d:force_original_aspect_ratio=decrease:flags=lanczos,"
-          "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black," % (W, H, W, H)) if rescale else ""
+    if rescale and _FILL[0]:
+        sc = ("scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos,crop=%d:%d," % (W, H, W, H))
+    else:
+        sc = ("scale=%d:%d:force_original_aspect_ratio=decrease:flags=lanczos,"
+              "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black," % (W, H, W, H)) if rescale else ""
     return ("setpts=PTS-STARTPTS,fps=%d,%ssetsar=1,format=yuv420p,"
             "tpad=stop=-1:stop_mode=clone,trim=end_frame=%d,setpts=PTS-STARTPTS"
             % (FPS, sc, nframes))
@@ -581,6 +587,7 @@ def assemble(edit, out_path, tmp_dir, jobs=None, keep_tmp=False):
     mbps, boundaries, seconds_taken, ...}.  Raises EditError on bad input."""
     t0 = time.time()
     edit = _load(edit)
+    _FILL[0] = edit.get("fit") == "fill"
     P = plan(edit)
     crf = P["crf"]
     segs, bounds, cards = P["segments"], P["bounds"], P["cards"]

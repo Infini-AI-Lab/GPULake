@@ -1,0 +1,25 @@
+#!/bin/bash
+# Thread cap for ffmpeg in the CPU-capped sandbox.
+# ffmpeg sizes its decoder, filter and encoder thread pools from the host's core count (96 here), not from the
+# container's CPU quota (2). One assemble chunk then ran 200-400 threads and spent >99% of its time in the kernel
+# (stime 1016 s vs utime 1.8 s for a 6 s shot); a 3 s title card took >6 min.
+# This wrapper adds `-threads N` to every input and to the output unless the caller already set one, and caps the
+# filter graph threads. N = FFMPEG_THREADS (default 2).
+n=${FFMPEG_THREADS:-2}
+real=/usr/bin/ffmpeg
+out=(-filter_threads "$n" -filter_complex_threads "$n")
+seen=0          # a -threads since the last input
+grab=0
+for a in "$@"; do
+  if [[ $grab == 1 ]]; then out+=("$a"); grab=0; seen=0; continue; fi
+  case "$a" in
+    -threads) seen=1 ;;
+    -i) [[ $seen == 0 ]] && out+=(-threads "$n"); out+=(-i); grab=1; continue ;;
+  esac
+  out+=("$a")
+done
+# the output file is the last argument; give the encoder a thread count too if none was set after the last input
+if [[ $seen == 0 && ${#out[@]} -gt 2 ]]; then
+  last=${out[-1]}; unset 'out[-1]'; out+=(-threads "$n" "$last")
+fi
+exec "$real" "${out[@]}"

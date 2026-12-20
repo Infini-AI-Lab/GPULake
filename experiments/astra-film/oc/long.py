@@ -270,8 +270,17 @@ def make_seed(show, S, i, run, redo_why=None, prev_review=None):
     hd = os.path.join(show.dir, "segments", "handoff", cf) if cf else None
     if hd and os.path.isdir(hd):
         shutil.copytree(hd, os.path.join(seed, "handoff"))
+    sv = os.path.join(show.dir, "salvage", s["id"])
+    brief = seg_brief(show, S, i, redo_why, prev_review)
+    if os.path.isdir(sv) and not redo_why:
+        shutil.copytree(sv, os.path.join(seed, "prev_try"))
+        brief += ("\n\nAn earlier try of this segment ran out of time before it delivered a film. Its takes (voice-fixed "
+                  "ones end in _v), prompts and notes are in /work/prev_try: review them and reuse the good ones instead of "
+                  "re-making them. It failed because its final ffmpeg encode ran under `timeout 100` and was killed after one "
+                  "frame: on this sandbox's 2 CPUs a 40 s 1080p x264 encode takes minutes. Cut a complete film.mp4 early "
+                  "(-preset veryfast, no timeout), check its duration with film probe, then improve it.")
     story = os.path.join(seed, "story.md")
-    open(story, "w").write(seg_brief(show, S, i, redo_why, prev_review))
+    open(story, "w").write(brief)
     return seed, story
 
 
@@ -306,6 +315,19 @@ def start_seg(show, S, i, redo=None):
     return ok
 
 
+def salvage(show, sid, w):
+    """keep a failed try's takes, prompts and notes for the next try (in its seed as /work/prev_try)"""
+    d = os.path.join(show.dir, "salvage", sid)
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    for sub in ("takes", "prompts"):
+        if os.path.isdir(os.path.join(w, sub)):
+            shutil.copytree(os.path.join(w, sub), os.path.join(d, sub), ignore=shutil.ignore_patterns("parts"))
+    for f in ("notes.md", "script.json"):
+        if os.path.exists(os.path.join(w, f)):
+            shutil.copy(os.path.join(w, f), d)
+
+
 def harvest_seg(show, S, i, rec, result, dest_dir):
     """copy the segment's film, handoff frames and a summary out of its sandbox; then remove the sandbox"""
     s = S["segments"][i]
@@ -315,6 +337,16 @@ def harvest_seg(show, S, i, rec, result, dest_dir):
     sid = s["id"]
     if not os.path.exists(film):
         show.log(f"{sid}: {run} ended ({result}) without film.mp4")
+        salvage(show, sid, w)
+        return False
+    pr = in_cont(run, "film probe /work/film.mp4", timeout=120).stdout
+    try:
+        dur = float(json.loads(pr)["duration"])
+    except Exception:
+        dur = 0.0
+    if dur < 0.5 * s["seconds"]:
+        show.log(f"{sid}: {run} ended ({result}) with a {dur:.2f} s film.mp4 (needs {s['seconds']} s): not a delivery")
+        salvage(show, sid, w)
         return False
     in_cont(run, "cd /work && mkdir -p .handoff && D=$(film probe film.mp4 | python3 -c 'import json,sys;print(json.load(sys.stdin)[\"duration\"])') "
                  "&& film h3 tail film.mp4 --at $D --out .handoff/prev_tail.mp4 >/dev/null 2>&1; "

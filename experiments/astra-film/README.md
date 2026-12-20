@@ -13,6 +13,8 @@ blocked.
 | `native/stories/` | film briefs used in the runs |
 | `oc/film-oc.sh`, `oc/inner-oc.sh`, `oc/oc_config.py` | the same harness on OpenCode (launcher, agent loop, model config) |
 | `oc/long.py` | long films: a showrunner plans the film, segment crews make it in parallel, an editor cuts it together and asks for remakes (`--dialogue` for speaking characters) |
+| `native/harness/studio/`, `oc/studio_run.py` | the studio: a scheduler (`studio.py`) that runs a film as stages (development, book, storyboard, shoot, review) with one OpenCode session per task (director, set, plate, key, shoot, pick), must-fix physics and cause-and-effect scans, and a blind final critic. Design notes and run results: `oc/DESIGN-studio.md` |
+| `oc/director.py`, `oc/DESIGN-director.md` | an earlier design: one director running segments as subagents |
 | `oc/media/` | astra-media, a GPU service for the audio models: whisper, htdemucs, ECAPA / WavLM speaker embeddings, Seed-VC, MeanVC2 |
 | `oc/blender/` | the Blender GPU-only startup module and its CPU-refusal test |
 

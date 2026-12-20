@@ -47,17 +47,25 @@ which jobs finished (gpurun status, film h3 get) and what is in /work, then cont
 # returns 3 if the turn ended on a provider limit (after waiting it out), 4 on a rejected key, else 0
 run_for() {
   local secs=$1; shift
-  timeout --signal=INT --kill-after=90 $secs $OCR "$@" < /dev/null | tee "$LAST"
+  # the agent's pid is kept so the director show's supervisor can interrupt a turn to deliver an urgent message
+  bash -c 'echo $$ > /work/.film/agent.pid; exec timeout --signal=INT --kill-after=90 "$@"' _ $secs $OCR "$@" < /dev/null | tee "$LAST"
   [ ${PIPESTATUS[0]} = 124 ] && ev "\"interrupted\":\"time limit of ${secs}s reached\""
   if bad_key; then ev '"error":"the provider rejected the API key (401/403): put a valid key in place and resume"'; return 4; fi
   if hit_limit; then wait_limit; return 3; fi
   return 0
 }
 
+# messages for this agent (director show): a crew's unread messages from the director
+mail() {
+  [ "${FILM_MODE:-}" = segment ] || return 0
+  local m; m=$(film inbox --take 2>/dev/null)
+  [ -n "$m" ] && printf '%s\n\n' "$m"
+}
+
 resume() {
   local secs=$1 msg=$2 rc
   while :; do
-    local m="$NOTE$msg"; NOTE=""
+    local m="$NOTE$(mail)$msg"; NOTE=""
     run_for "$secs" -s "$SID" "$m"; rc=$?
     [ $rc = 4 ] && exit 4
     [ $rc = 3 ] && { secs=$(left); [ $secs -lt 300 ] && secs=300; continue; }
@@ -98,11 +106,23 @@ What the finish gate still needs (film gate --check):
 $PROBS"
   else
     ev "\"gate\":\"incomplete\",\"round\":$i"
-    resume $(left) "$WHAT (film gate --check):
+    EVTS=""
+    if [ "${FILM_MODE:-}" = director ]; then
+      # the director's turn ended: sleep until something happens (a crew finishes, asks, fails) or a heartbeat
+      EVTS=$(film director wait --timeout ${FILM_DIRECTOR_HEARTBEAT_S:-1800} 2>/dev/null)
+      [ -n "$EVTS" ] && EVTS="$EVTS
+
+"
+      G=$(film gate --check 2>/dev/null)
+      PROBS=$(echo "$G" | jq -r '(.problems // ["film gate --check failed"]) | map("- " + .) | join("\n")' 2>/dev/null)
+    fi
+    resume $(left) "$EVTS$WHAT (film gate --check):
 $PROBS
 Continue following AGENTS.md, autonomously, until film gate --check reports it complete. While renders run, review
 earlier output or prepare the next step; wait for jobs with gpurun job J --wait 600 instead of stopping."
   fi
+  # a turn cut short to deliver a director's message does not use up a round
+  [ -f /work/.film/msg-interrupt ] && { rm -f /work/.film/msg-interrupt; i=$((i - 1)); }
 done
 G=$(film gate --check 2>/dev/null)
 [ "$(echo "$G" | jq -r .complete 2>/dev/null)" = "true" ] && { ev '"gate":"complete","round":"final"'; exit 0; }

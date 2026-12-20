@@ -39,7 +39,7 @@ before and after), its beats, dialogue, start and end state. Make exactly that s
 - **Sound**: dialogue, effects and ambience (bible/sound.md); **no music** unless the brief asks for it (the editor
   scores the whole film). Keep levels steady: dialogue clear on top, about -18 LUFS overall (`film audio` measures
   it and draws the waveform and spectrogram for you to look at).
-- **Encode** with libx264 `-crf 18-20 -preset medium` (at most `$FILM_MAX_MBPS` Mbit/s; the disk is shared).
+- **Encode** with libx264 `-crf 18-20 -preset medium` (at most `$FILM_MAX_MBPS` Mbit/s; the disk is shared). The sandbox has 2 CPUs: a 40 s 1080p encode takes several minutes, so never run it under a short `timeout`, and keep a complete /work/film.mp4 from the first hour on (check its length with `film probe`). In the wrap-up minutes use `-preset veryfast`; a 0.1 s film.mp4 at the deadline is a failed segment.
 - **The H3 pool is shared** with the other segment crews: at most `$FILM_H3_MAX_PENDING` of your takes queued at a time.
   Prefer 10-15 s multi-shot takes in H3's format (several cuts per take, written times) over many 5 s takes.
 - **Work in the background**: anything that runs over a few minutes (waiting for takes, critics, long encodes) runs

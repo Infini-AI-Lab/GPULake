@@ -93,7 +93,9 @@ recorded, and `film gate` reports it until you have moved that work to a GPU and
   things are all allowed as reference, layout or texture. Photos may show people: never use a real person's face or
   body as a character reference (cast sheets, FLUX or H3 pictures of people), and copy no insignia, flags or markings.
 - Not allowed: video generation models or services, stock footage, or any scan, photo or likeness of a real person.
-  Characters are fictional. No real insignia, flags or text on uniforms; violence without blood or wounds.
+  Characters are fictional. No Nazi symbols of any kind (swastikas, SS runes, Nazi eagles, Nazi flags), and no real
+  insignia, flags or text on uniforms. Blood and wounds are allowed where the story needs them, as in a realistic
+  war film; keep each wound the same from shot to shot.
 - GPUs through gpulake (the `gpulake` skill; this sandbox has no GPU): `gpurun gpus` shows which (an NVIDIA L40, 48 GB,
   or an H200, 141 GB, which has no ray-tracing cores: render with `--cycles-device CUDA`). Render there with short jobs.
 - No heavy compute on this sandbox's CPUs (see the hard rule at the top): Blender only in gpurun jobs, where it renders

@@ -31,6 +31,21 @@
 Images go to /work/review/<video>-<hash>/ and their paths are printed: open every one."""
 import argparse, glob, hashlib, json, math, os, re, shutil, subprocess, sys, tempfile, time
 
+
+def _no_thp():
+    """Opt this process and everything it starts (ffmpeg, critics, agents) out of transparent huge pages. On the shared
+    host (THP=always, memory fragmented, swap full) page faults of big frame buffers stalled in kernel compaction: a
+    1080p encode of 72 frames took >50 s of sys time vs 5.9 s with THP off (2026-12-18). prctl PR_SET_THP_DISABLE=41
+    is inherited across fork and exec."""
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(41, 1, 0, 0, 0)
+    except Exception:
+        pass
+
+
+_no_thp()
+
 import numpy as np
 
 H = os.environ.get("FILM_HARNESS", "/harness")
@@ -432,7 +447,7 @@ viewer would notice; 5 = clearly flawed; 3 = broken in places):
 Your FINAL message must end with exactly one JSON object (no code fence):
 {{"scores": {{"motion": n, "faces": n, "readability": n, "story": n, "look": n, "photoreal": n, "space": n,
   "objects": n | null, "scale": n | null, "overall": n}},
- "objects": [{{"thing": "<what it should be, e.g. T-34/85 tank>", "at": "0:03", "match": n,
+ "objects": [{{"thing": "<what it should be, e.g. a 1960s police car>", "at": "0:03", "match": n,
               "off": "<what differs from the real one, with numbers where you can (part counts, sizes)>"}}],
  "scale": [{{"at": "0:05", "pair": "<person vs. thing, or thing vs. thing>", "expected": "<real ratio, e.g. head 0.23 m
             vs. hatch 0.65 m: hatch about 2.8 heads wide>", "seen": "<what the frame shows>", "ok": "yes" | "no"}}],
@@ -828,6 +843,10 @@ def cmd_critic(a):
         return _critic_plate(a)
     if a.focus == "shots":
         return _critic_shots(a)
+    if a.focus in ("physics", "logic"):
+        return _critic_scan(a, a.focus)
+    if a.focus == "verify":
+        return _critic_verify(a)
     info = probe(a.video)
     digest = sha(a.video)
     t0 = time.time()
@@ -1177,6 +1196,9 @@ def _voice_ref_problems(speakers):
         if not rec or set(rec.get("refs", {})) != have or any(
                 rec["refs"].get(i) != fv._sha(os.path.join(vd, i + ".wav")) for i in have):
             probs.append("reference voices changed since the last comparison: run film voice refs")
+        elif rec.get("weak"):
+            probs.append(f"reference voices too short or not clear speech: {'; '.join(rec['weak'])}. Make the reference "
+                         f"with film voice ref ID --from TAKE.mp4 (a take of the character alone saying 3-4 lines)")
         elif not rec.get("ok"):
             probs.append(f"reference voices too alike to tell apart (limit {rec.get('limit')}): {'; '.join(rec['too_alike'])}. "
                          f"Make one of each pair clearly different (age, pitch, timbre, accent in voices.md), re-take "
@@ -1312,13 +1334,19 @@ def _assemble_on_l40(E, out_path):
         if not job:
             raise RuntimeError(f"gpurun submit failed: {(r.stderr or r.stdout).strip()[-300:]}")
         print(f"film assemble: encoding on an L40 (gpulake job {job}) ...", file=sys.stderr, flush=True)
+        # every L40 can be busy with other users' work for hours: give up waiting for one after a while
+        qmax = float(os.environ.get("FILM_ENCODE_QUEUE_MIN", "6")) * 60
+        t_sub = time.time()
         while True:
-            w = subprocess.run(["gpurun", "job", job, "--wait", "600"], capture_output=True, text=True)
+            w = subprocess.run(["gpurun", "job", job, "--wait", "60"], capture_output=True, text=True)
             try:
                 st = json.loads(w.stdout)
             except ValueError:
                 st = {}
             state = str(st.get("state") or st.get("status") or "")
+            if state in ("queued", "pending", "waiting", "submitted") and time.time() - t_sub > qmax:
+                subprocess.run(["gpurun", "stop", job], capture_output=True, text=True)
+                raise RuntimeError(f"no L40 free within {qmax / 60:.0f} min (job {job} still {state})")
             if state in ("done", "failed", "cancelled", "killed", "error", "exited", "lost", "timeout"):
                 break
             if not st and w.returncode not in (0,):
@@ -1379,6 +1407,9 @@ def cmd_storyboard(a):
 
 
 def cmd_redo(a):
+    if os.environ.get("FILM_MODE") == "director":
+        die("in a director show you remake a segment yourself: film crew start ID --from RUN --note \"what to change\" "
+            "(or send its crew back with film crew send)")
     d = os.path.join(WORK, ".film", "redo")
     os.makedirs(d, exist_ok=True)
     if a.id:
@@ -1590,7 +1621,7 @@ CRITIC_GROUND_FILES = """- ref_<thing>.jpg: reference photos of the real things 
   what each is). Judge things against THESE, part by part, not against a general idea of them.
 - cast_<name>.jpg: the cast sheets: every person on screen must look exactly like one of these."""
 
-CRITIC_PLATE = """You are an independent props, vehicles and continuity supervisor on a live-action period film. A filmmaker
+CRITIC_PLATE = """You are an independent props, vehicles and continuity supervisor on a film. A filmmaker
 (another AI) made the picture plate_full.jpg with an image generator. A video model will turn it into a moving shot and
 copies everything it shows, right or wrong, so every fault must be caught now. You work for the audience: missing a
 real fault is worse than reporting a doubtful one.
@@ -1654,12 +1685,29 @@ def _ground_into(mat, max_things=8, per=3):
     """one contact image per kept reference subject and one per cast member, copied into the review materials"""
     from PIL import Image
     files = []
+    # FILM_GROUND_DIRS="name=/dir:name2=/dir2": flat folders of photos of one place (a set's refs), shown first
+    for spec in [x for x in os.environ.get("FILM_GROUND_DIRS", "").split(":") if "=" in x]:
+        name, d = spec.split("=", 1)
+        ims = sorted(f for f in glob.glob(os.path.join(d, "*")) if f.lower().endswith((".jpg", ".jpeg", ".png"))
+                     and not f.endswith(".view.jpg"))[:4]
+        if ims:
+            tiles = []
+            for f in ims:
+                im = Image.open(f).convert("RGB")
+                im.thumbnail((640, 480))
+                tiles.append(label(im, f"{name}: {os.path.basename(f)}"))
+            files.append(tile(tiles, 2, os.path.join(mat, f"ref_{name}.jpg")))
+    # FILM_GROUND_ONLY="a,b": only these reference subjects (set, even empty, = nothing else); FILM_GROUND_CAST likewise
+    only = os.environ.get("FILM_GROUND_ONLY")
+    only = None if only is None else {x.strip() for x in only.split(",") if x.strip()}
     for root in (REFS, os.path.join(WORK, "bible", "refs")):
         if not os.path.isdir(root):
             continue
         for d in sorted(glob.glob(os.path.join(root, "*"))):
             name = os.path.basename(d)
             if not os.path.isdir(d) or name.startswith("_") or len(files) >= max_things:
+                continue
+            if only is not None and name not in only:
                 continue
             ims = sorted(glob.glob(os.path.join(d, "*.jpg")) + glob.glob(os.path.join(d, "*.png")))[:per]
             if not ims:
@@ -1672,8 +1720,12 @@ def _ground_into(mat, max_things=8, per=3):
             out_p = os.path.join(mat, f"ref_{name}.jpg")
             if not os.path.exists(out_p):
                 files.append(tile(tiles, len(tiles), out_p))
+    cast = os.environ.get("FILM_GROUND_CAST")
+    cast = None if cast is None else {x.strip() for x in cast.split(",") if x.strip()}
     for cj in sorted(glob.glob(os.path.join(WORK, "cast", "*", "cast.json")))[:6]:
         nm = os.path.basename(os.path.dirname(cj))
+        if cast is not None and nm not in cast:
+            continue
         mv = (_load_json(cj, {}) or {}).get("views", {})
         tiles = []
         for v in ("front", "full_body"):
@@ -1718,6 +1770,277 @@ def _critic_save(a, focus, digest, n, mat, files, res, missing, t0, extra=None):
     return rec, path
 
 
+CRITIC_PHYSICS = """You check a film made by image and video models for ONE thing only: frames where the physical world is
+wrong, so that an ordinary viewer would see that it cannot be. Ignore everything else: art, beauty, acting, story,
+colour grade, how photographic the textures look, matters of taste. Missing a real fault is worse than reporting a
+doubtful one, but report only what you can point at in a picture.
+
+## The film
+{what}
+
+## Pictures. Open EVERY file listed here with your image viewer (view_image) (this is checked):
+{listing}
+{legend}
+
+Check every picture, part by part:
+1. **Scale and proportion.** Each person against what they use, sit on, stand by or in (doors, hatches, seats, tables,
+   vehicles, weapons, tools, the room); people against each other (adults, children, people at the same distance);
+   objects against each other; the space against what it is (a room too big or too small for what it is meant to be);
+   perspective (a far thing too big, a near thing too small). Common sizes: an adult 1.6-1.9 m, a door 2.0 x 0.9 m, a
+   chair seat 0.45 m high, a table 0.75 m, a car 1.5 m high and 4.5 m long; use the reference photos for real things.
+2. **Solid bodies.** Things or people passing through each other, merged or fused, floating without support, sunk in
+   a wall or the floor; a hand not really holding what it holds; a thing resting on nothing.
+3. **Bodies.** Extra or missing limbs, fingers or heads; impossible joints or poses; the same person twice in one frame.
+4. **Light and matter.** Light or shadows with no source, or falling the wrong way; fire, smoke, water, snow, blood,
+   cloth behaving impossibly; weather inside a closed room.
+5. **Within one shot** (compare its frames): a person or thing changing size, shape, number or identity, or
+   appearing/vanishing with no cause.
+Severity: major = an ordinary viewer would notice that it is physically wrong; minor = only on close inspection.
+{known}
+Your FINAL message must end with exactly one JSON object (no code fence):
+{{"scores": {{"physics": n}},
+ "faults": [{{"shot": "<shot id>", "t": "<time or 'key'>", "kind": "scale" | "solid" | "body" | "light" | "change",
+             "what": "what is wrong, precisely (which thing, compared with what)", "severity": "major" | "minor",
+             "fix": "what the shot must show instead"}}],
+ "summary": "..."}}
+(physics 1-10: 10 = nothing physically wrong anywhere. An empty "faults" list is right when there is nothing.)
+"""
+
+CRITIC_LOGIC = """You check a film for ONE thing only: places where it breaks cause and effect or common sense, so that an
+attentive viewer would think "that cannot happen" or "why does nobody react?". Ignore everything else: art, beauty,
+acting quality, pacing, picture quality. Missing a real fault is worse than reporting a doubtful one.
+
+## The story
+{story}
+
+## The film, shot by shot (what each shot is meant to show and say)
+{shots}
+{pictures}
+Read the film in order. For every shot, ask what the viewer knows from everything before it:
+1. **Effects without causes**: a state that changes with no event shown, heard or told that could cause it: someone
+   dead, wounded, bleeding, captured or unconscious without being hurt or taken; something broken, burning, open,
+   moved or missing with no one doing it; an object in a hand that was never picked up or given; a person suddenly
+   somewhere else; a character knowing what they were never told and could not see.
+2. **Causes without effects**: a shot, blast, blow, shout, fall, fire or alarm that nobody reacts to and that changes
+   nothing; an injury or damage that is gone later.
+3. **Unreasonable behaviour**: people ignoring what they plainly see or hear (an enemy, a weapon, a body, a fire,
+   someone shouting nearby); enemies or strangers close together acting as if the other were not there; people acting
+   against their own goal or safety for no reason the film gives; danger that nobody answers.
+4. **Contradictions** with what the film established earlier (who is present, alive, armed, hurt, where, the time of
+   day, the weather, what they carry) or with the story; one person in two places.
+Judge only what the viewer is given: if the film shows or says the cause (a line, an earlier shot, a sound the shot
+list names), it is fine. Do not invent faults from things the film leaves open on purpose.
+Severity: major = an attentive viewer would notice; minor = only on reflection.
+{known}
+Your FINAL message must end with exactly one JSON object (no code fence):
+{{"scores": {{"logic": n}},
+ "faults": [{{"shot": "<shot id>", "t": "<time or ''>", "kind": "no_cause" | "no_effect" | "unreasonable" | "contradiction",
+             "what": "what happens", "why": "why a viewer cannot accept it", "severity": "major" | "minor",
+             "fix": "the smallest change to the shot list or the shot that makes it right"}}],
+ "summary": "..."}}
+(logic 1-10: 10 = nothing breaks cause and effect or common sense. An empty "faults" list is right when there is nothing.)
+"""
+
+
+def _scan_shots(src, shots_path):
+    """the shot list a scan reads: [{id, t0, t1, dur, action, camera, cuts, lines, cast, set, plate, image?}]"""
+    d = _load_json(shots_path, {}) if shots_path else {}
+    if not d and src.endswith(".json"):
+        d = _load_json(src, {})
+    return d.get("shots", []), d
+
+
+def _shot_text(x):
+    ls = " ".join(f'{l.get("speaker")}: "{l.get("text")}"' for l in x.get("lines", []) or [])
+    cuts = "; ".join(f'{c.get("at")} s {c.get("camera", "")}: {c.get("action", "")}' for c in x.get("cuts", []) or [])
+    tt = f' {tc(x["t0"])}-{tc(x["t1"])}' if "t0" in x and "t1" in x else ""
+    return (f'- {x.get("id")}{tt} ({x.get("dur")} s) place {x.get("set")}/{x.get("plate") or "-"}; cast {x.get("cast")}; '
+            f'camera {x.get("camera", "")}; action: {x.get("action", "")}' + (f"; cuts: {cuts}" if cuts else "")
+            + (f"; lines: {ls}" if ls else ""))
+
+
+def _scan_pictures(src, shots, mat, big=True, only=None):
+    """the pictures a scan (or a verify pass) looks at. Per shot (not "context"; only the ids in `only` if given):
+    - a cut (src is a video): four frames of the shot in the cut;
+    - "clip" + "in" + "dur": frames sampled through the whole used part of the take, every FILM_SCAN_EVERY s (0.5),
+      4-12 frames, on one sheet per shot;
+    - "image": the picture itself (a keyframe or a plate), large (big) or four to a sheet.
+    Shots marked "context" (already checked, unchanged) go on one small sheet, for comparison across shots."""
+    from PIL import Image
+    files, legend = [], []
+    sel = [x for x in shots if not x.get("context") and (only is None or x.get("id") in only)]
+    ctx = [x for x in shots if x.get("context")] if only is None else []
+    safe = lambda i: re.sub(r"[^A-Za-z0-9_.-]+", "_", str(i))
+    if src.endswith((".mp4", ".mov", ".mkv")):
+        info = probe(src)
+        for x in sel:
+            ta, tb = float(x["t0"]), min(info["duration"] - 0.05, float(x["t1"]))
+            ims = []
+            for t in [ta + 0.05 + (tb - ta - 0.15) * k / 3 for k in range(4)]:
+                im = Image.fromarray(next(frames(src, start=t, n=1)))
+                im.thumbnail((800, 450))
+                ims.append(label(im, f"{x['id']}  {tc(t)}"))
+            files.append(tile(ims, 2, os.path.join(mat, f"shot_{safe(x['id'])}.jpg")))
+        if files:
+            legend.append("- shot_<id>.jpg: four frames of that shot in time order (left to right, top to bottom), each "
+                          "labelled with the shot id and its time in the film.")
+        return files, "\n".join(legend)
+    every = float(os.environ.get("FILM_SCAN_EVERY", "0.5"))
+    imgs = []
+    for x in sel:
+        clip = x.get("clip")
+        if clip and os.path.exists(clip):
+            t_in = float(x.get("in") or 0)
+            end = min(probe(clip)["duration"] - 0.05, t_in + float(x["dur"]))
+            k = max(4, min(12, int(round((end - t_in) / every)) + 1))
+            ims = []
+            for i in range(k):
+                t = t_in + 0.04 + (end - t_in - 0.08) * i / (k - 1)
+                im = Image.fromarray(next(frames(clip, start=t, n=1)))
+                im.thumbnail((640, 360))
+                ims.append(label(im, f"{x['id']}  +{t - t_in:.1f} s"))
+            files.append(tile(ims, 3 if k > 4 else 2, os.path.join(mat, f"shot_{safe(x['id'])}.jpg")))
+            if "clip" not in str(legend):
+                legend.append(f"- shot_<id>.jpg (clip): frames sampled through the WHOLE shot as it is used in the film "
+                              f"(about every {every:g} s; left to right, top to bottom), labelled with the shot id and "
+                              f"the time from the shot's start. Check every frame, and compare them: people and things "
+                              f"must keep their size, shape, number and identity through the shot.")
+        elif x.get("image") and os.path.exists(x["image"]):
+            imgs.append(x)
+    what_img = (shots[0].get("image_is") if shots else None) or "the first frame (keyframe) of the shot"
+    if big:
+        for x in imgs:
+            im = Image.open(x["image"]).convert("RGB")
+            im.thumbnail((1280, 720))
+            fp = os.path.join(mat, f"pic_{safe(x['id'])}.jpg")
+            label(im, f"{x['id']}").save(fp, quality=90)
+            files.append(fp)
+        if imgs:
+            legend.append(f"- pic_<id>.jpg: {what_img}, labelled with its id.")
+    else:
+        for i in range(0, len(imgs), 4):
+            ims = []
+            for x in imgs[i:i + 4]:
+                im = Image.open(x["image"]).convert("RGB")
+                im.thumbnail((800, 450))
+                ims.append(label(im, f"{x['id']}"))
+            files.append(tile(ims, 2, os.path.join(mat, f"pics_{i // 4 + 1:02d}.jpg")))
+        if imgs:
+            legend.append(f"- pics_NN.jpg: up to four pictures each ({what_img}), labelled with the id; in film order.")
+    cims = []
+    for x in ctx[:8]:
+        im = None
+        if x.get("clip") and os.path.exists(x["clip"]):
+            im = Image.fromarray(next(frames(x["clip"], start=float(x.get("in") or 0) + float(x["dur"]) / 2, n=1)))
+        elif x.get("image") and os.path.exists(x["image"]):
+            im = Image.open(x["image"]).convert("RGB")
+        if im is not None:
+            im.thumbnail((480, 270))
+            cims.append(label(im, f"context {x['id']}"))
+    if cims:
+        files.append(tile(cims, 2 if len(cims) <= 4 else 3, os.path.join(mat, "context.jpg")))
+        legend.append("- context.jpg: OTHER shots of the same film, already checked (one picture each), for comparison "
+                      "only: the same people, things and place must have the same size, shape and look in every shot. "
+                      "Do not report faults that are only in the context pictures; a shot above that disagrees with "
+                      "them (a thing twice as big, a room of another shape) is a fault of that shot.")
+    return files, "\n".join(legend)
+
+
+def _critic_scan(a, focus):
+    """physics / logic scan of a cut (video + --shots), of keyframes / plates (shots JSON with "image"), of picked takes
+    (shots JSON with "clip", "in", "dur": frames sampled through each), or (logic) of the plan"""
+    t0 = time.time()
+    digest, n, mat = _critic_mat(a.video)
+    shots, meta = _scan_shots(a.video, a.shots)
+    files, legend = _scan_pictures(a.video, shots, mat, big=(focus == "physics"))
+    known = ""
+    if a.known and os.path.exists(a.known):
+        kn = open(a.known).read().strip()
+        if kn:
+            known = ("\nThe director examined these earlier findings and ruled them not faults (with the reason). Do not "
+                     "report them again unless the pictures plainly show otherwise:\n" + kn[:3000] + "\n")
+    brief = a.brief or os.path.join(WORK, "story.md")
+    story = open(brief).read() if os.path.exists(brief) else "(none)"
+    if focus == "physics":
+        if not files:
+            die("physics scan: no pictures (give a cut with --shots, or a shot list with images)")
+        files += _ground_into(mat)
+        what = (meta.get("what") or story)[:3000]
+        prompt = CRITIC_PHYSICS.format(what=what, listing="\n".join(f"- {f}" for f in files),
+                                       legend=legend + "\n" + CRITIC_GROUND_FILES, known=known)
+    else:
+        if files:
+            pics = ("\n## Pictures. Open EVERY file listed here with your image viewer (view_image) (this is checked):\n"
+                    + "\n".join(f"- {f}" for f in files) + "\n" + legend + "\nJudge what the pictures show; where a "
+                    "picture and the shot list disagree, the picture is what the viewer sees.\n")
+        else:
+            pics = ("\nThere are no pictures yet: judge the plan (what each shot will show and say), as the viewer will "
+                    "see it.\n")
+        prompt = CRITIC_LOGIC.format(story=story[:5000], shots="\n".join(_shot_text(x) for x in shots)[:12000],
+                                     pictures=pics, known=known)
+    open(os.path.join(mat, "prompt.md"), "w").write(prompt)
+    res, missing = _run_critic(prompt, files, mat)
+    rec, path = _critic_save(a, focus, digest, n, mat, files, res, missing, t0, {"shots": a.shots})
+    faults = [f for f in (rec.get("faults") or []) if isinstance(f, dict)]
+    out({k: rec.get(k) for k in ("status", "scores", "summary", "missing_views", "seconds")} |
+        {"faults": faults, "major": sum(1 for f in faults if f.get("severity") == "major"), "saved": path})
+
+
+CRITIC_VERIFY = """You are a second, careful checker of a film made by image and video models. A first checker looked at
+pictures of it and claimed the faults listed below: physical impossibilities (wrong scale, bodies passing through
+things, extra limbs, impossible light or matter, things changing inside a shot) or breaks of cause and effect. First
+checkers are often wrong: they misread a picture (a shadow for a hole, a thing behind for a thing held, perspective
+for a wrong size), describe a different shot, or call something impossible that is ordinary. Often they are right.
+Decide each claim on what YOU see; do not take the claim's word for it, and do not explain it away either.
+
+## The film
+{what}
+
+## The shots
+{shots}
+{pictures}
+## The claims
+{claims}
+
+For each claim: find the shot and the place in its picture(s), write down what is actually there, then decide.
+- "confirmed": true when the fault is really there and an ordinary viewer of the film would notice it (cause and
+  effect: an attentive viewer, given what the film shows and says before it).
+- "confirmed": false when it is not there, is a misreading, is physically possible after all, or shows only on close
+  inspection.
+Your FINAL message must end with exactly one JSON object (no code fence):
+{{"scores": {{"confirmed": <how many claims you confirm>}},
+ "verdicts": [{{"id": "<claim id>", "seen": "what is actually in the picture at that place", "confirmed": true | false,
+               "why": "..."}}]}}
+"""
+
+
+def _critic_verify(a):
+    """second look at a scan's major findings (--claims JSON list [{id, shot, t, critic, kind, what, why}]): the same
+    pictures of only the shots they name; returns a verdict per claim"""
+    t0 = time.time()
+    digest, n, mat = _critic_mat(a.video)
+    shots, meta = _scan_shots(a.video, a.shots)
+    claims = _load_json(a.claims, [])
+    named = {str(c.get("shot")) for c in claims}
+    files, legend = [], ""
+    if any(c.get("critic") == "physics" for c in claims) or a.video.endswith((".mp4", ".mov", ".mkv")) \
+            or any(x.get("image") or x.get("clip") for x in shots):
+        files, legend = _scan_pictures(a.video, shots, mat, big=True, only=named)
+    brief = a.brief or os.path.join(WORK, "story.md")
+    story = open(brief).read() if os.path.exists(brief) else "(none)"
+    pics = ("\n## Pictures. Open EVERY file listed here with your image viewer (view_image) (this is checked):\n"
+            + "\n".join(f"- {f}" for f in files) + "\n" + legend + "\n") if files else \
+        "\n(No pictures: the claims are about the plan; judge what the shot list will show and say.)\n"
+    cl = "\n".join(f'- {c.get("id")} shot {c.get("shot")} {c.get("t") or ""} [{c.get("critic")}/{c.get("kind")}]: '
+                    f'{c.get("what")}' + (f' (why: {c["why"]})' if c.get("why") else "") for c in claims)
+    prompt = CRITIC_VERIFY.format(what=(meta.get("what") or story)[:3000],
+                                  shots="\n".join(_shot_text(x) for x in shots if not x.get("context"))[:8000],
+                                  pictures=pics, claims=cl)
+    open(os.path.join(mat, "prompt.md"), "w").write(prompt)
+    res, missing = _run_critic(prompt, files, mat)
+    rec, path = _critic_save(a, "verify", digest, n, mat, files, res, missing, t0, {"claims": claims})
+    out({k: rec.get(k) for k in ("status", "scores", "verdicts", "missing_views", "seconds")} | {"saved": path})
+
 def _critic_plate(a):
     from PIL import Image
     t0 = time.time()
@@ -1732,14 +2055,41 @@ def _critic_plate(a):
         q.thumbnail((1600, 1600))
         q.save(os.path.join(mat, f"plate_q{k + 1}.jpg"), quality=92)
     files = sorted(glob.glob(os.path.join(mat, "plate_*.jpg"))) + _ground_into(mat)
-    prompt = CRITIC_PLATE.format(note=a.note or "(not given)", listing="\n".join(f"- {f}" for f in files),
+    note = a.note or "(not given)"
+    if getattr(a, "layout", None):
+        lay = Image.open(a.layout).convert("RGB")
+        lay.thumbnail((1600, 1600))
+        lay.save(os.path.join(mat, "layout.jpg"), quality=92)
+        files.insert(1, os.path.join(mat, "layout.jpg"))
+        note += ("\n\nLAYOUT: layout.jpg is the 3D blockout this plate must be built on (untextured shapes and stand-in "
+                 "people; its flat look is expected). The plate must keep its geometry: the same walls, ceiling and floor "
+                 "shapes, the same objects with the same silhouettes, sizes and positions, the same camera. A wall or "
+                 "ceiling of a different shape (e.g. curved where the blockout is flat), an object added, removed, "
+                 "multiplied or of another shape, or a different camera position is a MAJOR fault.")
+    others = [f for f in (getattr(a, "others", None) or []) if os.path.exists(f)][:4]
+    if others:
+        tiles = []
+        for f in others:
+            o = Image.open(f).convert("RGB")
+            o.thumbnail((800, 450))
+            tiles.append(label(o, "other angle: " + os.path.splitext(os.path.basename(f))[0]))
+        files.insert(1, tile(tiles, 2, os.path.join(mat, "other_angles.jpg")))
+        note += ("\n\nOTHER ANGLES (advice for the director, does not change your verdict): other_angles.jpg shows the "
+                 "already approved plates of the SAME place from other cameras (also generated). The film must show one "
+                 "place. Compare part by part: the shape of walls, ceiling and floor; each big object (count, shape, size, "
+                 "colour, position relative to the others); materials, paint, wear; the light source and its colour. "
+                 "Add to your JSON object a key \"consistency\": [{\"what\": \"what differs\", \"angle\": \"which other "
+                 "angle\"}] (an empty list if it is clearly the same place) and a score \"same_place\" (1-10) in \"scores\". "
+                 "Do not count these differences in \"faults\" or the verdict.")
+    prompt = CRITIC_PLATE.format(note=note, listing="\n".join(f"- {f}" for f in files),
                                  ground=CRITIC_GROUND_FILES)
     open(os.path.join(mat, "prompt.md"), "w").write(prompt)
     res, missing = _run_critic(prompt, files, mat)
     if res and str(res.get("verdict", "")).lower() not in ("pass", "fail"):
         res["verdict"] = "fail" if any(f.get("severity") == "major" for f in res.get("faults", []) if isinstance(f, dict)) else "pass"
     rec, path = _critic_save(a, "plate", digest, n, mat, files, res, missing, t0, {"note": a.note})
-    out({k: rec.get(k) for k in ("status", "verdict", "faults", "summary", "scores", "missing_views", "seconds")} | {"saved": path})
+    out({k: rec.get(k) for k in ("status", "verdict", "faults", "summary", "scores", "missing_views", "seconds")}
+        | {"consistency": (res or {}).get("consistency") if others else None, "saved": path})
 
 
 def _critic_shots(a):
@@ -2180,7 +2530,8 @@ def cmd_gate(a):
     mode = os.environ.get("FILM_MODE", "film")
     st = os.path.join(WORK, ".film", "start")
     elapsed = (time.time() - float(open(st).read())) / 3600 if os.path.exists(st) else 0.0
-    extra = {"cast": _gate_cast, "plan": _gate_plan, "edit": _gate_edit}.get(mode, _gate_film)(probs, elapsed, hours, need)
+    gd = lambda p, e, h, n: _mod("film_director").gate_director(p, e, h, n, globals())
+    extra = {"cast": _gate_cast, "plan": _gate_plan, "edit": _gate_edit, "director": gd}.get(mode, _gate_film)(probs, elapsed, hours, need)
     used, p = _disk_problem()
     p and probs.append(p)
     ck = os.path.join(WORK, ".film", "cpu-killed.jsonl")
@@ -2198,7 +2549,7 @@ def cmd_gate(a):
             "and update library/README.md" if mode == "cast" else
             "Make /work/segments.json, the screenplay, the bible and notes.md consistent and complete (film show check)" if mode == "plan" else
             "Make /work/film.mp4 your best complete cut (film assemble from edit.json), run film critic /work/film.mp4 "
-            "--focus seams and --focus long and film audio on it, and update notes.md" if mode == "edit" else
+            "--focus seams and --focus long and film audio on it, and update notes.md" if mode in ("edit", "director") else
             "Make /work/film.mp4 your best complete cut (assemble it from your newest rendered shots if it is older "
             "than them), run film critic /work/film.mp4 and film critic /work/film.mp4 --focus motion" +
             (" and --focus vfx" if float(os.environ.get("FILM_VFX_MIN") or 0) > 0 else "") + " on it, "
@@ -2589,15 +2940,24 @@ def cmd_h3_restyle(a):
     h0, w0 = src.shape[:2]
     size = a.size or f"{int(round(w0 / 16) * 16)}x{int(round(h0 / 16) * 16)}"
     refs = [a.input] + _cast_refs(a.cast, views=("front",))
-    if len(refs) > 4:
-        die("at most 3 --cast members (the frame itself is the first reference)")
+    photos = list(getattr(a, "ref", None) or [])
+    if len(refs) + len(photos) > 4:
+        die("at most 4 pictures: the frame itself, plus --cast members and --ref photos together at most 3")
+    mats = ""
+    if photos:
+        k0 = len(refs) + 1
+        refs += photos
+        mats = (f" Reference image{'s' if len(photos) > 1 else ''} {', '.join(str(k0 + i) for i in range(len(photos)))} "
+                f"{'are real photographs' if len(photos) > 1 else 'is a real photograph'} of this kind of place: take ONLY "
+                f"surface materials, paint colour, wear and small fittings (bolts, pipes, cables, labels' shapes) from "
+                f"{'them' if len(photos) > 1 else 'it'}, never their composition, camera or the shapes of walls and objects.")
     who = ""
     if a.cast:
         who = " " + " ".join(f"The person who is {n} in the frame has the face, hair and costume of reference image {i + 2} "
                              f"({_cast_meta(n)['look']})." for i, n in enumerate(a.cast))
     prompt = (f"Turn the first reference image into a real photograph: the same scene, the same camera position, framing, "
               f"lens and composition, every wall, edge, object, vehicle and person exactly where it is, nothing added or "
-              f"removed.{who} Real materials with wear and dirt, physically plausible light and shadow, atmosphere and depth, "
+              f"removed.{who}{mats} Real materials with wear and dirt, physically plausible light and shadow, atmosphere and depth, "
               f"lens character and fine film grain. A live-action film frame from a cinema camera, not a render. "
               f"{a.extra or ''} No text, logos or insignia.")
     seeds = [a.seed + i if a.seed is not None else int.from_bytes(os.urandom(4), "big") % (2 ** 31) for i in range(a.seeds)]
@@ -2999,9 +3359,15 @@ def main():
     s = sp.add_parser("faces"); s.add_argument("video"); s.add_argument("--every", type=float, default=0.5); s.set_defaults(fn=cmd_faces)
     s = sp.add_parser("motion"); s.add_argument("video"); s.set_defaults(fn=cmd_motion)
     s = sp.add_parser("joints"); s.add_argument("motion"); s.add_argument("--save"); s.set_defaults(fn=cmd_joints)
-    s = sp.add_parser("critic"); s.add_argument("video"); s.add_argument("--focus", choices=["film", "faces", "motion", "story", "vfx", "seams", "long", "plate", "shots"], default="film")
+    s = sp.add_parser("critic"); s.add_argument("video"); s.add_argument("--focus", choices=["film", "faces", "motion", "story", "vfx", "seams", "long", "plate", "shots", "physics", "logic", "verify"], default="film")
     s.add_argument("--brief", help="who or what the video should show (default /work/story.md)")
-    s.add_argument("--note", help="plate: what the picture is for (shot, action)"); s.set_defaults(fn=cmd_critic)
+    s.add_argument("--note", help="plate: what the picture is for (shot, action)")
+    s.add_argument("--layout", help="plate: the blockout render the plate must keep the geometry of")
+    s.add_argument("--others", nargs="*", help="plate: approved plates of the same place from other angles (advice only)")
+    s.add_argument("--shots", help="physics/logic: the shot list JSON {shots: [{id, t0, t1, action, lines, ..., image?}]}")
+    s.add_argument("--known", help="physics/logic: findings the director ruled not faults (text), not to report again")
+    s.add_argument("--claims", help="verify: JSON list of findings to check again [{id, shot, t, critic, kind, what, why}]")
+    s.set_defaults(fn=cmd_critic)
     s = sp.add_parser("gate"); s.add_argument("--check", action="store_true"); s.set_defaults(fn=cmd_gate)
     s = sp.add_parser("identity", help="every large face against the cast sheets: same people as everywhere else?")
     s.add_argument("video"); s.add_argument("--cast", nargs="+"); s.add_argument("--every", type=float, default=0.5)
@@ -3056,6 +3422,7 @@ def main():
     x.add_argument("--seed", type=int)
     x = hs.add_parser("restyle", help="a Blender frame turned photographic with its layout kept (FLUX), scored for layout")
     x.add_argument("input"); x.add_argument("--out", required=True); x.add_argument("--cast", action="append")
+    x.add_argument("--ref", action="append", help="a real photo of the place: materials and fittings only (max 3 with --cast)")
     x.add_argument("--extra", help="more words for the prompt (period, weather, mood)"); x.add_argument("--size")
     x.add_argument("--seed", type=int); x.add_argument("--seeds", type=int, default=1)
     x = hs.add_parser("check", help="space, identity, head-count and layout checks of a take")
@@ -3075,7 +3442,7 @@ def main():
     x = rs.add_parser("search"); x.add_argument("query"); x.add_argument("--n", type=int, default=12)
     x.add_argument("--source", action="append", choices=["commons", "openverse"], default=None)
     x.add_argument("--min-width", type=int, default=500)
-    x = rs.add_parser("keep"); x.add_argument("file"); x.add_argument("--as", dest="as_", required=True, help="THING/NAME, e.g. panzer4/side")
+    x = rs.add_parser("keep"); x.add_argument("file"); x.add_argument("--as", dest="as_", required=True, help="THING/NAME, e.g. diner/counter")
     x.add_argument("--note", help="what it is for")
     rs.add_parser("sources")
     s.set_defaults(fn=cmd_refs)
@@ -3088,10 +3455,48 @@ def main():
     x = ss.add_parser("list"); x.add_argument("--video", help="the film, to find frames no shot covers")
     x = ss.add_parser("sheet"); x.add_argument("--video", help="take each shot's middle frame from the film")
     s.set_defaults(fn=cmd_shots)
+    # director shows (film_director.py): the director's crews, messages, acceptance, anchors
+    fd = lambda name: (lambda a: getattr(_mod("film_director"), name)(a, globals()))
+    s = sp.add_parser("crew", help="director: start, steer and stop the crews that make the segments")
+    cs = s.add_subparsers(dest="crewcmd", required=True)
+    x = cs.add_parser("start"); x.add_argument("id"); x.add_argument("--hours", type=float)
+    x.add_argument("--note", help="what this crew must know beyond the plan (added to its brief)")
+    x.add_argument("--from", dest="from_run", help="an earlier crew run of this segment: its takes are handed over")
+    x = cs.add_parser("send"); x.add_argument("target", help="segment id or crew run"); x.add_argument("text")
+    x.add_argument("--now", action="store_true", help="interrupt the crew's current step to deliver it at once")
+    x.add_argument("--hours", type=float, help="for a crew that already finished: resume it with this much more time")
+    x = cs.add_parser("stop"); x.add_argument("target")
+    x = cs.add_parser("extend"); x.add_argument("target"); x.add_argument("--hours", type=float, required=True)
+    x = cs.add_parser("status"); x.add_argument("id", nargs="?")
+    s.set_defaults(fn=fd("cmd_crew"))
+    s = sp.add_parser("segment", help="director: accept a crew's segment into the film")
+    gs = s.add_subparsers(dest="segcmd", required=True)
+    x = gs.add_parser("accept"); x.add_argument("id"); x.add_argument("--run", help="which crew run (default: the latest finished)")
+    x.add_argument("--flaws", help="required when the crew's gate did not pass: what is wrong and how the edit handles it")
+    s.set_defaults(fn=fd("cmd_segment"))
+    s = sp.add_parser("director", help="director: events from the crews")
+    ds = s.add_subparsers(dest="dircmd", required=True)
+    x = ds.add_parser("events"); x.add_argument("--all", action="store_true"); x.add_argument("--last", type=int, default=40)
+    x = ds.add_parser("wait"); x.add_argument("--timeout", type=int, default=1800)
+    s.set_defaults(fn=fd("cmd_director"))
+    s = sp.add_parser("inbox", help="crew: the director's messages (marks them read)"); s.add_argument("--take", action="store_true")
+    s.set_defaults(fn=fd("cmd_inbox"))
+    for kind in ("ask", "note"):
+        s = sp.add_parser(kind, help=f"crew: {kind} the director"); s.add_argument("to"); s.add_argument("text")
+        s.set_defaults(fn=fd("cmd_ask"), kind=kind)
+    s = sp.add_parser("anchor", help="does a video start/end on an anchor frame (joint between segments)")
+    ans = s.add_subparsers(dest="anccmd", required=True)
+    x = ans.add_parser("check"); x.add_argument("video"); x.add_argument("--frame", required=True)
+    g = x.add_mutually_exclusive_group(required=True); g.add_argument("--end", action="store_true"); g.add_argument("--start", action="store_true")
+    s.set_defaults(fn=fd("cmd_anchor"))
     a = ap.parse_args()
     if getattr(a, "cmd", None) == "refs" and getattr(a, "refcmd", None) == "search" and not a.source:
         a.source = ["commons", "openverse"]
-    a.fn(a)
+    try:
+        a.fn(a)
+    finally:
+        if os.environ.get("FILM_MODE") in ("segment", "director") and getattr(a, "cmd", None) not in ("inbox", "director"):
+            _mod("film_director").notice()
 
 
 if __name__ == "__main__":

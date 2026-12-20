@@ -35,6 +35,8 @@ MARGIN = float(os.environ.get("FILM_VOICE_MARGIN", "0.05"))      # own reference
 DISTINCT = float(os.environ.get("FILM_VOICE_DISTINCT", "0.40"))  # two characters' references at most this alike
 SHORT = 1.0          # lines shorter than this (s) are judged only together with the character's other lines
 ONE_VOICE = float(os.environ.get("FILM_VOICE_ONE", "0.30"))   # chunks of one reference recording
+REF_MIN_S = 3.0       # a reference voice at least this long ...
+REF_MIN_SPEECH = 2.0  # ... with at least this much transcribed speech
 MIN_TOTAL = 1.5      # a character with less speech than this in a file is not judged
 PAD = (0.08, 0.12)   # seconds added before and after a line's words
 
@@ -291,7 +293,16 @@ def compare(work="/work"):
     rec = {"refs": {i: _sha(R[i]) for i in ids}, "pairs": sorted(pairs, key=lambda p: -p["score"]),
            "too_alike": [f"{p['a']} / {p['b']} ({p['score']})" for p in pairs if p["too_alike"]],
            "limit": DISTINCT}
-    rec["ok"] = not rec["too_alike"]
+    # a reference must be real speech, long enough to judge and to convert to (film voice ref makes 3-30 s cuts)
+    rec["weak"] = []
+    for i in ids:
+        secs = sf.info(R[i]).duration
+        ws = _words(R[i])["words"]
+        speech = sum(w["end"] - w["start"] for w in ws)
+        if secs < REF_MIN_S or speech < REF_MIN_SPEECH:
+            rec["weak"].append(f"{i} ({secs:.1f} s long, {speech:.1f} s of words; needs {REF_MIN_S:.0f} s and "
+                               f"{REF_MIN_SPEECH:.0f} s of words)")
+    rec["ok"] = not rec["too_alike"] and not rec["weak"]
     json.dump(rec, open(os.path.join(work, "bible", "voices", "check.json"), "w"), indent=1)
     return rec
 
