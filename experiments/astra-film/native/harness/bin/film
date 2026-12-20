@@ -1966,6 +1966,12 @@ def _critic_scan(a, focus):
             die("physics scan: no pictures (give a cut with --shots, or a shot list with images)")
         files += _ground_into(mat)
         what = (meta.get("what") or story)[:3000]
+        checked = [x for x in shots if not x.get("context")]
+        if any(x.get("clip") or x.get("cuts") for x in checked):
+            what += ("\n\nThe shots in the pictures (a shot may have planned camera cuts inside it, listed as 'cuts': at "
+                     "such a time the camera and the framing change on purpose, so compare frames within each camera "
+                     "part; the same people and things must still be the same size and look after the cut):\n"
+                     + "\n".join(_shot_text(x) for x in checked)[:6000])
         prompt = CRITIC_PHYSICS.format(what=what, listing="\n".join(f"- {f}" for f in files),
                                        legend=legend + "\n" + CRITIC_GROUND_FILES, known=known)
     else:

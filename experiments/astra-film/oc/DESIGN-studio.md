@@ -648,3 +648,10 @@ at book time; and check frames sampled through every take, not only keyframes.
   major (blocks); not confirmed -> minor + "unconfirmed" (advice, listed on the board and in `studio faults`, and
   told to later scans as not a fault); no verdict -> stays major.
 - Tested: fake end-to-end run (stfake26) passes every stage with all six scans. Not yet tested on real pictures.
+- Real-picture test on stv25b's six picked takes (2026-12-20): the frame sheets (10-12 frames per shot) build fine;
+  one physics run took 25.5 min for all six shots (a scan during a run covers only the 1-3 changed shots) and found
+  3 minor findings, 0 major (Petya's face changes s02->s03, Alice's helmet, the shell rack), matching the final
+  critics. The sheets showed a planned in-shot cut (s06 at 2.5 s, Lev -> Alice) that the prompt did not explain:
+  the physics prompt now lists each checked shot with its planned cuts. Second look (7 min) on 4 claims: rejected
+  both planted false ones (a third hand, a floating lamp), rejected a half-invented one, confirmed the real identity
+  change s02->s03.
