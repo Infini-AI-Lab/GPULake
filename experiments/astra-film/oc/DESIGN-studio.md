@@ -655,3 +655,27 @@ at book time; and check frames sampled through every take, not only keyframes.
   the physics prompt now lists each checked shot with its planned cuts. Second look (7 min) on 4 claims: rejected
   both planted false ones (a third hand, a floating lamp), rejected a half-invented one, confirmed the real identity
   change s02->s03.
+
+## Part Q. stv26a (v2.6, 40 s, 4.5 h; 2026-12-20 16:01-20:31)
+- Stages: development 8 min, book 2 h 51 min, storyboard 44 min, shoot ~20 min, review 27 min. $1.90 LLM, 18
+  renders, 0 failed. Finished at time-up with a complete 40 s film; 2 confirmed physics faults open in s05.
+- Must-fix findings: 37 sent to the second look, 29 confirmed, 8 rejected. Confirmed: scale 19 (shell size 13,
+  interior built as a room 5, a doorway in the turret wall 1), solid 9 (double-ended or fused rounds, Lev fused
+  behind his seat, gun barrels inside the crew space), change 1. The image model draws 85 mm rounds at 1/3-1/2 size
+  whatever the prompt says; that alone cost ~6 plate rounds and 4 keyframe rounds.
+- Storyboard keyframes passed physics on the first scan once the plates were clean (except the inherited shell rack
+  in s03/s04). The frame-sampled take scan found 2 confirmed faults no keyframe scan could see (the bee prop 2x larger
+  in s05 than s02; Alice's headgear changing between shots).
+- Final critics (3 runs, medians): overall 5, scale 7 (best of all runs), motion 6, faces 5, look 6, readability 5,
+  story 5, space 5, objects 4, photoreal 4. Majors: Petya's identity changes at 0:24-0:27, Lev older at 0:33; the
+  interior still not recognisable as a T-34/85 (no breech, tufted bench); the exterior tank has 6 road wheels; the
+  carving morphs into a finished bird in 0.1 s at ~11.1 s (missed by 0.5 s sampling); a modern ID badge on Lev.
+- Bugs found and fixed in the source during the run (not in stv26a's snapshot): the scan event repeated old findings
+  as new; the second look rejected real faults over wrong measurements (prompt now judges substance); findings on
+  replaced plates/keys stayed open, so the director dismissed them by hand (now closed automatically); the director's
+  hand-run `studio scan` raced the scheduler's scan of the same scope and overwrote it (now one scan per scope; the
+  role tells the director not to run scans by hand).
+- Next ideas: model ammunition (and other real objects with known size) in the Blender blockout so the restyle keeps
+  their size; a time-aware endgame was offered and declined (user keeps the gate strict); sample frames densely around
+  big frame-to-frame changes, not only every 0.5 s (to catch morphs); identity drift across shots is now the main
+  score limit.

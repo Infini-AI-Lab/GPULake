@@ -1164,16 +1164,23 @@ class Daemon:
             try:
                 rec = f.result()
                 maj = open_faults(scope)
+                new = set(rec.get("new_ids") or [])
+                fresh = [x for x in maj if x["id"] in new]
+                older = [x for x in maj if x["id"] not in new]
                 cur = rec.get("sig") == ((s.get("cut") or {}).get("sig") if scope == "cut" else scan_sig(scope))
-                unc = unconfirmed(scope, set(rec.get("new_ids") or []))
+                unc = unconfirmed(scope, new)
                 what = f" of {', '.join(rec['checked'])}" if rec.get("checked") else ""
-                event("faults", f"{SCANS[scope]['name']} scan{what}{'' if cur else ' (of an older version)'}: "
-                                f"{len(maj)} confirmed major physical/cause-and-effect findings to fix"
-                      + (": " + " | ".join(fault_lines(maj, 6)) if maj else " (none)")
+                event("faults", f"{SCANS[scope]['name']} scan{what}{'' if cur else ' (things changed while it ran; the changed ones are checked next)'}: "
+                                f"{len(fresh)} new confirmed major physical/cause-and-effect findings to fix"
+                      + (": " + " | ".join(fault_lines(fresh, 6)) if fresh else " (none)")
+                      + (f"; still open from earlier scans: {len(older)} (" + ", ".join(f"{x['id']} {x.get('shot')}" for x in older[:8]) + ")" if older else "")
                       + (f"; {len(unc)} more not confirmed by a second look (advice): " + " | ".join(
                           f"{x['shot']}: {str(x.get('what'))[:100]}" for x in unc[:4]) if unc else "")
                       + (f"; errors: {rec['errors']}" if rec.get("errors") else ""),
                       director=bool(maj) or not rec.get("complete"))
+            except Fail as e:
+                if "already running" not in str(e):
+                    event("faults", f"{scope} scan failed: {str(e)[:300]}")
             except Exception as e:
                 event("faults", f"{scope} scan failed: {str(e)[:300]}")
 
@@ -2239,6 +2246,24 @@ def verify_majors(scope, faults, shots_f, src, env):
 
 
 def run_scan(scope, cut=None):
+    """one scan of a scope at a time (the scheduler's and a hand-run `studio scan` used to race and overwrite each
+    other's record): a second caller is refused"""
+    import fcntl
+    os.makedirs(P(".studio"), exist_ok=True)
+    lf = open(P(".studio", f"scan_{scope}.lock"), "w")
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lf.close()
+        raise Fail(f"a {scope} scan is already running (the scheduler starts scans by itself); wait for its 'faults' event")
+    try:
+        return _run_scan(scope, cut)
+    finally:
+        fcntl.flock(lf, fcntl.LOCK_UN)
+        lf.close()
+
+
+def _run_scan(scope, cut=None):
     """run the scope's critics (physics scopes: only on what changed), the second look on new major findings, and record
     the result in faults.json; returns the scan record. cut: the daemon passes the cut it just built"""
     t = timeline()
@@ -2311,13 +2336,17 @@ def run_scan(scope, cut=None):
 
 
 def open_faults(scope=None, major_only=True):
+    """findings not dismissed. A physics finding whose plate / keyframe / pick has been replaced since is not open: it
+    waits for the scan of the new version (the gate needs that scan anyway), so nobody has to dismiss it by hand"""
     db = faults_db()
     gone = {d["id"] for d in db.get("dismissed", [])}
     out_ = []
     for sc, rec in (db.get("scans") or {}).items():
         if scope and sc != scope:
             continue
-        out_ += [f for f in rec.get("faults", []) if f["id"] not in gone and (f.get("severity") == "major" or not major_only)]
+        vers = shot_versions(sc, timeline()) if SCANS.get(sc, {}).get("units") and os.path.exists(TL) else None
+        out_ += [f for f in rec.get("faults", []) if f["id"] not in gone and (f.get("severity") == "major" or not major_only)
+                 and (vers is None or vers.get(f.get("shot")) == f.get("ver"))]
     return out_
 
 

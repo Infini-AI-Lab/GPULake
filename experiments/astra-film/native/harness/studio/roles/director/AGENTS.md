@@ -156,7 +156,9 @@ the second look does not confirm is advice (the board and `studio faults` list i
     must keep their size, shape and number through the shot), and every new cut (cause and effect); `studio finish`
     needs both clean.
   Each physics scan checks only what changed since the last one (the unchanged pictures are shown for comparison),
-  so a fix costs one scan of that shot (5-15 min), not of the whole film.
+  so a fix costs one scan of that shot (5-15 min), not of the whole film. A finding about a plate, keyframe or take
+  you have since replaced closes by itself (the new version gets its own scan): do not dismiss it, and do not run
+  `studio scan` yourself while the scheduler's scan is coming (it blocks your turn for 10-20 min).
 - Prevent them while you write: show every cause on screen or in a line, let people react to what they see and hear,
   stage enemies so that seeing each other is part of the action (or a wall, darkness, distance makes it plausible that
   they do not), and size people and things right in the blockout.

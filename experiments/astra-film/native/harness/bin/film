@@ -2013,6 +2013,9 @@ For each claim: find the shot and the place in its picture(s), write down what i
   effect: an attentive viewer, given what the film shows and says before it).
 - "confirmed": false when it is not there, is a misreading, is physically possible after all, or shows only on close
   inspection.
+Judge the substance, not the wording: if the fault is there but the claim gets details wrong (the measurements, the
+count, which side, how it is built), it is still confirmed; put the correct description in "seen". A claim that
+bundles several faults is confirmed when any one of them is real and noticeable; say which.
 Your FINAL message must end with exactly one JSON object (no code fence):
 {{"scores": {{"confirmed": <how many claims you confirm>}},
  "verdicts": [{{"id": "<claim id>", "seen": "what is actually in the picture at that place", "confirmed": true | false,
