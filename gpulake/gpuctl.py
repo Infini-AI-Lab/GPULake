@@ -58,12 +58,28 @@ def print_status(s):
                 extra += f" SHARED(gpu {','.join(str(f['gpu']) for f in l['foreign'])})"
             if l.get("contended_s"):
                 extra += f" contended={l['contended_s']:.0f}s"
+            if l.get("image"):
+                extra += f" image={l['image']}"
+            if l.get("usd_per_hour"):
+                extra += f" ${l['usd_per_hour']:.2f}/h cost=${l.get('cost_usd', 0):.2f}"
             print(f"  {l['lease_id']:6} {l['state']:8} {l['agent']:30} {l['gpus']}x{l['hours']}h  {extra}  "
                   f"{(l.get('purpose') or '')[:40]}")
+    if s.get("usd_caps"):
+        print("\n$ caps:")
+        for c in s["usd_caps"]:
+            who = f"{c['user']}/{c['agent']}" if c.get("agent") else f"user {c['user']}"
+            print(f"  {who:30} {c['budget']:28} spent ${c['spent_usd']:.2f}  committed ${c['committed_usd']:.2f}  "
+                  f"remaining ${c['remaining_usd']:.2f}")
     if s["jobs"]:
         print("\njobs:")
         for j in s["jobs"]:
             print(f"  {j['job_id']:6} {j['lease_id']:6} {j['state']:8} {' '.join(j['argv'])[:80]}")
+
+
+def _usd_args(p):
+    p.add_argument("--usd", type=float, help="dollar cap for this agent: what its leases may cost (from now on, or "
+                                             "per --usd-window); GPUs of rate 0 (usd_per_gpu_hour) are not counted")
+    p.add_argument("--usd-window", help="make --usd a rolling budget, e.g. 30d")
 
 
 def main(argv=None):
@@ -90,6 +106,28 @@ def main(argv=None):
                          "127.0.0.1, cannot run jobs")
     tc.add_argument("--ttl", help="e.g. 7d")
     tc.add_argument("-q", "--quiet", action="store_true", help="print only the token")
+    _usd_args(tc)
+    ac = sub.add_parser("agent", help="agent tokens by agent name (`agent create NAME --usd 25`: one run, capped)")
+    asub = ac.add_subparsers(dest="acmd", required=True)
+    aa = asub.add_parser("create", help="same as `token create --agent NAME`")
+    aa.add_argument("agent")
+    aa.add_argument("--user", default=os.environ.get("USER") or "default")
+    aa.add_argument("--container", help="bind to this container name (else pinned on first use)")
+    aa.add_argument("--host", action="store_true", help="token for an agent on this machine (see token create)")
+    aa.add_argument("--ttl", help="e.g. 7d")
+    aa.add_argument("-q", "--quiet", action="store_true", help="print only the token")
+    _usd_args(aa)
+    cp = sub.add_parser("cap", help="USD caps: what an agent's (or a user's) leases may cost")
+    csub = cp.add_subparsers(dest="ccmd", required=True)
+    cs = csub.add_parser("set")
+    cs.add_argument("--user", required=True)
+    cs.add_argument("--agent", help="omit: a cap on all of the user's agents together")
+    cs.add_argument("--usd", type=float, required=True)
+    cs.add_argument("--window", help="rolling window, e.g. 30d (default: what is spent from now on)")
+    cc = csub.add_parser("clear")
+    cc.add_argument("--user", required=True)
+    cc.add_argument("--agent")
+    csub.add_parser("list")
     tr = tsub.add_parser("revoke")
     tr.add_argument("--agent")
     tr.add_argument("--user")
@@ -149,12 +187,21 @@ def main(argv=None):
             print(json.dumps(call(sock, "POST", "/admin/pool", {"action": a.action, "gpu": g, "now": a.now})))
     elif a.cmd == "revoke":
         print(json.dumps(call(sock, "POST", f"/admin/leases/{a.lease}/revoke", {"reason": a.reason}), indent=1))
+    elif (a.cmd == "token" and a.tcmd == "create") or a.cmd == "agent":
+        body = {"user": a.user, "agent": a.agent, "container": a.container, "ttl": a.ttl, "host": a.host}
+        if a.usd is not None:
+            body.update(usd=a.usd, usd_window=a.usd_window)
+        r = call(sock, "POST", "/admin/tokens", body)
+        print(r["token"] if a.quiet else json.dumps(r, indent=1))
+    elif a.cmd == "cap":
+        if a.ccmd == "list":
+            print(json.dumps(call(sock, "GET", "/admin/caps"), indent=1))
+        else:
+            print(json.dumps(call(sock, "POST", "/admin/caps", {
+                "user": a.user, "agent": a.agent, "usd": a.usd if a.ccmd == "set" else None,
+                "window": a.window if a.ccmd == "set" else None}), indent=1))
     elif a.cmd == "token":
-        if a.tcmd == "create":
-            r = call(sock, "POST", "/admin/tokens", {"user": a.user, "agent": a.agent,
-                                                     "container": a.container, "ttl": a.ttl, "host": a.host})
-            print(r["token"] if a.quiet else json.dumps(r, indent=1))
-        elif a.tcmd == "revoke":
+        if a.tcmd == "revoke":
             if not (a.agent or a.user):
                 sys.exit("gpuctl: give --agent and/or --user")
             print(json.dumps(call(sock, "POST", "/admin/tokens/revoke", {"agent": a.agent, "user": a.user})))
@@ -166,7 +213,8 @@ def main(argv=None):
         else:
             for t in call(sock, "GET", "/admin/tokens"):
                 where = "host" if t["host"] else f"container={t['container']}"
-                print(f"{t['user']}/{t['agent']:24} {where} revoked={t['revoked']}")
+                cap = f" usd_cap=${t['usd_cap']:.2f}" if t.get("usd_cap") is not None else ""
+                print(f"{t['user']}/{t['agent']:24} {where} revoked={t['revoked']}{cap}")
     elif a.cmd == "reload":
         print(json.dumps(call(sock, "POST", "/admin/reload")))
     elif a.cmd == "docker-args":

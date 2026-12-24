@@ -5,7 +5,7 @@
   gpurun wait LEASE [-t SECONDS]                        wait for a queued lease
   gpurun extend LEASE HOURS                             extend a granted lease
   gpurun release LEASE | --all                          release a lease (or all of yours)
-  gpurun status                                         leases, jobs, budgets, free GPUs
+  gpurun status                                         leases, jobs, budgets ($ caps: spent / remaining), free GPUs
   gpurun gpus                                           GPUs you may use (backend, model, compute capability,
                                                         nvcc -arch); request/batch/submit take --backend and
                                                         --gpu-type to choose (default: the scheduler picks)
@@ -24,9 +24,28 @@
   --snapshot / --no-snapshot (run, batch, submit)       job starts from a snapshot of this sandbox's filesystem
                                                         (default: $GPULAKE_SNAPSHOT, else the server's);
                                                         for submit it is taken at submit time
+  --image NAME (request, batch, submit)                 run in a named image of the backend (`gpurun gpus` lists
+                                                        them), e.g. a model server's; only backends offering it
+  --expose PORT (run, batch, submit; repeatable)        give the job's TCP PORT a URL reachable from anywhere
+                                                        (`endpoints` in the job's JSON) while it runs;
+                                                        request --ports PORT declares them on a lease (needed
+                                                        up front on modal / daytona)
+  --no-workspace (run, batch, submit)                   run on a remote machine in its image without copying
+                                                        this directory (always so outside a container, e.g.
+                                                        with a host token on a Mac); then:
+  --file PATH (repeatable)                              send PATH (file or directory) along: it lands under its
+                                                        base name in the job's working directory
+  --output PATH (repeatable)                            bring PATH (relative to the job's working directory)
+                                                        back when the job exits; run / batch / submit --wait-end
+                                                        download it into --output-dir (default .)
+  --env KEY=VALUE (repeatable)                          set a variable in the job (without a workspace, the job
+                                                        gets only these, never this process's environment)
+  gpurun outputs JOB [-d DIR | --tar FILE]              download a finished job's outputs
+  gpurun upload PATH...                                 upload input files; prints the id for `files` (MCP)
 
-Needs GPULAKE_URL and GPULAKE_TOKEN in the environment, or in /etc/gpulake/env or
-~/.config/gpulake/env (KEY=VALUE lines; GPULAKE_ENV_FILE overrides the path).
+Needs GPULAKE_URL and GPULAKE_TOKEN (or GPULAKE_TOKEN_FILE, a file holding it) in the environment, or in an
+env file of KEY=VALUE lines: $GPULAKE_ENV_FILE, ~/.config/gpulake/env, ~/Library/Application Support/gpulake/env
+or /etc/gpulake/env (the first that exists). Works in a sandbox container and on a host (no container).
 """
 import argparse
 import http.client
@@ -46,7 +65,7 @@ def die(msg, code=ERR):
     sys.exit(code)
 
 
-ENV_FILES = ("~/.config/gpulake/env", "/etc/gpulake/env")
+ENV_FILES = ("~/.config/gpulake/env", "~/Library/Application Support/gpulake/env", "/etc/gpulake/env")
 
 
 def _env_file():
@@ -63,13 +82,162 @@ def _env_file():
 
 
 def cfg():
+    def read_token(tf):   # e.g. an app keeps the token in a 0600 file instead of the environment
+        try:
+            return open(os.path.expanduser(tf)).read().strip()
+        except OSError as e:
+            die("cannot read GPULAKE_TOKEN_FILE %s: %s" % (tf, e))
     url, tok = os.environ.get("GPULAKE_URL"), os.environ.get("GPULAKE_TOKEN")
+    if not tok and os.environ.get("GPULAKE_TOKEN_FILE"):
+        tok = read_token(os.environ["GPULAKE_TOKEN_FILE"])
+    f = _env_file() if not url or not tok else {}
+    url = url or f.get("GPULAKE_URL")
+    if not tok:
+        tok = f.get("GPULAKE_TOKEN") or (read_token(f["GPULAKE_TOKEN_FILE"]) if f.get("GPULAKE_TOKEN_FILE") else None)
     if not url or not tok:
-        f = _env_file()
-        url, tok = url or f.get("GPULAKE_URL"), tok or f.get("GPULAKE_TOKEN")
-    if not url or not tok:
-        die("GPULAKE_URL and GPULAKE_TOKEN must be set (or written to /etc/gpulake/env)")
+        die("GPULAKE_URL and GPULAKE_TOKEN (or GPULAKE_TOKEN_FILE) must be set, in the environment or an env file "
+            "($GPULAKE_ENV_FILE, %s)" % ", ".join(ENV_FILES))
     return url.rstrip("/"), tok
+
+
+def in_container():
+    """Is this process in a container (a gpulake sandbox)? Outside one (a host, a Mac) there is no workspace to
+    copy, and this process's environment is not the job's."""
+    return os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
+
+
+def no_workspace(a):
+    v = os.environ.get("GPULAKE_NO_WORKSPACE") or _env_file().get("GPULAKE_NO_WORKSPACE") or ""
+    return bool(getattr(a, "no_workspace", False) or getattr(a, "file", None) or getattr(a, "output", None)
+                or v.strip().lower() in ("1", "true", "yes", "on") or not in_container())
+
+
+def env_pairs(items):
+    out = {}
+    for x in items or []:
+        k, sep, v = x.partition("=")
+        if not sep or not k:
+            die("--env takes KEY=VALUE, got %r" % x)
+        out[k] = v
+    return out
+
+
+def job_body(a, argv, detach=False):
+    """The request body of a job: with a workspace (in a sandbox) this process's environment, cwd and user; without
+    one only what was given (--cwd is then a path on the machine, --env the job's whole environment)."""
+    if no_workspace(a):
+        body = {"argv": argv, "detach": detach, "workspace": False}
+        if getattr(a, "cwd", None):
+            body["cwd"] = a.cwd
+        env = env_pairs(getattr(a, "env", None))
+        if env:
+            body["env"] = env
+        if getattr(a, "file", None):
+            body["files"] = upload(a.file)["files"]
+        if getattr(a, "output", None):
+            body["outputs"] = list(a.output)
+        return body
+    env = dict(os.environ)
+    env.update(env_pairs(getattr(a, "env", None)))
+    return {"argv": argv, "cwd": getattr(a, "cwd", None) or os.getcwd(), "env": env, "detach": detach,
+            "user": "%d:%d" % (os.getuid(), os.getgid())}
+
+
+def upload(paths):
+    """Pack PATHs (each under its base name) into a tar and upload it: {"files": id, ...}."""
+    import tarfile
+    import tempfile
+    names = {}
+    for p in paths:
+        if not os.path.exists(p):
+            die("--file %s: no such file or directory" % p)
+        n = os.path.basename(os.path.normpath(os.path.abspath(p)))
+        if n in names:
+            die("--file %s and %s have the same name %r in the job's directory" % (names[n], p, n))
+        names[n] = p
+
+    def clean(ti):
+        ti.uid = ti.gid = 0
+        ti.uname = ti.gname = ""
+        return ti
+    f = tempfile.TemporaryFile()
+    with tarfile.open(fileobj=f, mode="w", dereference=True, format=tarfile.PAX_FORMAT) as tf:
+        for n, p in sorted(names.items()):
+            tf.add(p, arcname=n, filter=clean)
+    size = f.tell()
+    f.seek(0)
+    url, tok = cfg()
+    req = urllib.request.Request(url + "/v1/files", data=f, method="POST", headers={
+        "Authorization": "Bearer " + tok, "Content-Type": "application/x-tar", "Content-Length": str(size)})
+    sys.stderr.write("gpurun: uploading %s (%.1f MiB)\n" % (", ".join(sorted(names)), size / 2.0 ** 20))
+    try:
+        v = json.loads(urllib.request.urlopen(req, timeout=3600).read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode()).get("error")
+        except Exception:
+            msg = str(e)
+        die(msg)
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        die("cannot upload to %s: %s" % (url, e))
+    finally:
+        f.close()
+    return v
+
+
+def _safe_member(m):
+    n = m.name[2:] if m.name.startswith("./") else m.name
+    parts = n.split("/")
+    return (n and not n.startswith("/") and ".." not in parts and "\\" not in n and (m.isfile() or m.isdir()))
+
+
+def fetch_outputs(job, dest=".", tar_path=None):
+    """Download a finished job's outputs: extracted into dest (only plain files and directories, inside dest), or
+    kept as one tar file. Returns the names extracted."""
+    import shutil
+    import tarfile
+    import tempfile
+    r = api("GET", "/v1/jobs/%s/outputs" % job, timeout=600, stream=True)
+    missing = r.headers.get("X-Outputs-Missing")
+    if missing:
+        sys.stderr.write("gpurun: warning: %s did not create: %s\n" % (job, missing))
+    if tar_path:
+        with open(tar_path, "wb") as out:
+            shutil.copyfileobj(r, out, 1 << 20)
+        sys.stderr.write("gpurun: %s outputs saved to %s\n" % (job, tar_path))
+        return [tar_path]
+    got = []
+    with tempfile.TemporaryFile() as tmp:
+        shutil.copyfileobj(r, tmp, 1 << 20)
+        tmp.seek(0)
+        if not os.path.isdir(dest):
+            os.makedirs(dest)
+        with tarfile.open(fileobj=tmp, mode="r:") as tf:
+            for m in tf:
+                if not _safe_member(m):
+                    sys.stderr.write("gpurun: warning: skipped %r (not a plain file or directory inside the "
+                                     "outputs)\n" % m.name)
+                    continue
+                if hasattr(tarfile, "data_filter"):
+                    tf.extract(m, dest, filter="data")
+                else:
+                    tf.extract(m, dest)
+                top = (m.name[2:] if m.name.startswith("./") else m.name).split("/")[0]
+                if top and top not in got:
+                    got.append(top)
+    sys.stderr.write("gpurun: %s outputs in %s: %s\n" % (job, os.path.abspath(dest), ", ".join(got) or "none"))
+    return got
+
+
+def outputs_after(v, a):
+    """After a job without a workspace ended (run, batch, submit --wait-end): download its outputs."""
+    if not v.get("outputs"):
+        return
+    if v.get("outputs_state") == "ready":
+        fetch_outputs(v["job_id"], getattr(a, "output_dir", None) or ".")
+    else:
+        sys.stderr.write("gpurun: %s outputs: %s%s\n" % (v["job_id"], v.get("outputs_state"),
+                                                         (" (%s)" % v["outputs_note"]) if v.get("outputs_note") else ""))
 
 
 def _call(method, path, body, timeout, stream):
@@ -282,11 +450,36 @@ def _follow(job, detach_on_exit=False):
     return api("GET", "/v1/jobs/%s" % job)
 
 
-def run(lease, argv, detach=False, cwd=None, notify_signal=None, notify_before=None, snapshot=None, sync=None):
+def ports_arg(s):
+    """--expose / --ports: 8000 or 8000,8001 (repeatable)."""
+    try:
+        out = [int(x) for x in str(s).split(",") if x.strip()]
+    except ValueError:
+        out = []
+    if not out or not all(0 < p < 65536 for p in out):
+        raise argparse.ArgumentTypeError("%r: give TCP ports, e.g. 8000 or 8000,8001" % s)
+    return out
+
+
+def flat(lists):
+    return sorted({p for l in lists or [] for p in l})
+
+
+def show_endpoints(v):
+    for port, url in sorted((v.get("endpoints") or {}).items()):
+        sys.stderr.write("gpurun: port %s of %s: %s\n" % (port, v.get("job_id"), url))
+    for port, note in sorted((v.get("endpoint_notes") or {}).items()):
+        sys.stderr.write("gpurun: port %s of %s: %s\n" % (port, v.get("job_id"), note))
+    sys.stderr.flush()
+
+
+def run(lease, argv, detach=False, cwd=None, notify_signal=None, notify_before=None, snapshot=None, sync=None,
+        expose=None, a=None):
     if not argv:
         die("no command given; usage: gpurun LEASE -- CMD...")
-    body = {"argv": argv, "cwd": cwd or os.getcwd(), "env": dict(os.environ), "detach": detach,
-            "user": "%d:%d" % (os.getuid(), os.getgid())}
+    body = job_body(a or argparse.Namespace(cwd=cwd), argv, detach)
+    if expose:
+        body["expose"] = expose
     if sync:
         body["sync"] = [os.path.abspath(x) for x in sync]
     if notify_signal:
@@ -302,12 +495,16 @@ def run(lease, argv, detach=False, cwd=None, notify_signal=None, notify_before=N
     warn(v)
     if v["state"] == "failed":
         die("job failed to start: %s" % v.get("error"))
+    if expose:
+        show_endpoints(v)
     if detach:
         show(v)
         sys.stderr.write("gpurun: %s running detached; follow with `gpurun logs -f %s`, stop with "
                          "`gpurun stop %s`\n" % (v["job_id"], v["job_id"], v["job_id"]))
         return 0
     v = follow(v["job_id"], lease=v["lease_id"])
+    if a is not None:
+        outputs_after(v, a)
     if v.get("exit_code") is None:
         die("%s ended without an exit code (%s)" % (v["job_id"], v.get("error") or v["state"]))
     return v["exit_code"]
@@ -386,6 +583,8 @@ def choice(a):
         d["backend"] = a.backend
     if getattr(a, "gpu_type", None):
         d["gpu_type"] = a.gpu_type
+    if getattr(a, "image", None):
+        d["image"] = a.image
     return d
 
 
@@ -394,7 +593,11 @@ def new_lease(a):
     until the --wait time is used up. Returns (view, seconds of --wait left)."""
     t0 = time.time()
     while True:
-        v = api("POST", "/v1/leases", dict(choice(a), gpus=a.gpus, hours=a.hours, purpose=a.purpose, wait_s=0))
+        body = dict(choice(a), gpus=a.gpus, hours=a.hours, purpose=a.purpose, wait_s=0)
+        ports = flat(getattr(a, "ports", None)) or flat(getattr(a, "expose", None))
+        if ports:   # (batch --expose: its lease declares the ports, as some backends need)
+            body["ports"] = ports
+        v = api("POST", "/v1/leases", body)
         left = a.wait - (time.time() - t0)
         if v.get("state") != "denied" or not getattr(a, "retry_denied", False) or not v.get("retryable") \
                 or left <= 0:
@@ -407,12 +610,29 @@ def add_choice(p):
     p.add_argument("--backend", help="where to run: local, runpod, vast, ... (comma-separated for several); "
                                      "default: the scheduler picks. `gpurun gpus` lists yours")
     p.add_argument("--gpu-type", help="GPU model or compute capability, e.g. H200, 4090, 8.9; default: any")
+    p.add_argument("--image", help="a named image the machine (or a local job) runs in, e.g. h3-video; `gpurun gpus` "
+                                   "lists each backend's images; default: the backend's default image")
+
+
+def add_ws(p):
+    p.add_argument("--no-workspace", action="store_true",
+                   help="run on a remote machine in its image without copying this directory (always so outside a "
+                        "container); --cwd is then a path on the machine (default: a new directory)")
+    p.add_argument("--file", action="append", metavar="PATH",
+                   help="send this file or directory with the job, under its base name in the job's working "
+                        "directory (implies --no-workspace); repeatable")
+    p.add_argument("--output", action="append", metavar="PATH",
+                   help="bring this path (relative to the job's working directory) back when the job exits "
+                        "(implies --no-workspace; `gpurun outputs JOB` downloads it); repeatable")
+    p.add_argument("--output-dir", metavar="DIR", help="where run / batch / submit --wait-end put the outputs "
+                                                       "(default: .)")
+    p.add_argument("--env", action="append", metavar="KEY=VALUE", help="set a variable in the job; repeatable")
 
 
 def main(argv):
     # shorthand: gpurun [--detach] [--cwd D] L12 -- cmd...
     cmds = {"request", "wait", "extend", "release", "status", "gpus", "run", "logs", "stop", "batch", "mcp", "submit", "job",
-            "jobs", "-h", "--help"}
+            "jobs", "outputs", "upload", "-h", "--help"}
     if argv and argv[0] not in cmds:
         argv = ["run"] + argv
     ap = argparse.ArgumentParser(prog="gpurun", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -424,6 +644,9 @@ def main(argv):
     p.add_argument("-w", "--wait", type=float, default=0, help="seconds to wait if queued")
     p.add_argument("--retry-denied", action="store_true", help="retry denials that clear by themselves (your other leases ending, budget window) within --wait")
     add_choice(p)
+    p.add_argument("--ports", type=ports_arg, action="append", metavar="PORT[,PORT]",
+                   help="TCP ports jobs on this lease will --expose; needed up front on backends that open ports only "
+                        "when the machine starts (modal, daytona); if given, jobs may expose only these")
     p = sub.add_parser("wait")
     p.add_argument("lease")
     p.add_argument("-t", "--timeout", type=float, default=300)
@@ -445,6 +668,8 @@ def main(argv):
     p.add_argument("--snapshot", dest="snapshot", action="store_true", default=None, help="start the job from a snapshot of this sandbox's filesystem (sees patched libraries, pip installs)")
     p.add_argument("--no-snapshot", dest="snapshot", action="store_false")
     p.add_argument("--sync", action="append", metavar="PATH", help="on a rented GPU, also copy this directory to the machine before the job and back after it (like the working directory); repeatable")
+    p.add_argument("--expose", type=ports_arg, action="append", metavar="PORT[,PORT]", help="give the job's TCP PORT (a server listening on 0.0.0.0) a URL reachable from anywhere while it runs: `endpoints` in the job's JSON (`gpurun job J`); repeatable")
+    add_ws(p)
     p.add_argument("lease")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p = sub.add_parser("logs")
@@ -467,6 +692,8 @@ def main(argv):
     p.add_argument("--snapshot", dest="snapshot", action="store_true", default=None, help="start the job from a snapshot of this sandbox's filesystem (sees patched libraries, pip installs)")
     p.add_argument("--no-snapshot", dest="snapshot", action="store_false")
     p.add_argument("--sync", action="append", metavar="PATH", help="on a rented GPU, also copy this directory to the machine before the job and back after it (like the working directory); repeatable")
+    p.add_argument("--expose", type=ports_arg, action="append", metavar="PORT[,PORT]", help="give the job's TCP PORT (a server listening on 0.0.0.0) a URL reachable from anywhere while it runs: `endpoints` in the job's JSON (`gpurun job J`); repeatable")
+    add_ws(p)
     p.add_argument("command", nargs=argparse.REMAINDER)
     p = sub.add_parser("submit")
     p.add_argument("-g", "--gpus", type=int, required=True)
@@ -485,11 +712,19 @@ def main(argv):
     p.add_argument("--snapshot", dest="snapshot", action="store_true", default=None)
     p.add_argument("--no-snapshot", dest="snapshot", action="store_false")
     p.add_argument("--sync", action="append", metavar="PATH", help="on a rented GPU, also copy this directory to the machine before the job and back after it (like the working directory); repeatable")
+    p.add_argument("--expose", type=ports_arg, action="append", metavar="PORT[,PORT]", help="give the job's TCP PORT (a server listening on 0.0.0.0) a URL reachable from anywhere while it runs: `endpoints` in the job's JSON (`gpurun job J`); repeatable")
+    add_ws(p)
     p.add_argument("command", nargs=argparse.REMAINDER)
     p = sub.add_parser("job")
     p.add_argument("job")
     p.add_argument("-w", "--wait", type=float, default=0, help="wait up to this many seconds for the job to end")
     sub.add_parser("jobs")
+    p = sub.add_parser("outputs", help="download a finished job's outputs (--output paths)")
+    p.add_argument("job")
+    p.add_argument("-d", "--dir", default=".", help="extract into this directory (default: .)")
+    p.add_argument("--tar", metavar="FILE", help="save the tar file as it is instead of extracting it")
+    p = sub.add_parser("upload", help="upload input files for a job; prints the id to give as `files`")
+    p.add_argument("paths", nargs="+")
     a = ap.parse_args(argv)
 
     if a.cmd == "request":
@@ -528,7 +763,8 @@ def main(argv):
         return 0
     if a.cmd == "run":
         cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
-        return run(a.lease, cmd, a.detach, a.cwd, a.notify_signal, a.notify_before, a.snapshot, a.sync)
+        return run(a.lease, cmd, a.detach, a.cwd, a.notify_signal, a.notify_before, a.snapshot, a.sync,
+                   flat(a.expose), a=a)
     if a.cmd == "logs":
         if a.follow:
             j = api("GET", "/v1/jobs/%s" % a.job)
@@ -563,7 +799,8 @@ def main(argv):
         lease = v["lease_id"]
         sys.stderr.write("gpurun: %s granted GPUs %s until %s\n" % (lease, v.get("gpu_indices"), v.get("expires_at")))
         try:
-            return run(lease, cmd, False, a.cwd, a.notify_signal, a.notify_before, a.snapshot, a.sync)
+            return run(lease, cmd, False, a.cwd, a.notify_signal, a.notify_before, a.snapshot, a.sync,
+                       flat(a.expose), a=a)
         finally:
             r = api("POST", "/v1/leases/%s/release" % lease, {})
             sys.stderr.write("gpurun: released %s (%.3f GPU-h charged)\n" % (lease, r.get("charged_gpu_hours", 0)))
@@ -571,12 +808,15 @@ def main(argv):
         cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
         if not cmd:
             die("no command given")
-        body = dict(choice(a), gpus=a.gpus, hours=a.hours, purpose=a.purpose, argv=cmd, cwd=a.cwd or os.getcwd(),
-                    env=dict(os.environ), user="%d:%d" % (os.getuid(), os.getgid()))
+        body = dict(job_body(a, cmd, True), **choice(a))
+        body.update(gpus=a.gpus, hours=a.hours, purpose=a.purpose)
+        body.pop("detach", None)
         if a.snapshot is not None:
             body["snapshot"] = a.snapshot
         if a.sync:
             body["sync"] = [os.path.abspath(x) for x in a.sync]
+        if a.expose:
+            body["expose"] = flat(a.expose)
         t0 = time.time()
         while True:
             v = api("POST", "/v1/jobs", body, timeout=1500)
@@ -588,6 +828,7 @@ def main(argv):
         warn(v)
         if a.quiet and v.get("job_id") and v.get("state") not in ("denied", "failed"):
             print(v["job_id"])
+            sys.stdout.flush()   # (before the output tail, written to the binary buffer)
         else:
             show(v)
         if v.get("state") == "denied":
@@ -604,6 +845,7 @@ def main(argv):
             if not a.quiet:
                 show(v)
             if v["state"] not in ("queued", "starting", "running"):
+                outputs_after(v, a)
                 sys.stderr.write("gpurun: --- last 40 lines of %s's output (all of it: gpurun logs %s) ---\n" % (j, j))
                 out = getattr(sys.stdout, "buffer", sys.stdout)
                 out.write(api("GET", "/v1/jobs/%s/logs?tail=40" % j, stream=True).read())
@@ -623,6 +865,12 @@ def main(argv):
         return job_exit(v)
     if a.cmd == "jobs":
         show(api("GET", "/v1/jobs"))
+        return 0
+    if a.cmd == "outputs":
+        fetch_outputs(a.job, a.dir, a.tar)
+        return 0
+    if a.cmd == "upload":
+        show(upload(a.paths))
         return 0
     ap.print_help()
     return 2

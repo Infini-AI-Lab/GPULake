@@ -274,9 +274,9 @@ async def test_ownership_and_job_requires_sandbox():
     v = c.request(P("a"), 1, 1, "")
     with pytest.raises(ApiError):
         c.release(P("b"), v["lease_id"])
-    with pytest.raises(ApiError) as e:
+    with pytest.raises(ApiError) as e:   # no sandbox (host token) on this host's GPUs: a cooperative lease, no jobs
         await c.submit_job(P("a"), v["lease_id"], ["true"])
-    assert "not bound to a sandbox" in e.value.msg
+    assert "this host's GPUs, which a host token uses directly" in e.value.msg
 
 
 async def test_token_pinning():
@@ -400,9 +400,9 @@ async def test_sandbox_token_rejected_from_host_and_host_token_from_sandbox():
         await c.authenticate(htok, "172.18.0.2")
     assert e.value.status == 403
     lid = c.request(p, 1, 0.5, "")["lease_id"]
-    with pytest.raises(ApiError) as e:
+    with pytest.raises(ApiError) as e:   # (its jobs run on remote machines: tests/test_hostjobs.py)
         await c.submit_job(p, lid, ["true"])
-    assert "not bound to a sandbox" in e.value.msg
+    assert "which a host token uses directly" in e.value.msg
 
 
 async def test_unpinned_token_rejected_from_unknown_address():
@@ -788,8 +788,8 @@ async def test_submit_start_failure_frees_gpus():
 
 async def test_submit_needs_a_sandbox_and_obeys_policy():
     c, clock, inv, runner = make()
-    with pytest.raises(ApiError, match="not bound to a sandbox"):
-        await c.submit(P(), 1, 0.1, ["true"])
+    v = await c.submit(P(), 1, 0.1, ["true"])   # no sandbox: only remote machines would do, and there are none
+    assert v["state"] == "denied" and "remote machine" in v["reason"] and not c.store.jobs()
     p = _sbx(c, runner)
     assert (await c.submit(p, 3, 0.1, ["true"]))["state"] == "denied"
     assert not c.store.jobs()                                   # a denial leaves no job behind

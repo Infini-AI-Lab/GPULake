@@ -28,7 +28,14 @@ DEFAULTS: dict = {
         # Name of this coordinator; job containers are "<instance>-j<N>" with label gpulake.instance.
         # Give each coordinator on the same Docker host a different one.
         "instance": "gpulake",
+        # Job endpoints (`gpurun --expose 8000`): ports the coordinator opens for a job's server. They are bound only
+        # on `bind` (default: the host of public_url; it must be a listen address or that host) and put in URLs as
+        # `host` (default: the bind address). port_range ("20000-20999") limits the ports used; default: any free.
+        "endpoints": {"bind": None, "host": None, "port_range": None, "max_ports": 8, "open_timeout": 120},
     },
+    # This host's GPUs as a backend ("local"): what one of its GPU-hours costs (USD caps; 0: free) and named images a
+    # local job may run in instead of the sandbox's (a lease asks for one with `image`; see `images` below).
+    "local": {"usd_per_gpu_hour": 0, "images": {}},
     "pool": {
         # GPUs managed by the coordinator (indices or UUIDs). Only used to seed the pool
         # the first time; afterwards `gpuctl pool add/remove` is the source of truth.
@@ -61,6 +68,13 @@ DEFAULTS: dict = {
         # a submitted job whose machine was lost (preempted, unreachable, gone) is rerun on other GPUs this many
         # times; its view says so (attempts, retry_reason). 0: it ends as `lost`.
         "retry_lost": 2,
+        # Jobs without a workspace (a host token's, or `workspace: false`; see gpulake.files): the most their
+        # uploaded `files` may have, how long an upload no job uses is kept, the most their `outputs` may bring back,
+        # and how long those outputs are kept for download.
+        "files_max_mb": 512,
+        "files_ttl": "1h",
+        "outputs_max_mb": 4096,
+        "outputs_keep": "24h",
     },
     "policy": {
         "idle_reclaim": "15m",
@@ -74,7 +88,8 @@ DEFAULTS: dict = {
         "expiry_warning": "10m",
         "expiry_grace": "2m",
         "min_hours": 0.05,
-        # Per-agent limits ("user/agent"); budgets are GPU-hours in a rolling window.
+        # Per-agent limits ("user/agent"); budgets are GPU-hours ({gpu_hours, window}) or dollars ({usd, window}: what
+        # leases cost at their backend's rate, see usd_per_gpu_hour) in a rolling window.
         "defaults": {
             "max_gpus_per_lease": 2,
             "max_hours_per_lease": 2,
@@ -105,6 +120,45 @@ def parse_duration(v) -> float:
     if not m:
         raise ValueError(f"bad duration: {v!r}")
     return float(m.group(1)) * _MULT[m.group(2)]
+
+
+IMAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def parse_images(d, where: str, docker_args_ok: bool = True) -> dict[str, dict]:
+    """`images:` of a backend (or of `local`): name -> {image, docker_args, env, disk_gb, min_ram_gb, download_gb}; a
+    plain string is the image.
+    Checked at start-up, so a typo stops the coordinator instead of failing a lease later."""
+    out = {}
+    for name, spec in (d or {}).items():
+        name = str(name)
+        if not IMAGE_NAME.match(name):
+            raise SystemExit(f"{where}: image name {name!r}: letters, digits, '.', '_', '-' only")
+        if isinstance(spec, str):
+            spec = {"image": spec}
+        if not isinstance(spec, dict) or not isinstance(spec.get("image"), str) or not spec["image"].strip():
+            raise SystemExit(f"{where}: images.{name} needs `image: <docker image reference>`")
+        bad = set(spec) - {"image", "docker_args", "env", "disk_gb", "min_ram_gb", "download_gb"}
+        if bad:
+            raise SystemExit(f"{where}: images.{name}: unknown setting(s) {', '.join(sorted(bad))} "
+                             f"(image, docker_args, env, disk_gb, min_ram_gb, download_gb)")
+        args = spec.get("docker_args") or []
+        if not isinstance(args, list) or not all(isinstance(a, (str, int, float)) for a in args):
+            raise SystemExit(f"{where}: images.{name}.docker_args must be a list of strings")
+        if args and not docker_args_ok:
+            raise SystemExit(f"{where}: images.{name}.docker_args: this provider does not run `docker run` itself "
+                             f"(only ssh and docker backends, and local, take docker_args)")
+        env = spec.get("env") or {}
+        if not isinstance(env, dict) or not all(str(k).isidentifier() for k in env):
+            raise SystemExit(f"{where}: images.{name}.env must map variable names to values")
+        out[name] = {"image": spec["image"].strip(), "docker_args": [str(a) for a in args],
+                     "env": {str(k): str(v) for k, v in env.items()},
+                     "disk_gb": int(spec["disk_gb"]) if spec.get("disk_gb") else None,
+                     # host needs of a model server (rented backends pick hosts by them): RAM for weights held in
+                     # host memory, and what it downloads at start (Vast.ai hosts charge per TB)
+                     "min_ram_gb": float(spec["min_ram_gb"]) if spec.get("min_ram_gb") else None,
+                     "download_gb": float(spec["download_gb"]) if spec.get("download_gb") else None}
+    return out
 
 
 def deep_merge(base: dict, over: dict) -> dict:

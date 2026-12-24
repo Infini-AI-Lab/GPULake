@@ -1138,3 +1138,164 @@ async def test_owned_server_over_ssh_end_to_end(tmp_path):
         if b:
             await b.provider.conn.run(f"docker rm -f {foreign} $(docker ps -aq --filter name={b.prefix}) "
                                       ">/dev/null 2>&1; true")
+
+
+async def test_runpod_uses_rest_v2_and_tries_each_gpu_type():
+    """RunPod retired REST v1 (rest.runpod.io: NXDOMAIN since 2026-11-15). v2 takes one GPU type per pod, a nested
+    body, an entrypoint override; a pod is reached over its direct 22/tcp mapping."""
+    calls = []
+    rp = remote.RunPod.__new__(remote.RunPod)
+    rp.cfg = {"_name": "runpod", "_key": "/k", "gpu_type": ["NVIDIA GeForce RTX 5090", "NVIDIA GeForce RTX 4090"],
+              "cloud_type": ["COMMUNITY", "SECURE"], "min_cuda": "13.0", "min_ram_gb": 60, "disk_gb": 40}
+
+    async def req(method, url, body=None, ok=None):
+        calls.append((method, url, body))
+        if method == "POST":
+            if body["gpu"]["id"].endswith("5090"):
+                raise RunnerError(f"POST {url}: HTTP 400: " + '{"detail":"There are no longer any instances available with the requested specifications. Please refresh and try again.","status":400}')
+            return 201, {"id": "pod1", "cost": 0.34}
+        if url.endswith("/pods/pod1"):
+            return 200, {"id": "pod1", "status": "RUNNING", "ssh": {
+                "proxy": {"host": "ssh.runpod.io", "port": 22, "username": "x"},
+                "direct": {"host": "5.6.7.8", "port": 40022, "username": "root"}}}
+        return 404, None
+    rp.req = req
+    mid, cost = await rp.create("gl-L1", 1, "zhuomingchen/flux2-klein-server:1", "ssh-ed25519 K",
+                                opts={"env": {"FLUX2_MODEL": "9B"}, "disk_gb": 80})
+    assert (mid, cost) == ("pod1", 0.34)
+    posts = [c for c in calls if c[0] == "POST"]
+    assert all(c[1] == "https://api.runpod.io/v2/pods" for c in posts)
+    assert [(c[2]["gpu"]["id"][-4:], c[2]["cloud"]) for c in posts] == [("5090", "COMMUNITY"), ("5090", "SECURE"),
+                                                                         ("4090", "COMMUNITY")]
+    b = posts[-1][2]
+    assert b["gpu"] == {"id": "NVIDIA GeForce RTX 4090", "count": 1, "minCudaVersion": "13.0", "minRamPerGpu": 60}
+    assert b["disk"] == 80 and b["ports"] == ["22/tcp"] and b["entrypoint"] == ["bash", "-c"]
+    assert b["env"] == {"FLUX2_MODEL": "9B", "PUBLIC_KEY": "ssh-ed25519 K",
+                        "NVIDIA_DRIVER_CAPABILITIES": "compute,utility,video,graphics"}   # NVENC / OptiX libraries
+    assert "gpuTypeIds" not in b and "imageName" not in b
+    s = await rp.status("pod1")
+    assert s["state"] == "running" and (s["transport"].host, s["transport"].port) == ("5.6.7.8", 40022)
+    assert (await rp.status("gone"))["state"] == "gone"
+
+
+async def test_runpod_terminate_falls_back_to_graphql_when_rest_is_unreachable():
+    calls = []
+    rp = remote.RunPod.__new__(remote.RunPod)
+    rp.cfg = {"_name": "runpod", "_key": "/k"}
+
+    async def req(method, url, body=None, ok=None):
+        calls.append("graphql" if "graphql" in url else method)
+        if "graphql" not in url:
+            raise OSError("Cannot connect to host rest.runpod.io:443 [Name or service not known]")
+        return 200, {"data": {"podTerminate": None}}
+    rp.req = req
+    await rp.terminate("abc")
+    assert calls == ["DELETE", "graphql"]
+
+
+def test_vast_ranking_counts_download_charges_and_prefers_fast_links():
+    """Seen 2026-12-24: the cheapest RTX 4090 offers charged $16-40/TB downloaded, i.e. $1-2.4 for one 60 GB model
+    server boot (more than an hour of the GPU), and many were on < 1 Gb/s links (a 10-min download)."""
+    offers = [{"id": 1, "dph_total": 0.31, "inet_down_cost": 40 / 1024, "inet_down": 900},
+              {"id": 2, "dph_total": 0.40, "inet_down_cost": 2.7 / 1024, "inet_down": 600},
+              {"id": 3, "dph_total": 0.44, "inet_down_cost": 2.7 / 1024, "inet_down": 5500},
+              {"id": 4, "dph_total": 0.60, "inet_down_cost": 0, "inet_down": 9000}]
+    c = {"download_gb": 60}
+    assert [o["id"] for o in remote.vast_rank(offers, c)] == [3, 2, 4, 1]   # 3: fast, within 15 % of the cheapest (2)
+    assert [o["id"] for o in remote.vast_rank(offers, dict(c, prefer_fast_mbps=0))] == [2, 3, 4, 1]
+    assert [o["id"] for o in remote.vast_rank(offers, {"prefer_fast_mbps": 0})] == [1, 2, 3, 4]   # no download hint
+    assert remote._download_cost(offers[0], c) == 40 / 1024 * 60
+    assert remote._excluded_country({"geolocation": "Henan, CN"}, {})
+    assert not remote._excluded_country({"geolocation": "Henan, CN"}, {"exclude_countries": []})
+    assert not remote._excluded_country({"geolocation": "Texas, US"}, {})
+
+
+async def test_vast_create_filters_hosts_by_image_needs():
+    seen = {}
+    v = remote.Vast.__new__(remote.Vast)
+    v.cfg = {"_name": "vast", "_key": "/k", "gpu_type": "RTX 4090", "max_tb_cost": 10, "min_cuda": 13.0}
+
+    async def req(method, url, body=None, ok=None):
+        if url.endswith("/bundles/"):
+            seen["q"] = body
+            return 200, {"offers": [
+                {"id": 7, "dph_total": 0.30, "inet_down_cost": 0.001, "inet_down": 1000, "reliability2": 0.99,
+                 "geolocation": "Sichuan, CN"},
+                {"id": 8, "dph_total": 0.42, "inet_down_cost": 0.003, "inet_down": 3000, "reliability2": 0.99,
+                 "geolocation": "Texas, US"}]}
+        if "/asks/" in url:
+            seen["rented"] = url.split("/")[-2]
+            seen["body"] = body
+            return 200, {"success": True, "new_contract": 555}
+        return 200, {}
+    v.req = req
+    mid, cost, once = await v.create("gl-L2", 1, "img:1", "ssh-ed25519 K",
+                                     opts={"min_ram_gb": 64, "download_gb": 60, "disk_gb": 120, "env": {"A": "1"}})
+    q = seen["q"]
+    assert q["cpu_ram"] == {"gte": 64000} and q["inet_down_cost"] == {"lte": 10 / 1024}
+    assert q["disk_space"] == {"gte": 120} and q["cuda_max_good"] == {"gte": 13.0}
+    assert seen["rented"] == "8" and mid == "555" and cost == 0.42 and abs(once - 0.18) < 1e-9   # not the CN host
+    assert seen["body"]["env"] == {"A": "1"} and seen["body"]["disk"] == 120
+
+
+async def test_machine_whose_cuda_does_not_initialize_is_failed():
+    """Seen on a RunPod RTX 4090 host: nvidia-smi listed the GPU, every CUDA program failed (cuInit 999)."""
+    b = remote.PodBackend.__new__(remote.PodBackend)
+    b.cfg, b.owned, b.name = {"provider": "runpod"}, False, "rp"
+    m = remote.Machine(id="m1", slots=["x:0"], owner="u/a", image="img", lease=1)
+
+    class T:
+        def __init__(self, out):
+            self.out = out
+
+        async def run(self, cmd, stdin=None, stdin_file=None, stdout_file=None, timeout=120):
+            assert "cuInit" in cmd
+            return 0, self.out, ""
+    with pytest.raises(RunnerError, match="cuInit 999"):
+        await b._cuda_check(m, T("cuInit 999 -1 0\n"))
+    await b._cuda_check(m, T("cuInit 0 0 1\n"))      # works
+    await b._cuda_check(m, T("cuInit 0 0 1 0\n"))    # works, context created
+    with pytest.raises(RunnerError, match="cuDevicePrimaryCtxRetain 999"):   # a Vast L40S host: no context
+        await b._cuda_check(m, T("cuInit 0 0 1 999\n"))
+    await b._cuda_check(m, T("skip\n"))              # no python3 in the image: not checked
+    b.cfg = {"cuda_check": False}
+    await b._cuda_check(m, T("cuInit 999 -1 0\n"))
+
+
+async def test_vast_prefers_direct_ssh_when_the_host_maps_port_22():
+    v = remote.Vast.__new__(remote.Vast)
+    v.cfg = {"_name": "vast", "_key": "/k"}
+    inst = {"actual_status": "running", "ssh_host": "ssh5.vast.ai", "ssh_port": 12345,
+            "public_ipaddr": "203.0.113.7", "ports": {"22/tcp": [{"HostIp": "0.0.0.0", "HostPort": "40022"}]}}
+
+    async def req(method, url, body=None, ok=None):
+        return 200, {"instances": inst}
+    v.req = req
+    s = await v.status("1")
+    assert (s["transport"].host, s["transport"].port) == ("203.0.113.7", 40022)
+    inst["ports"] = {}          # a host without direct ports: the proxy
+    s = await v.status("1")
+    assert (s["transport"].host, s["transport"].port) == ("ssh5.vast.ai", 12345)
+    v.cfg["direct_ssh"] = False
+    inst["ports"] = {"22/tcp": [{"HostPort": "40022"}]}
+    assert (await v.status("1"))["transport"].host == "ssh5.vast.ai"
+
+
+async def test_slow_board_is_refused_when_min_tflops_is_set():
+    b = remote.PodBackend.__new__(remote.PodBackend)
+    b.cfg, b.owned, b.name = {"provider": "vast", "min_bf16_tflops": 100}, False, "v"
+    m = remote.Machine(id="m1", slots=["x:0"], owner="u/a", image="img", lease=1)
+
+    class T:
+        def __init__(self, out):
+            self.out = out
+
+        async def run(self, cmd, stdin=None, stdin_file=None, stdout_file=None, timeout=120):
+            assert "torch" in cmd
+            return 0, self.out, ""
+    with pytest.raises(RunnerError, match="22 bf16 TFLOPS < min_bf16_tflops 100"):
+        await b._speed_check(m, T("tflops 22.4\n"))
+    await b._speed_check(m, T("tflops 180.2\n"))
+    await b._speed_check(m, T("skip\n"))
+    b.cfg = {"provider": "vast"}
+    await b._speed_check(m, T("tflops 1\n"))   # not configured: not checked

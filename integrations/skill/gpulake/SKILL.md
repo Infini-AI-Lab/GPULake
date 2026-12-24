@@ -59,6 +59,16 @@ job while others are waiting for the GPU; the lease's warnings say so). `gpurun 
 0.25 -- <cmd>` is a blocking one-shot (request, run, release). Before finishing the task: `gpurun status`,
 then `gpurun release --all` if anything is open.
 
+**A server others (or you, on any backend) send requests to:** `gpurun --detach --expose 8000 <lease> -- <server
+listening on 0.0.0.0:8000>`; its URL is `endpoints["8000"]` in the job JSON (`gpurun job <job>`), open while the job
+runs. On `modal` / `daytona` the lease must declare the port: `gpurun request ... --ports 8000`. Guide §6.6.
+`--image NAME` (request / submit) runs it in an operator-allowed image (`gpurun gpus` lists `images`). With a dollar
+cap, `gpurun status` shows what is left (`budgets`: `remaining_usd`); release paid leases as soon as you are done.
+
+**No sandbox (a host token) or `--no-workspace`:** the job runs on a remote machine in its image and none of your
+files go with it: `--file PATH` sends inputs, `--output PATH` brings results back when it exits (`gpurun outputs
+<job> -d DIR`; `submit --wait-end` downloads them itself), `--env KEY=VALUE` sets its environment. Guide §6.7.
+
 ## Make each GPU job count
 
 A job's time should go to your kernels, not to compiling or starting up (in a measured run of 8 agents,

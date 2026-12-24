@@ -19,12 +19,33 @@ from .config import deep_merge, parse_duration
 @dataclass
 class Budget:
     gpu_hours: float
-    window: float  # seconds
+    window: float  # seconds (USD caps of one agent token: 0, counted from `since` instead)
+    usd: float | None = None      # a dollar budget (gpulake.spend) instead of GPU-hours
+    since: float | None = None    # USD cap set on an agent token: counts what its leases cost from then on
 
     def label(self) -> str:
+        if self.usd is not None and not self.window:
+            import datetime as dt
+            t = dt.datetime.fromtimestamp(self.since or 0).astimezone().strftime("%Y-%m-%d %H:%M")
+            return f"${self.usd:.2f} since {t}"
         w = self.window
         unit = f"{w/86400:g}d" if w % 86400 == 0 else f"{w/3600:g}h" if w % 3600 == 0 else f"{w/60:g}m"
+        if self.usd is not None:
+            return f"${self.usd:.2f} / {unit}"
         return f"{self.gpu_hours:g} GPU-h / {unit}"
+
+
+def parse_budgets(lst) -> list[Budget]:
+    """[{gpu_hours, window}] and [{usd, window}] entries (one entry may carry both)."""
+    out = []
+    for b in lst or []:
+        if "gpu_hours" not in b and "usd" not in b:
+            raise ValueError(f"budget {b!r}: needs gpu_hours or usd")
+        if "gpu_hours" in b:
+            out.append(Budget(float(b["gpu_hours"]), parse_duration(b["window"])))
+        if "usd" in b:
+            out.append(Budget(0.0, parse_duration(b["window"]), usd=float(b["usd"])))
+    return out
 
 
 @dataclass
@@ -47,7 +68,7 @@ class Limits:
             max_pending_requests=d.get("max_pending_requests"),
             max_extensions=d.get("max_extensions"),
             priority=d.get("priority", 0) or 0,
-            budgets=[Budget(float(b["gpu_hours"]), parse_duration(b["window"])) for b in d.get("budgets", [])],
+            budgets=parse_budgets(d.get("budgets")),
             backends=list(d["backends"]) if d.get("backends") else None,
         )
 
@@ -138,6 +159,8 @@ class Policy:
         """Return a denial if `need` more GPU-hours would exceed any budget."""
         res = reserved(leases, now)
         for b in budgets:
+            if b.usd is not None:   # dollars: checked by the coordinator (gpulake.spend), which knows the rates
+                continue
             used = usage(leases, now - b.window, now, now)
             if used + res + need <= b.gpu_hours + 1e-9:
                 continue
@@ -171,6 +194,8 @@ class Policy:
         res = reserved(leases, now)
         out = []
         for b in budgets:
+            if b.usd is not None:
+                continue
             used = usage(leases, now - b.window, now, now)
             out.append({"scope": scope, "budget": b.label(), "used_gpu_hours": round(used, 3),
                         "reserved_gpu_hours": round(res, 3),

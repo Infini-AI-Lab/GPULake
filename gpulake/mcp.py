@@ -28,18 +28,38 @@ Default workflow (iterating on GPU code):
 Interactive work (a server you query, a debugger, long training): gpu_request(gpus, hours, purpose)
 -> a lease (granted / queued / denied, with a reason); if queued gpu_wait(lease_id); run with
 `gpurun <lease_id> -- <cmd>` or gpu_run(lease_id, command) (`gpurun --detach` for servers, reachable
-on localhost); gpu_release(lease_id) as soon as you are done. Idle leases are reclaimed; usage counts
-against your GPU-hour budget (see gpu_status). Jobs are stopped when the lease expires; to checkpoint
+on localhost for a local GPU; add expose=[PORT] / `--expose PORT` for a URL that works from anywhere, any
+backend); gpu_release(lease_id) as soon as you are done. Idle leases are reclaimed; usage counts
+against your GPU-hour budget, and what paid GPUs cost against your dollar cap if you have one (see gpu_status). Jobs are stopped when the lease expires; to checkpoint
 first, handle a signal and run with `gpurun --notify-signal USR1 <lease_id> -- <cmd>`.
 
 Any response may carry `notices` (a queued request was granted, a submitted job finished, a lease
 expired). A grant made while you were queued becomes yours when you are told about it; if you make no
 call within a few minutes, the GPUs go to the next request. To hear about a grant right away, keep
 calling gpu_wait, or run `gpurun wait <lease_id> -t 3600` in the background.
+
+Without a sandbox (a host token, e.g. an app on this machine) or with workspace=false, a job runs on a
+remote machine in the lease's image and nothing of yours is copied: give it `files` (an upload id from
+`gpurun upload PATH...` or POST /v1/files with a tar) and `outputs` (paths relative to its working
+directory); when it exits, download them with `gpurun outputs <job_id>` (GET /v1/jobs/<job_id>/outputs).
 """
 
 _LEASE = {"type": "string", "description": "Lease id, e.g. L12"}
+_PORTS = {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 65535}, "maxItems": 8}
 _JOB = {"type": "string", "description": "Job id, e.g. J7"}
+_WS = {
+    "workspace": {"type": "boolean", "description": "false: run on a remote machine in its image without copying your "
+                                                    "sandbox's working directory (always so for a host token). Then "
+                                                    "use files / outputs."},
+    "files": {"type": "string", "description": "Optional, jobs without a workspace: id of uploaded input files (a tar "
+                                               "from `gpurun upload PATH...` / POST /v1/files), unpacked in the job's "
+                                               "working directory"},
+    "outputs": {"type": "array", "items": {"type": "string"}, "maxItems": 32,
+                "description": "Optional, jobs without a workspace: paths relative to the job's working directory to "
+                               "bring back when it exits (`gpurun outputs <job_id>` downloads them)"}}
+_IMAGE = {"type": "string", "description": "Optional: a named image (gpu_info lists each backend's `images`) the "
+                                           "machine, or a local job, runs in instead of the default image; only "
+                                           "backends offering it are used"}
 
 TOOLS = [
     {"name": "gpu_request",
@@ -56,7 +76,11 @@ TOOLS = [
          "gpu_type": {"type": "string", "description": "Optional: GPU model or compute capability, e.g. H200, "
                                                          "4090, 8.9. Omit to let the scheduler pick."},
          "wait_s": {"type": "integer", "minimum": 0, "maximum": 120, "default": 0,
-                    "description": "Wait up to this many seconds for a grant if the request is queued"}},
+                    "description": "Wait up to this many seconds for a grant if the request is queued"},
+         "image": _IMAGE,
+         "ports": dict(_PORTS, description="Optional: TCP ports jobs on this lease will expose (gpu_run expose). "
+                                           "Required up front on backends that open ports only when the machine "
+                                           "is created (modal, daytona); if given, jobs may expose only these.")},
          "required": ["gpus", "hours", "purpose"]}},
     {"name": "gpu_wait",
      "description": "Wait for a queued lease to be granted (returns early when its state changes).",
@@ -100,7 +124,12 @@ TOOLS = [
                       "description": "Start the job from a snapshot of your sandbox's current filesystem, so it "
                                      "sees changes outside the shared workspace (patched installed libraries, "
                                      "pip installs). Costs a few seconds or more per job; files the job writes "
-                                     "outside the workspace are not copied back. Default: the sandbox's setting."}},
+                                     "outside the workspace are not copied back. Default: the sandbox's setting."},
+         "expose": dict(_PORTS, description="TCP ports of a server the command starts (e.g. [8000]): each gets a URL "
+                                            "reachable from other machines and containers, in the job's `endpoints` "
+                                            "while it runs. The server must listen on 0.0.0.0. Use wait_s=0 for a "
+                                            "server, then poll its URL; gpu_logs shows the endpoints too."),
+         **_WS},
          "required": ["lease_id", "command"]}},
     {"name": "gpu_submit",
      "description": "Queue a GPU job and return at once (no lease to manage): it starts by itself when `gpus` GPUs "
@@ -118,10 +147,15 @@ TOOLS = [
                                                         "pick; gpu_info lists the backends and GPUs you may use."},
          "gpu_type": {"type": "string", "description": "Optional: GPU model or compute capability, e.g. H200, "
                                                          "4090, 8.9. Omit to let the scheduler pick."},
+         "image": _IMAGE,
          "cwd": {"type": "string", "description": "Working directory (default: the sandbox's workdir)"},
          "snapshot": {"type": "boolean",
                       "description": "Capture your sandbox's filesystem now, so the job runs exactly what you have "
-                                     "at submit time even if you keep editing. Default: the sandbox's setting."}},
+                                     "at submit time even if you keep editing. Default: the sandbox's setting."},
+         "expose": dict(_PORTS, description="TCP ports of a server the job starts: each gets a URL (the job's "
+                                            "`endpoints`, see gpu_logs) while it runs. The server must listen on "
+                                            "0.0.0.0."),
+         **_WS},
          "required": ["gpus", "hours", "command"]}},
     {"name": "gpu_logs",
      "description": "Output of a job (last `tail` lines). With wait_s > 0, first waits for the job to finish "
@@ -140,7 +174,7 @@ TOOLS = [
 async def call_tool(c: Coordinator, p: Principal, name: str, a: dict) -> dict:
     if name == "gpu_request":
         v = c.request(p, a["gpus"], a["hours"], a.get("purpose", ""), backend=a.get("backend"),
-                      gpu_type=a.get("gpu_type"))
+                      gpu_type=a.get("gpu_type"), ports=a.get("ports"), image=a.get("image"))
         if v["state"] == "queued" and a.get("wait_s"):
             v2 = await c.wait(p, v["lease_id"], min(int(a["wait_s"]), 120))
             v2.setdefault("notes", v.get("notes", []))
@@ -159,7 +193,8 @@ async def call_tool(c: Coordinator, p: Principal, name: str, a: dict) -> dict:
     if name == "gpu_run":
         v = await c.submit_job(p, a["lease_id"], ["sh", "-c", a["command"]], cwd=a.get("cwd"), detach=True,
                                notify_signal=a.get("notify_signal"), notify_before=a.get("notify_before_s"),
-                               snapshot=a.get("snapshot"))
+                               snapshot=a.get("snapshot"), expose=a.get("expose"), workspace=a.get("workspace"),
+                               files=a.get("files"), outputs=a.get("outputs"))
         if v["state"] == "running":
             v = dict(await c.wait_job(p, v["job_id"], min(int(a.get("wait_s", 60)), 300)),
                      warnings=v.get("warnings", []))
@@ -170,7 +205,8 @@ async def call_tool(c: Coordinator, p: Principal, name: str, a: dict) -> dict:
     if name == "gpu_submit":
         return await c.submit(p, a["gpus"], a["hours"], ["sh", "-c", a["command"]], purpose=a.get("purpose", ""),
                               cwd=a.get("cwd"), snapshot=a.get("snapshot"), backend=a.get("backend"),
-                              gpu_type=a.get("gpu_type"))
+                              gpu_type=a.get("gpu_type"), expose=a.get("expose"), image=a.get("image"),
+                              workspace=a.get("workspace"), files=a.get("files"), outputs=a.get("outputs"))
     if name == "gpu_logs":
         v = await c.wait_job(p, a["job_id"], min(int(a.get("wait_s", 0)), 300))
         v["output_tail"] = c.log_tail(int(v["job_id"][1:]), int(a.get("tail", 100)))

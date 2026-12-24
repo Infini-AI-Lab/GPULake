@@ -41,6 +41,11 @@ log = logging.getLogger("gpulake.runner")
 JOB_PREFIX = "gpulake-j"
 DROP_ENV = {"GPULAKE_TOKEN", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "HOSTNAME", "PWD",
             "OLDPWD", "SHLVL", "_", "TERM", "SSH_AUTH_SOCK", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"}
+# A job in another image than its sandbox's (`local.images`) keeps that image's toolchain: the sandbox's paths would
+# break it.
+IMAGE_DROP_ENV = DROP_ENV | {"PATH", "LD_LIBRARY_PATH", "HOME", "CUDA_HOME", "CUDA_PATH", "VIRTUAL_ENV", "CONDA_PREFIX",
+                             "PYTHONHOME", "PYTHONPATH", "NVIDIA_DRIVER_CAPABILITIES", "LIBRARY_PATH", "USER", "LANG",
+                             "LC_ALL"}
 
 
 class RunnerError(Exception):
@@ -92,8 +97,11 @@ async def missing_in_container(container: str, cwd: str, paths: list[str]) -> li
 
 
 async def sh(*args: str, timeout: float = 60) -> tuple[int, str, str]:
-    p = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE,
-                                             stderr=asyncio.subprocess.PIPE)
+    try:
+        p = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE,
+                                                 stderr=asyncio.subprocess.PIPE)
+    except FileNotFoundError:            # e.g. no docker on this host (macOS app: remote backends only)
+        return 127, "", f"{args[0]}: command not found"
     try:
         out, err = await asyncio.wait_for(p.communicate(), timeout)
     except asyncio.TimeoutError:
@@ -252,15 +260,25 @@ class DockerRunner:
 
     async def start(self, job_id: int, lease_id: int, gpu_uuids: list[str], sb: Sandbox,
                     argv: list[str], cwd: str, env: dict[str, str], user: str, snapshot: bool = False,
-                    pretaken: bool = False) -> str:
+                    pretaken: bool = False, image: dict | None = None) -> str:
         """pretaken: the snapshot was taken at submit time (presnapshot); if it is gone (e.g. pruned across
-        a restart), a fresh one is taken now."""
+        a restart), a fresh one is taken now.
+        image: a named image (`local.images`: {image, docker_args, env}) the job runs in instead of the sandbox's.
+        It still gets the sandbox's volumes (--volumes-from), network namespace and working directory; not its
+        snapshot, its user unless numeric, or the sandbox environment's paths (PATH, HOME, ...)."""
         t_enter = time.monotonic()
         # every attempt has its own name: a container a timed-out attempt leaves behind (see _reap_late) must not
         # collide with, or be mistaken for, a later attempt of the same job
         n = self._attempts[job_id] = self._attempts.get(job_id, 0) + 1
         name = f"{self.instance}-j{job_id}" + ("" if n == 1 else f"-r{n}")
-        image = sb.image
+        spec, image = image, sb.image
+        if spec:
+            image, snapshot = spec["image"], False
+            await self._pull(image)
+            env = {k: v for k, v in env.items() if k not in IMAGE_DROP_ENV}
+            env.update(spec.get("env") or {})
+            if user and not all(x.isdigit() for x in user.split(":")):
+                user = ""   # a user name of the sandbox may not exist in that image
         if snapshot:
             pre = self.snapshot_image(job_id)
             if pretaken and await self._image_exists(pre):
@@ -288,6 +306,8 @@ class DockerRunner:
             args += ["--user", user]
         args += sb.sec_args
         args += list(self.cfg.get("extra_args") or [])
+        if spec:
+            args += list(spec.get("docker_args") or [])
         args += ["--entrypoint", argv[0], image, *argv[1:]]
         start_timeout = float(self.cfg.get("start_timeout", 120))
         rc, out, err = await sh(*args, timeout=start_timeout)
@@ -315,6 +335,16 @@ class DockerRunner:
                  f"; start took {self.launch_s[job_id]:.0f}s" if self.launch_s[job_id] >= 30 else "")
         self._watch(job_id, name, fresh=True)
         return name
+
+    async def _pull(self, image: str):
+        """A named image is pulled before `docker run` (whose start_timeout is for starting, not downloading)."""
+        if await self._image_exists(image):
+            return
+        t0 = time.monotonic()
+        rc, out, err = await sh("docker", "pull", "-q", image, timeout=float(self.cfg.get("pull_timeout", 3600)))
+        if rc != 0:
+            raise RunnerError(f"pulling image {image} failed: {(err or out).strip()[-300:]}")
+        log.info("pulled %s in %.0fs", image, time.monotonic() - t0)
 
     async def _reap_late(self, name: str, delays=(30, 60, 120, 300, 600)):
         """Remove a failed attempt's container if Docker creates it late (the name is this attempt's alone)."""
@@ -353,13 +383,18 @@ class DockerRunner:
             await sh("docker", "rm", "-f", name)
             if job_id in self.snapshot_s or not fresh:  # (after a restart we don't know: try anyway)
                 await self._drop_snapshot(job_id)
+        except asyncio.CancelledError:
+            # only the coordinator stopping cancels a watcher: the container goes on, and a restarted coordinator
+            # re-attaches to it (so the coordinator must not be told the job ended)
+            self._followers.pop(job_id, None)
+            self._tasks.pop(job_id, None)
+            raise
         except Exception as e:  # pragma: no cover - defensive
             log.exception("job %s watcher failed", job_id)
             error = str(e)
-        finally:
-            self._followers.pop(job_id, None)
-            self._tasks.pop(job_id, None)
-            self.on_exit(job_id, code, error)
+        self._followers.pop(job_id, None)
+        self._tasks.pop(job_id, None)
+        self.on_exit(job_id, code, error)
 
     async def prune_snapshots(self, keep=()):
         """Remove snapshot images of jobs that no longer run (e.g. left over from a crash).
@@ -418,6 +453,18 @@ class DockerRunner:
     async def remove(self, name: str):
         await sh("docker", "rm", "-f", name)
 
+    # ------------------------------------------------------------- endpoints
+    async def expose(self, job_id: int, port: int, hub, sb: Sandbox | None) -> dict:
+        """A local job shares its sandbox's network namespace, so its server is at the sandbox's IP. Other containers
+        may sit on other Docker networks (isolated from each other), and the caller reaches the coordinator anyway:
+        the coordinator relays a port on its public address to sandbox-IP:port."""
+        if sb is None or not sb.ips:
+            raise RunnerError("the job's sandbox has no network address to reach its server at")
+        key = f"j{job_id}:{port}"
+        lport = await hub.relay(key, sb.ips[0], port)
+        return {"kind": "relay", "key": key, "url": hub.url(lport), "lport": lport, "target": f"{sb.ips[0]}:{port}",
+                "direct": f"http://{sb.ips[0]}:{port}"}
+
 
 class FakeRunner:
     """In-memory runner for scheduler tests."""
@@ -440,6 +487,10 @@ class FakeRunner:
         self.start_gate: asyncio.Event | None = None   # tests: start() waits for it (a slow `docker run`)
         self.start_wait_s = 0.0                # tests: what boot_wait() reports for each start
         self.launch_s: dict[int, float] = {}
+        self.exposed: list[tuple] = []         # (job, port) endpoints opened
+        self.unexposed: list[tuple] = []       # ... and closed
+        self.fail_expose: dict[int, str] = {}
+        self.expose_gate: asyncio.Event | None = None
 
     def boot_wait(self, job_id):
         return self.launch_s.pop(job_id, 0.0)
@@ -465,10 +516,12 @@ class FakeRunner:
     async def drop_snapshot(self, job_id):
         self.dropped.append(job_id)
 
-    async def start(self, job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=False, pretaken=False):
+    async def start(self, job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=False, pretaken=False,
+                    image=None, **kw):
         name = f"{JOB_PREFIX}{job_id}"
         self.started.append({"job": job_id, "lease": lease_id, "gpus": list(gpu_uuids), "argv": argv, "cwd": cwd,
-                             "env": env, "user": user, "snapshot": snapshot, "pretaken": pretaken})
+                             "env": env, "user": user, "snapshot": snapshot, "pretaken": pretaken, "image": image,
+                             **kw})
         if self.start_gate is not None:
             await self.start_gate.wait()
         if self.start_wait_s:
@@ -511,3 +564,15 @@ class FakeRunner:
 
     async def remove(self, name):
         pass
+
+    # tests: endpoints. fail_expose: port -> error; expose_gate: expose() waits for it
+    async def expose(self, job_id, port, hub, sb):
+        if self.expose_gate is not None:
+            await self.expose_gate.wait()
+        if port in self.fail_expose:
+            raise RunnerError(self.fail_expose[port])
+        self.exposed.append((job_id, port))
+        return {"kind": "fake", "url": f"http://fake-host:{20000 + port}"}
+
+    async def unexpose(self, job_id, rec, hub):
+        self.unexposed.append((job_id, rec.get("port")))

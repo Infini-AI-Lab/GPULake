@@ -87,7 +87,7 @@ async def principal(request):
 async def post_lease(request):
     c, p, b = request.app[COORD], await principal(request), await _body(request)
     v = c.request(p, int(b["gpus"]), as_hours(b["hours"]), str(b.get("purpose", "")), backend=b.get("backend"),
-                  gpu_type=b.get("gpu_type"))
+                  gpu_type=b.get("gpu_type"), ports=b.get("ports"), image=b.get("image"))
     if v["state"] == "queued" and b.get("wait_s"):
         notes = v.get("notes")
 
@@ -143,7 +143,9 @@ async def post_job(request):
                                                 user=b.get("user"), detach=bool(b.get("detach")),
                                                 notify_signal=b.get("notify_signal"),
                                                 notify_before=notify_before, snapshot=b.get("snapshot"),
-                                                sync=b.get("sync")))
+                                                sync=b.get("sync"), expose=b.get("expose"),
+                                                workspace=b.get("workspace"), files=b.get("files"),
+                                                outputs=b.get("outputs")))
     return await _slow(request, work())
 
 
@@ -161,7 +163,10 @@ async def submit_job(request):
         return c.annotate(p, await c.submit(p, gpus, hours, b["argv"], purpose=str(b.get("purpose", "")),
                                             cwd=b.get("cwd"), env=env, user=b.get("user"),
                                             snapshot=b.get("snapshot"), backend=b.get("backend"),
-                                            gpu_type=b.get("gpu_type"), sync=b.get("sync")))
+                                            gpu_type=b.get("gpu_type"), sync=b.get("sync"),
+                                            expose=b.get("expose"), image=b.get("image"),
+                                            workspace=b.get("workspace"), files=b.get("files"),
+                                            outputs=b.get("outputs")))
     return await _slow(request, work())
 
 
@@ -184,6 +189,26 @@ async def get_job(request):
 async def stop_job(request):
     c, p = request.app[COORD], await principal(request)
     return _json(c.annotate(p, await c.stop_job(p, request.match_info["jid"])))
+
+
+async def post_files(request):
+    """A job's input files: the body is an uncompressed tar (streamed; at most runner.files_max_mb). Returns its id,
+    for `files` in a job without a workspace."""
+    c, p = request.app[COORD], await principal(request)
+    if request.content_length is not None and request.content_length > c.files_max:
+        raise ApiError(413, f"files: {request.content_length / 2**20:.0f} MiB, over the {c.files_max / 2**20:.0f} MiB "
+                            f"a job's files may have")
+    return _json(c.annotate(p, await c.upload_files(p, request.content)))
+
+
+async def job_outputs(request):
+    """A job's outputs as one tar (streamed), once it has exited."""
+    c, p = request.app[COORD], await principal(request)
+    path, info = c.outputs_file(p, request.match_info["jid"])
+    return web.FileResponse(path, headers={"Content-Type": "application/x-tar",
+                                           "Content-Disposition": f'attachment; filename="{info["job_id"]}-outputs.tar"',
+                                           "X-Job-Id": info["job_id"],
+                                           "X-Outputs-Missing": ",".join(info.get("missing") or [])})
 
 
 def _read_from(path: str, pos: int, n: int = 1 << 20) -> bytes:
@@ -280,6 +305,8 @@ def agent_app(c: Coordinator) -> web.Application:
         web.get("/v1/jobs", list_jobs),
         web.get("/v1/jobs/{jid}", get_job),
         web.get("/v1/jobs/{jid}/logs", job_logs),
+        web.get("/v1/jobs/{jid}/outputs", job_outputs),
+        web.post("/v1/files", post_files),
         web.post("/v1/jobs/{jid}/stop", stop_job),
         web.post("/mcp", mcp_post),
         web.get("/mcp", mcp_other),
@@ -322,10 +349,33 @@ async def a_token_create(request):
         if other:
             raise ApiError(409, f"agent {b['user']}/{b['agent']} is already used by running sandbox {other!r}; "
                                 "give each sandbox its own agent name")
+    usd = b.get("usd")
+    if usd is not None and float(usd) < 0:
+        raise ApiError(400, "usd must be >= 0")
     tok = c.create_token(b["user"], b["agent"], b.get("container"), ttl, host=host)
+    cap = None
+    if usd is not None:   # a dollar cap for this agent (e.g. one film run): what its leases cost from now on
+        cap = c.set_usd_cap(b["user"], b["agent"], float(usd),
+                            parse_duration(b["usd_window"]) if b.get("usd_window") else 0.0)
     url = "http://127.0.0.1:" + c.public_url.rsplit(":", 1)[1] if host else c.public_url
-    return _json({"token": tok, "user": b["user"], "agent": b["agent"], "container": b.get("container"),
-                  "host": host, "url": url})
+    out = {"token": tok, "user": b["user"], "agent": b["agent"], "container": b.get("container"), "host": host,
+           "url": url}
+    if cap:
+        out["usd_cap"] = {"usd": cap["usd"], "window_s": cap["window"] or None, "since": cap["since"]}
+    return _json(out)
+
+
+async def a_caps(request):
+    return _json(request.app[COORD].caps_report())
+
+
+async def a_cap_set(request):
+    """{user, agent (omit: the user's cap), usd (null: remove), window (e.g. 30d; omit: from now on)}"""
+    c, b = request.app[COORD], await _body(request)
+    usd = b.get("usd")
+    cap = c.set_usd_cap(b["user"], b.get("agent") or "", None if usd is None else float(usd),
+                        parse_duration(b["window"]) if b.get("window") else 0.0)
+    return _json({"user": b["user"], "agent": b.get("agent") or None, "cap": cap})
 
 
 async def a_token_revoke(request):
@@ -336,6 +386,11 @@ async def a_token_revoke(request):
 async def a_tokens(request):
     c = request.app[COORD]
     rows = c.store.q("SELECT user,agent,container,host,created,expires,revoked FROM tokens ORDER BY created")
+    caps = {(r["user"], r["agent"]): r for r in c.store.q("SELECT * FROM usd_caps")}
+    for r in rows:
+        cap = caps.get((r["user"], r["agent"]))
+        if cap:
+            r["usd_cap"] = cap["usd"]
     return _json(rows)
 
 
@@ -387,6 +442,8 @@ def admin_app(c: Coordinator) -> web.Application:
         web.post("/admin/tokens", a_token_create),
         web.post("/admin/tokens/revoke", a_token_revoke),
         web.get("/admin/tokens", a_tokens),
+        web.get("/admin/caps", a_caps),
+        web.post("/admin/caps", a_cap_set),
         web.post("/admin/reload", a_reload),
         web.get("/admin/leases", a_leases),
     ])

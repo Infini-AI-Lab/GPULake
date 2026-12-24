@@ -71,6 +71,10 @@ async def serve(cfg: dict, inventory=None, runner=None):
     finally:
         for r in runners:
             await r.cleanup()
+        try:   # job endpoints this process serves or set up (re-opened after a restart for re-attached jobs)
+            await coord.shutdown_endpoints()
+        except Exception:
+            log.exception("closing job endpoints failed")
         if hasattr(runner, "shutdown"):   # rented machines not running a job are given back
             await runner.shutdown()
 

@@ -68,6 +68,33 @@ class Store:
         # fault tolerance: how often a submitted job was rerun after its machine was lost, and why (last time)
         self._add_column("jobs", "attempts", "INTEGER NOT NULL DEFAULT 0")
         self._add_column("jobs", "retry_reason", "TEXT")
+        # endpoints: ports a lease declares up front (JSON list; Modal / Daytona open them at machine creation), ports
+        # a job exposes (JSON list), and the job's endpoints (JSON: port -> {state, url, how it is reached, ...})
+        self._add_column("leases", "ports", "TEXT")
+        self._add_column("jobs", "expose", "TEXT")
+        self._add_column("jobs", "endpoints", "TEXT")
+        # images: the named image a lease's machine (or local job) runs, from its backend's `images` (NULL: the default)
+        self._add_column("leases", "image", "TEXT")
+        # dollars (gpulake.spend): the lease's rate for all its GPUs (NULL: not known yet) and where it came from
+        # (config | machine | estimate); a note when a USD cap cut the lease short, and whether the agent was told
+        self._add_column("leases", "usd_per_hour", "REAL")
+        self._add_column("leases", "usd_rate_src", "TEXT")
+        self._add_column("leases", "cap_note", "TEXT")
+        self._add_column("leases", "cap_notified", "INTEGER NOT NULL DEFAULT 0")
+        # jobs without a workspace (gpulake.files): a host token's, or `workspace: false`. They run on remote machines
+        # only (machine_only: the lease of such a submitted job), take an uploaded tar (files: its id) and bring back
+        # `outputs` (JSON list of paths; outputs_info: what came back)
+        self._add_column("leases", "machine_only", "INTEGER NOT NULL DEFAULT 0")
+        self._add_column("jobs", "workspace", "INTEGER NOT NULL DEFAULT 1")
+        self._add_column("jobs", "files", "TEXT")
+        self._add_column("jobs", "outputs", "TEXT")
+        self._add_column("jobs", "outputs_info", "TEXT")
+        self.db.execute("CREATE TABLE IF NOT EXISTS uploads(id TEXT PRIMARY KEY, user TEXT NOT NULL, agent TEXT NOT NULL, "
+                        "path TEXT NOT NULL, bytes INTEGER NOT NULL, entries INTEGER NOT NULL, created REAL NOT NULL, "
+                        "used REAL)")
+        # USD caps set by an admin: per agent (agent = its name; set with the agent's token) or per user (agent '')
+        self.db.execute("CREATE TABLE IF NOT EXISTS usd_caps(user TEXT NOT NULL, agent TEXT NOT NULL, usd REAL NOT NULL, "
+                        "window REAL NOT NULL DEFAULT 0, since REAL NOT NULL, PRIMARY KEY(user, agent))")
 
     def _add_column(self, table: str, col: str, decl: str, backfill: str | None = None):
         if col not in {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}:

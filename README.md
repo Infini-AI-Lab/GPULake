@@ -66,7 +66,7 @@ short jobs: every agent has a GPU within 1.5 minutes, and no GPU time is held wi
   next job 0.07 s after the last exits; idle leases are reclaimed; other users' processes are detected and left alone.
 - **The environment travels with the work.** Locally, a job shares the sandbox's image, files and `localhost`.
   Remotely, the machine runs the sandbox's image, only changed files are sent, and each agent's environment is saved
-  between machines.
+  between machines. A server a job starts gets a URL reachable from anywhere, on any backend (`--expose 8000`).
 - **One pool, many sources.** Local GPUs, servers you own (SSH), RunPod, Vast.ai, Modal and Daytona behind one lease
   interface, in your order of preference. The coordinator does not even need a GPU of its own.
 - **Limits enforced from outside the agent.** Per-agent and per-user limits, GPU-hour budgets, spending caps, tokens
@@ -213,8 +213,89 @@ gpurun batch -g 1 -t 0.25 -p "unit tests" -- pytest tests/gpu   # request+wait+r
 J=$(gpurun submit -q -g 1 -t 3m -p "bench v3" -- ./runs/v3/bench)   # queue a job, return at once (J9)
 gpurun job $J --wait 600 ; gpurun logs $J                      # its exit code / output; `last` = newest job
 gpurun submit -g 1 -t 3m --wait-end 900 -- ./runs/v3/bench     # submit + wait + print output, one call
+gpurun --detach --expose 8000 L3 -- python serve.py --host 0.0.0.0 --port 8000   # its URL: "endpoints" in the JSON
 gpurun gpus      # GPU model + what to compile for (nvcc -arch=sm_90, TORCH_CUDA_ARCH_LIST), no GPU needed
 ```
+
+**Job endpoints: `--expose PORT`.** A job's server (an inference server a harness sends requests to) gets a URL
+reachable from other containers and machines, whichever backend the job runs on:
+* `gpurun --detach --expose 8000 L3 -- CMD` (also `batch`, `submit`; MCP `expose` on `gpu_run` / `gpu_submit`).
+  Once the job runs, its view (`gpurun job J`, `status`, `gpu_logs`) has `"endpoints": {"8000": "http://HOST:PORT"}`,
+  and `endpoint_notes` for a port still opening or that failed (with the reason). The server must listen on
+  `0.0.0.0`.
+* How: a local GPU's job shares its sandbox's network namespace, so the coordinator relays a port on its public
+  address to the sandbox's IP (reachable from any container that can reach the coordinator, whatever its Docker
+  network). An owned server (`ssh`): an SSH local forward added to its shared connection, to the machine
+  container's IP. Vast.ai / RunPod: an `ssh -N -L` to the machine's `127.0.0.1:PORT` (restarted if it drops; it
+  dies with the coordinator). Modal: the sandbox's tunnel (`https://…`; `port_tls: false` for plain TCP).
+  Daytona: a signed preview URL (`preview_ttl`, default 24h), expired when the endpoint closes. `docker`
+  provider: the machine container's IP (a stand-in for tests).
+* Modal and Daytona open a sandbox's ports when it is created, so a lease there must declare them:
+  `gpurun request ... --ports 8000` (MCP `ports`); a job exposing an undeclared port is refused with what to do.
+  Elsewhere `--ports` is optional; if given, jobs on the lease may expose only those. `submit --expose` declares
+  them on its own lease.
+* Endpoints close when the job ends or is stopped, or its lease ends (at once, before the job has stopped), and
+  are opened again (same ports when free) for jobs re-attached after a coordinator restart.
+* Ports the coordinator opens are bound only on `server.endpoints.bind` (default: the host of `public_url`; it must
+  be a `listen` address or that host, so `0.0.0.0` only if the API listens there), put in URLs as
+  `server.endpoints.host`, optionally within `server.endpoints.port_range` (e.g. `20000-20999`); at most
+  `max_ports` (8) per job. An agent sees only its own jobs' endpoints, but a URL is open to anyone who can reach
+  it while the job runs.
+
+**Host-process jobs (no container): `--no-workspace`, `--file`, `--output`.** A client that is a plain process on
+the coordinator's machine (a studio app on a Mac, which has no Docker) uses a host token (`gpuctl token create
+--host`, or `POST /admin/tokens {"host": true}`; accepted only from 127.0.0.1). It has no sandbox, so its jobs run
+**on remote machines** (owned SSH servers, Vast.ai, RunPod, Modal, Daytona, `docker`), in the lease machine's image
+(`--image NAME`, or the backend's default image), and nothing of the caller is copied:
+```bash
+export GPULAKE_URL=http://127.0.0.1:7070 GPULAKE_TOKEN_FILE=~/Library/Application\ Support/studio/gpulake.token
+L=$(gpurun request 1 2h --backend vast --image h3-video | jq -r .lease_id)
+gpurun run --detach --expose 8000 $L -- python3 -m server --port 8000     # "endpoints": {"8000": URL}
+gpurun submit -g 1 -t 20m --image blender --file shot.blend --file render.py --output frames \
+       --env FRAMES=1-48 --wait-end 1800 --output-dir ./renders -- blender -b shot.blend -P render.py
+gpurun outputs J7 -d ./renders            # (or --tar out.tar) any time within runner.outputs_keep
+```
+* **Mode.** `workspace: false` in `POST /v1/leases/L/jobs` and `POST /v1/jobs` (MCP `gpu_run` / `gpu_submit`
+  `workspace`). Always so for a host token (`workspace: true` is a 400); a sandbox token may ask for it
+  (`--no-workspace`; giving `files` or `outputs` implies it), on remote machines only. `gpurun` uses it by itself
+  when it runs outside a container (no `/.dockerenv`), with `--no-workspace`, `--file`/`--output`, or
+  `GPULAKE_NO_WORKSPACE=1`; it then sends neither its environment, cwd nor uid: the job's environment is only
+  `--env KEY=VALUE` (filtered like any remote job's: names that look like secrets are dropped) plus the image's
+  `env`, and `--cwd` is a path on the machine (default: a new `/gpulake/jobs/J<id>`).
+* **Where.** A submitted job without a workspace is scheduled only on remote backends (its lease has
+  `machine_only`). A host token's lease (`gpurun request`) may still be on this host's GPUs: that is the existing
+  *cooperative* lease (the host process uses the GPUs itself), and a job on it is refused with what to do instead.
+  On Linux, to run image jobs on this host's GPUs, give them to a `provider: docker` backend
+  (`backends: {here: {provider: docker, gpus: [0, 1], images: {...}}}`) instead of the local pool: its "machines"
+  are containers of the named image on those GPUs, so `--image`, `--expose`, files and outputs work as on any
+  remote backend. On macOS there are no local GPUs. A backend whose machines run the caller's sandbox image
+  (`image: sandbox`, the `ssh` default) has no image for a host token: it is used only with a named `--image`.
+  On a remote GPU, a host token's lease is not cooperative: any process that is not its job counts as someone
+  else's.
+* **Files in.** `--file PATH` (repeatable; a file or directory, put under its base name in the job's working
+  directory). `gpurun` packs them into an uncompressed tar and uploads it first: `POST /v1/files` with the tar as
+  the body (streamed to disk, at most `runner.files_max_mb`, 512; a bigger `Content-Length` is refused at once with
+  413), which returns `{"files": "F…", "bytes", "entries"}`; then the job's `files: "F…"`. Only plain files and
+  directories at relative paths are accepted (no links, devices, `..`). An upload belongs to its agent, may be used
+  by several jobs, and is deleted `runner.files_ttl` (1 h) after its last use once no queued or running job needs
+  it. On the machine it is unpacked into the job's working directory by the same transport that copies a sandbox's
+  workspace (`tar -x` over SSH, `docker exec`, or the Modal / Daytona SDK). `gpurun upload PATH...` prints an id
+  for MCP clients.
+* **Outputs back.** `--output PATH` (repeatable, at most 32; relative to the job's working directory, no `..`).
+  When the job exits (any exit code; not when its machine is lost), they are packed into one tar on the coordinator
+  (at most `runner.outputs_max_mb`, 4096; checked with `du` before the copy) before the machine is released, and
+  kept `runner.outputs_keep` (24 h). The job view shows `outputs`, `outputs_state` (`pending`, `ready`, `none`,
+  `too_large`, `failed`, `expired`), `outputs_bytes`, `outputs_missing` and `outputs_note`; the job's log ends with
+  a `[gpulake] outputs:` line when they could not be brought back. `GET /v1/jobs/J/outputs` streams the tar (409
+  while the job runs; `X-Outputs-Missing` header); `gpurun outputs J [-d DIR | --tar FILE]` extracts it (plain
+  files and directories inside DIR only); `run`, `batch` and `submit --wait-end` download into `--output-dir`
+  (default `.`) by themselves. Releasing a lease while its job runs may lose the outputs (the machine can go first).
+* Endpoints (`--expose`), named images, USD caps, `--notify-signal`, reruns of submitted jobs whose machine was
+  lost and `gpurun logs` work as for any remote job.
+* `gpurun` on a host: `GPULAKE_URL` and `GPULAKE_TOKEN`, or `GPULAKE_TOKEN_FILE` (a file holding the token), in the
+  environment or an env file (`$GPULAKE_ENV_FILE`, `~/.config/gpulake/env`,
+  `~/Library/Application Support/gpulake/env`, `/etc/gpulake/env`). It is stdlib Python (3.6+): no container
+  needed.
 
 **Sharing a GPU between many agents: `gpurun submit`.** An agent iterating on GPU code (write, compile,
 benchmark, repeat) needs the GPU only while a benchmark runs, a small share of its time. A lease held for
@@ -318,6 +399,31 @@ lease nears expiry, `warnings` say so.
     remaining declared time of granted leases plus queued requests. Only time
     actually held is charged.
   * Extensions are refused while other requests are waiting.
+* **Dollar caps** (`gpulake/spend.py`), per agent and per user, next to the GPU-hour budgets:
+  * A lease's rate (`usd_per_hour`, all its GPUs) is its backend's `usd_per_gpu_hour` when the config sets one
+    (`local.usd_per_gpu_hour` for this host, `backends.<name>.usd_per_gpu_hour` for an owned server or to override a
+    provider's price; default 0: free), else its rented machine's price (RunPod / Vast.ai report it; Modal list
+    prices; apportioned per GPU), estimated until the machine exists (Vast.ai `max_price_per_hour`, Daytona
+    `usd_per_hour`, else the backend's last machine). It accrues while the lease is held (the same time GPU-hours
+    charge: a machine's boot and its keep-warm time are not charged to the lease; `spend_limit_usd` counts those).
+  * Caps: `budgets: [{usd: 25, window: 30d}]` in `policy.defaults` / `agents` / `users` (users: shared by all the
+    user's agents), and caps an admin sets: `gpuctl agent create NAME --usd 25` (or `token create ... --usd 25`)
+    creates the agent's token with a cap on what its leases cost from then on (`--usd-window 30d` makes it rolling);
+    `gpuctl cap set --user U [--agent A] --usd X [--window 30d]`, `gpuctl cap clear`, `gpuctl cap list`.
+  * Admission: spent + committed + rate × hours ≤ cap, where committed is what open leases may still cost (rate ×
+    time left; queued: rate × hours at the dearest backend they could get). Free GPUs (rate 0) always fit, even
+    with a cap of 0, and are never stopped by one. A request without `--backend` that fits only on some backends
+    is limited to them (a note says so). A denial says what fits (`fits`: GPUs and hours per backend at its price).
+    A price not known yet (a rented backend before its first machine) is admitted while some of the cap is left.
+  * While leases run: if what the paid leases of a cap will cost by their expiry goes past it (a machine dearer
+    than estimated, a price change), they are cut short to the time the cap is reached; the agent gets a notice and
+    a lease warning, and a job run with `--notify-signal` gets its signal before then. At the cap they are
+    reclaimed (`end_reason`: `... $ cap ... reached`) and the scope's queued paid requests cancelled. Extensions
+    past a cap are refused with what fits.
+  * Visibility: `gpurun status` / `GET /v1/status` show `spent_usd` (the agent's total) and, in `budgets`, each
+    cap's `cap_usd`, `spent_usd`, `committed_usd`, `remaining_usd`; each lease shows `usd_per_hour`,
+    `usd_rate_source` (config / machine / estimate) and `cost_usd`. `gpuctl status` lists the admin-set caps.
+    Rates and caps are in the database, so spend survives restarts.
 * **Pool:** set by `pool.initial` on first start, then managed with
   `gpuctl pool add 3` and `gpuctl pool remove 5 [--now]`.
   * Removal drains by default: the GPU leaves the pool when its lease ends. `--now`
@@ -369,8 +475,9 @@ lease nears expiry, `warnings` say so.
   * **Sandbox tokens** (the default) are accepted only from their own container: the
     container named at creation, or the first sandbox that uses the token. A copied token
     gets 403 from any other container, from the host's 127.0.0.1, and from unknown addresses.
-  * **Host tokens** (`gpuctl token create --host`) are for agents running directly on this
-    machine. They are accepted only from 127.0.0.1 and can't start jobs.
+  * **Host tokens** (`gpuctl token create --host`) are for agents and apps running directly on this
+    machine. They are accepted only from 127.0.0.1. Their leases on this host's GPUs are cooperative (the
+    process uses them itself); their jobs run on remote machines without a workspace (host-process jobs, above).
   * **One running sandbox per agent name.** A token for a name already used by another
     *running* sandbox is refused, with 409 at creation or 403 on first use. Tokens of
     sandboxes that are gone are revoked, so the name can be reused.
@@ -419,6 +526,7 @@ backends:
   # vast:   {provider: vast, api_key_file: ~/.gpulake/vast_key, gpu_type: "RTX 3090", slots: 1,
   #          image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-runtime, max_price_per_hour: 3,
   #          min_reliability: 0.97, min_inet_down_mbps: 200}   # picks the cheapest offer that qualifies
+  #          (host filters below: Vast.ai host selection)
   # modal:  {provider: modal, token_file: ~/.gpulake/modal, gpu_type: [L4, A10G, T4], create_wait: 2m,
   #          slots: 1, image: nvidia/cuda:12.8.1-devel-ubuntu24.04}
   # daytona: {provider: daytona, api_key_file: ~/.gpulake/daytona, gpu_type: RTX-4090, usd_per_hour: 0.6,
@@ -513,6 +621,29 @@ How a lease on remote GPUs works:
   machines, their state and the spend so far.
 * Validated with real Claude Code and Codex agents on RunPod and Vast.ai RTX 4090s (7 of 8 CUDA kernel tasks
   solved, 28 agent jobs on rented GPUs, graders on a local GPU; `experiments/timeshare/RESULTS.md`, E5).
+* **Named images per lease** (`images:` on a backend, and `local.images` for this host): an allow-list of images
+  agents may ask for, e.g. one model server per kind of work:
+  ```yaml
+  local: {images: {flux: {image: me/flux-server:1, docker_args: ["-v", "/data/flux:/weights:ro"]}}}
+  backends:
+    lab:  {provider: ssh, host: gpu-server, usd_per_gpu_hour: 0,
+           images: {h3-video: {image: "zhuomingchen/minimax-h3-video-server:pika-turbo-8",
+                               docker_args: ["-v", "/data/h3:/weights:ro"], env: {H3_PRESET: pika-turbo-8}}}}
+    vast: {provider: vast, gpu_type: "RTX 5090", max_price_per_hour: 0.8,
+           images: {h3-video: {image: "zhuomingchen/minimax-h3-video-server:pika-turbo-8", disk_gb: 80}}}
+  ```
+  `gpurun request|batch|submit --image h3-video` (MCP `image`; `POST /v1/leases`, `/v1/jobs` `image`): the lease's
+  machine is created from that image, with its `env` (also exported in each job), `disk_gb` (RunPod, Vast.ai,
+  Daytona) and `docker_args` (only where gpulake runs `docker run` itself: `ssh`, `docker`, `local`; e.g. host
+  weight directories mounted read-only; refused at start-up elsewhere, where the image fetches its own weights).
+  An image name nothing here offers, or a `--backend` that does not offer it, is a 400 listing who offers what;
+  without `--backend` only backends offering the image are considered. A warm machine is reused only for a lease
+  of the same agent asking for the same image (and the ports it declares). Without `--image` nothing changes
+  (the backend's `image`, or the sandbox's). On a **local** GPU, a job on an image lease runs in that image
+  instead of the sandbox's, still with the sandbox's volumes (`--volumes-from`), network namespace and working
+  directory, the image's `docker_args` and `env`; not a sandbox snapshot, nor the sandbox's path variables
+  (`PATH`, `HOME`, `PYTHONPATH`, ...), nor its user unless numeric. The image is pulled first (`runner.pull_timeout`,
+  1 h). `gpurun gpus` lists each backend's `images`; lease views show `image` and `image_ref`.
 * **Agents may choose, or leave it to the scheduler.** `gpurun request|batch|submit --backend local|runpod|vast`
   (comma-separated for several) and `--gpu-type H200|4090|8.9|sm_89` (a model name substring or a compute
   capability); MCP `gpu_request` / `gpu_submit` take `backend` and `gpu_type`. Without them the scheduler picks,
@@ -576,6 +707,32 @@ How a lease on remote GPUs works:
 * A machine that fails or does not come up within `boot_timeout` puts a submitted job back in the queue; the
   lease clock starts when the machine is up. Environment variables that look like credentials (TOKEN, KEY,
   SECRET, ...; the agent's own logins) are never sent to a rented machine (`pass_env` allows one).
+* **Host selection for model servers** (measured 2026-12-24 with the studio's server images: a boot is mostly the
+  weights' download, and hosts differ 10x in link speed, RAM and $/TB):
+  * Vast.ai filters: `min_inet_down_mbps` (default 200), `min_reliability` (0.97), `min_cuda` (the host driver's
+    CUDA, e.g. 13.0 for CUDA 13 images), `min_ram_gb` (host RAM; servers that keep weights in pinned host memory),
+    `min_disk_bw` (MB/s), `max_tb_cost` ($ per TB downloaded: some hosts charge $16-50/TB, $1-3 for one 60 GB boot),
+    `exclude_countries` (default `[CN]`: huggingface.co and Docker Hub are unreachable from mainland China hosts;
+    `[]` to allow). Offers are ranked by price plus the download charge for `download_gb` spread over `rank_hours`
+    (2), and a host with a fast link (`prefer_fast_mbps`, 2000) is preferred when it costs at most
+    `prefer_fast_within` (15 %) more. The download charge is added to the backend's spend.
+  * RunPod (REST API v2; v1 was retired 2026-11-15): `min_cuda` (`gpu.minCudaVersion`), `min_ram_gb`
+    (`gpu.minRamPerGpu`), `min_vcpu_per_gpu`, `data_centers`, `cloud_type` (`[COMMUNITY, SECURE]` tries both); a
+    list `gpu_type` is tried type by type. RunPod has no bandwidth filter any more.
+  * Machine checks at setup (Vast.ai, RunPod): CUDA must initialize (`cuInit`; seen: a RunPod 4090 where nvidia-smi
+    worked and every CUDA program failed with `CUDA unknown error`; `cuda_check: false` to skip), and with
+    `min_bf16_tflops: N` a 2-s bf16 matmul probe refuses throttled boards (seen: a Vast 5090 8x slower than its
+    peers; measured 202 TFLOPS on a 5090, 151 on a 4090). Both need python3 (+ torch for the probe) in the image;
+    images without them are not checked.
+  * Vast.ai: direct SSH to the host's mapped port 22 when it has one (`runtype ssh_direc ssh_proxy`), else Vast's
+    proxy (`direct_ssh: false` forces the proxy): job endpoints through the proxy moved only 0.3-0.4 MB/s.
+  * RunPod pods get `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video,graphics` (RunPod mounts the NVENC/NVDEC and
+    OptiX libraries only when the pod's env asks; an image's own `ENV` is not read for it).
+  * A named image may carry its own `min_ram_gb` and `download_gb` (`images: {h3-video: {..., min_ram_gb: 60,
+    download_gb: 66}}`), used instead of the backend's.
+  * A job on a named image gets the environment the image declares (its Dockerfile `ENV`: weight and cache
+    directories, presets), as `docker run IMAGE` would give its entry point; jobs on other images get only the
+    toolchain variables (`PATH`, `LD_LIBRARY_PATH`, `CUDA_*`, ...).
 * Images: use the sandbox's base image when agents build binaries in their sandbox (glibc must match).
   RunPod starts sshd itself for non-RunPod images; Vast.ai needs `start_sshd: true` for images its ssh setup
   does not handle (seen: Ubuntu 24.04 CUDA images). `setup:` runs a command once per machine.
@@ -617,8 +774,10 @@ next command on the same lease waited and ran on RunPod).
 gpuctl status                       # per-GPU pool/lease/busy state, open leases, running jobs
 gpuctl pool add 3 ; gpuctl pool remove 5 --now
 gpuctl revoke L12 --reason "maintenance"
-gpuctl token create --user alice --agent a1 [--container NAME | --host] [--ttl 7d] [-q]
+gpuctl token create --user alice --agent a1 [--container NAME | --host] [--ttl 7d] [--usd 25 [--usd-window 30d]] [-q]
+gpuctl agent create film-run-7 [--user alice] --usd 25 -q   # the same: a token for one run, capped at $25
 gpuctl token revoke --agent a1 ; gpuctl token list
+gpuctl cap set --user alice [--agent a1] --usd 100 [--window 30d] ; gpuctl cap clear --user alice ; gpuctl cap list
 gpuctl reload                       # re-read the policy section
 gpuctl report --since 2h [--user U] # per GPU: % held by leases / running jobs / held but idle, SM util;
                                     # per agent: leases, jobs, GPU-s held vs used, queue waits
@@ -682,8 +841,8 @@ are busy with other people's work.
   GPUs are currently picked in pool order.
 * Preemption and fractional GPUs (MPS / MIG).
 * Splitting one lease across several machines (a lease's GPUs are on one machine).
-* A job on a remote machine does not share the sandbox's network: a server it starts is reachable on that machine,
-  not on the agent's `localhost`.
+* A job on a remote machine does not share the sandbox's network: a server it starts is not on the agent's
+  `localhost`; `--expose PORT` gives it a URL instead.
 
 ## Learn more
 

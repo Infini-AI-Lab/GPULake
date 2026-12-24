@@ -13,7 +13,8 @@ getting GPUs, running work on them, giving them back, and what to do when things
   - **the same image** as your sandbox, so the same Python, packages and tools;
   - **the same mounted workspace at the same paths**, so it sees your files and its output files appear
     in your workspace;
-  - **the same network namespace**, so a server started in a job is on *your* `localhost`;
+  - **the same network namespace**, so a server started in a job is on *your* `localhost` (for a URL that
+    other machines and containers can reach too, run it with `--expose PORT`: §6.6);
   - **only the leased GPUs**, numbered `cuda:0 .. cuda:N-1`.
 
   Anything outside the mounted workspace (e.g. `pip install` into the system Python, an edited file of an
@@ -34,11 +35,17 @@ getting GPUs, running work on them, giving them back, and what to do when things
     `--snapshot` also brings your installs and patched libraries, as on a local GPU, and a venv in your
     workspace works there;
   - what your jobs install or build on that machine is kept for **your** next lease on that backend (the
-    machine, or a saved copy of it, is reused for you only), so you need not reinstall each time.
+    machine, or a saved copy of it, is reused for you only), so you need not reinstall each time;
+  - a server the job starts is reached through the URL `--expose PORT` gives it (§6.6), not on `localhost`.
 - **Hard time limit.** When a lease expires, its jobs get SIGTERM after a short grace period, then
   SIGKILL. You get warnings before that, and you can ask for a signal so your program can checkpoint.
 - **Budget.** Usage is charged in **GPU-hours** (GPUs × time actually held) against rolling budgets,
   e.g. 2 GPU-h per 8 h. Idle time counts too, so release as soon as you are done.
+- **Dollar cap (if you have one).** Paid GPUs (rented machines, or GPUs the operator prices) cost money while
+  your lease is held: each lease shows `usd_per_hour` and `cost_usd`, and `gpurun status` shows your cap in
+  `budgets` (`cap_usd`, `spent_usd`, `committed_usd`, `remaining_usd`). A request that would cost more than what is
+  left is denied with what fits (`fits`); free GPUs are never limited by it. When running leases reach the cap
+  they are cut short first (a notice says when), then reclaimed: release paid leases as soon as you are done.
 
 You have two interfaces. Use whichever your harness gives you; both talk to the same coordinator.
 - **Shell:** the `gpurun` command.
@@ -76,6 +83,8 @@ You have two interfaces. Use whichever your harness gives you; both talk to the 
 | `gpurun LEASE -- CMD...` | Run CMD on the lease's GPUs. Streams output; exits with CMD's exit code. |
 | `gpurun --snapshot LEASE -- CMD...` | Same, but the job starts from a snapshot of your sandbox's filesystem, so it sees patched libraries and pip installs outside the workspace. Also works with `--detach` and `batch`. |
 | `gpurun --detach LEASE -- CMD...` | Start CMD in the background. Prints the job JSON (`job_id`). |
+| `gpurun --detach --expose PORT LEASE -- CMD...` | Also give the job's TCP PORT (a server listening on `0.0.0.0`) a URL reachable from anywhere while it runs: `endpoints` in the job JSON (§6.6). Repeatable; also on `batch` and `submit`. |
+| `gpurun request ... --ports PORT[,PORT]` | Declare the ports jobs on this lease will `--expose`. Needed up front on backends that open ports only when the machine starts (`modal`, `daytona`); if given, jobs may expose only these. `submit --expose` declares them itself. |
 | `gpurun --notify-signal USR1 [--notify-before 5m] LEASE -- CMD...` | Also send CMD a signal before the lease expires (see §6.4). |
 | `gpurun logs [-f] [--tail N] JOB` | Show a job's output (`-f` follows it). |
 | `gpurun stop JOB` | Stop a job (SIGTERM, then SIGKILL after 30 s). The lease stays yours. |
@@ -84,9 +93,12 @@ You have two interfaces. Use whichever your harness gives you; both talk to the 
 | `gpurun status` | Your leases, jobs, budgets, limits, and free GPUs on the server. |
 | `gpurun gpus` | The GPUs you may use: backend (`local`, or a rented-machine backend such as `runpod`), name, compute capability, memory, and the `nvcc_arch` / `TORCH_CUDA_ARCH_LIST` to compile for in your sandbox. Needs no GPU. |
 | `--backend NAME[,NAME]`, `--gpu-type MODEL\|CC` (on `request`, `batch`, `submit`; MCP `backend`, `gpu_type`) | Choose where to run (e.g. `--backend local`) or what (e.g. `--gpu-type 4090`, `--gpu-type 8.9`). Omitted: the scheduler picks, local GPUs first. A choice nothing here can match is denied at once, with the options. |
+| `--image NAME` (on `request`, `batch`, `submit`; MCP `image`) | Run the lease's machine (or, on a local GPU, the job) in a named image the operator allows, e.g. a model server: `gpurun gpus` lists each backend's `images`. Only backends offering it are used; an unknown name is refused with the list. The machine's own command still is yours (`gpurun --detach --expose 8000 L -- <server cmd>`). |
 | `gpurun batch -g GPUS -t HOURS -p "purpose" [-w SECS] [--retry-denied] -- CMD...` | Request + wait + run + release in one command, blocking. |
 | `gpurun submit -g GPUS -t TIME -p "purpose" [--snapshot] [-q] [--wait-end SECS] -- CMD...` | Queue CMD as a job and return at once with its `job_id` (`-q`: print only the id, for `J=$(...)`). It starts by itself when GPUs are free and releases them when it exits. `-t` is its time limit (`3m`, `90s`, `1h`; a bare number is hours). With `--wait-end` it also waits for the job, prints the end of its output and exits with its exit code. With `--snapshot` it runs your sandbox as it was at submit time. A program or script that does not exist in your sandbox is refused at once. Exit 0 accepted, 4 denied. |
 | `--sync DIR` (on `run`, `batch`, `submit`; repeatable) | On a rented GPU, also copy DIR to the machine before the job and back after it, like the working directory (e.g. inputs under `/data`, results under `/out`). Ignored for jobs on this host, which see your files anyway. |
+| `--no-workspace`, `--file PATH`, `--output PATH`, `--output-dir DIR`, `--env KEY=VALUE` (on `run`, `batch`, `submit`) | A job **without a workspace**, on a remote machine in its image: nothing of your sandbox is copied; `--file` sends a file or directory (under its base name in the job's working directory), `--output` brings a path back when the job exits (`run`/`batch`/`submit --wait-end` download it into `--output-dir`), `--env` sets the job's environment. Outside a container (a host token) this is the only mode (§6.7). |
+| `gpurun outputs JOB [-d DIR \| --tar FILE]` / `gpurun upload PATH...` | Download a finished job's `--output` paths; upload files and print their id (for MCP `files`). |
 | `gpurun job JOB [--wait SECS]` | A job's state (`queued`, `starting`, `running`, `exited`, ...), `queue_position` and `waiting_for` (why it waits), `queued_s`, `setup_s` (a rented machine's boot and copy), `run_s`. With `--wait` it blocks until the job ends and exits with the job's exit code (**124** if it is still going). `JOB` may be `last`: your newest job. |
 | `gpurun jobs` | Your recent jobs. |
 | `gpurun mcp` | A stdio MCP server with the tools of §4 (for harnesses that start MCP servers as commands). |
@@ -105,10 +117,11 @@ JOB=$(gpurun --detach "$LEASE" -- python serve.py | python3 -c 'import json,sys;
 
 | Tool | Notes |
 |---|---|
-| `gpu_request(gpus, hours, purpose, wait_s=0)` | `wait_s` ≤ 120. Returns the lease (granted, queued or denied). |
+| `gpu_request(gpus, hours, purpose, wait_s=0, ports?, image?)` | `wait_s` ≤ 120. Returns the lease (granted, queued or denied). `ports`: as `--ports`; `image`: as `--image`. |
 | `gpu_wait(lease_id, wait_s=120)` | Returns as soon as the lease's state changes; call again while it is still queued. |
-| `gpu_run(lease_id, command, cwd?, wait_s=60, tail=100, notify_signal?, notify_before_s?)` | Runs `sh -c command`. If it finishes within `wait_s` you get `exit_code` and `output_tail`; otherwise it keeps running and you get a `job_id`. |
-| `gpu_submit(gpus, hours, command, purpose?, cwd?, snapshot?)` | Like `gpurun submit`: returns a `job_id` at once; the job starts when GPUs are free and ends its lease when it exits. |
+| `gpu_run(lease_id, command, cwd?, wait_s=60, tail=100, notify_signal?, notify_before_s?, expose?)` | Runs `sh -c command`. If it finishes within `wait_s` you get `exit_code` and `output_tail`; otherwise it keeps running and you get a `job_id`. `expose=[8000]`: as `--expose` (use `wait_s=0` for a server). |
+| `gpu_submit(gpus, hours, command, purpose?, cwd?, snapshot?, expose?, image?)` | Like `gpurun submit`: returns a `job_id` at once; the job starts when GPUs are free and ends its lease when it exits. |
+| `workspace?`, `files?`, `outputs?` on `gpu_run` / `gpu_submit` | A job without a workspace (§6.7): `workspace=false` (always so for a host token), `files` = an upload id (`gpurun upload PATH...`), `outputs` = paths to bring back (`gpurun outputs J`). |
 | `gpu_logs(job_id, tail=100, wait_s=0)` | Output tail; with `wait_s` > 0 it first waits for the job to finish (a submitted job: also while queued). |
 | `gpu_stop(job_id)`, `gpu_extend(lease_id, hours)`, `gpu_release(lease_id)`, `gpu_status()`, `gpu_info()` | Same as the shell commands (`gpu_info` = `gpurun gpus`). |
 
@@ -283,12 +296,64 @@ gpu_release(lease_id="L12")
 ```
 For a run longer than `wait_s`, you get `state: "running"` and a `job_id`; poll with `gpu_logs`.
 
+### 6.6 Start a server in a job and reach it from anywhere
+A job's server gets a URL that other machines and containers can use (another sandbox, a harness, your own
+sandbox when the GPU is on another machine), on any backend:
+```bash
+gpurun request 1 2 -p "H3 video server" --ports 8000 -w 600 > lease.json   # --ports: needed on modal/daytona
+LEASE=$(python3 -c 'import json;print(json.load(open("lease.json"))["lease_id"])')
+gpurun --detach --expose 8000 $LEASE -- python serve.py --host 0.0.0.0 --port 8000 > job.json
+JOB=$(python3 -c 'import json;print(json.load(open("job.json"))["job_id"])')
+URL=$(python3 -c 'import json;print(json.load(open("job.json"))["endpoints"]["8000"])')   # http://10.100.0.1:20417
+until curl -sf $URL/health >/dev/null; do sleep 5; gpurun logs --tail 3 $JOB; done
+curl -s $URL/generate -d @request.json -o out.mp4      # from here, or from any container that can reach the URL
+gpurun release $LEASE                                  # stops the server and closes the URL
+```
+- **Listen on `0.0.0.0`**, not `127.0.0.1`: the URL reaches the job from outside it.
+- `endpoints` (in the job JSON, `gpurun job J`, `gpurun status`, MCP `gpu_logs`) maps each port to its URL
+  once the job runs. A port still being set up, or one that failed, is in `endpoint_notes` with the reason.
+- The URL answers once your server is up: poll it. It closes when the job ends or is stopped, or the lease
+  ends. After a coordinator restart it is opened again for the running job (normally at the same address).
+- `gpurun submit --expose 8000 ...` declares the port on the job's own lease: read the URL with `gpurun job J`.
+- Anyone who can reach the URL can use your server while it runs: do not serve secrets on it.
+- Where it points: on a local GPU, a port of the coordinator's address relayed to your sandbox's network; on an
+  owned server or a Vast.ai / RunPod machine, an SSH forward; on Modal, an `https://…modal.host` tunnel; on
+  Daytona, a signed preview URL.
+
+### 6.7 Without a sandbox: jobs that take files and bring outputs back
+When `gpurun` runs outside a container (an app on the coordinator's machine, e.g. a Mac, with a **host token**),
+or with `--no-workspace`, a job runs on a **remote machine** in the lease's image (`--image`) and none of your files
+are copied. Send what it needs with `--file`, name what it makes with `--output`:
+```bash
+# one shot: a render that needs two files and leaves frames/ behind
+gpurun submit -g 1 -t 20m -p "shot 12" --image blender --file shot.blend --file render.py \
+       --output frames --env FRAMES=1-48 --wait-end 1800 --output-dir ./shot12 -- blender -b shot.blend -P render.py
+# a server in an image, reachable through its endpoint
+gpurun request 1 2h --backend vast --image h3-video -w 900 > lease.json
+gpurun --detach --expose 8000 $(python3 -c 'import json;print(json.load(open("lease.json"))["lease_id"])') \
+       -- python3 -m h3.server --host 0.0.0.0 --port 8000                 # "endpoints": {"8000": URL}
+```
+- The job's working directory is a new `/gpulake/jobs/J<id>` on the machine (or `--cwd /abs/path`); `--file`
+  entries land there under their base names. Files are limited (default 512 MB in all): keep weights and large
+  data in the image or on the server.
+- The job's environment is the image's plus your `--env` only (not your shell's). Names that look like secrets
+  (`*TOKEN*`, `*KEY*`, ...) are dropped before they reach a rented machine.
+- `--output` paths are relative to the working directory. They are collected when the job exits (whatever its exit
+  code) and kept for a day: `gpurun outputs J -d DIR` (or `--tar FILE`). The job JSON says `outputs_state`
+  (`ready`, `none`, `too_large`, ...) and `outputs_missing`. Do not release the lease while the job is still
+  running if you want its outputs: let it exit (or `gpurun stop` it) first.
+- With a host token, a lease on this host's own GPUs is yours to use directly (no jobs); jobs go to remote
+  backends (`gpurun submit` picks one by itself).
+
 ## 7. When things go wrong
 
 | You see | Meaning | Do this |
 |---|---|---|
 | `denied`: `the GPU pool has only N GPU(s)` / `max N GPUs per lease` | Request too large | Use fewer GPUs |
 | `denied`: `… budget … exhausted … fits again at HH:MM` | Out of GPU-hours | Ask for less, or retry at `retry_at`; release idle leases |
+| `denied`: `… $ cap … would be exceeded … What fits now: …` | Your dollar cap: this request would cost more than is left | Ask for what `fits` lists (fewer GPUs, fewer hours, a cheaper or free backend), or release paid leases |
+| notice / warning `L… now ends at HH:MM … $ cap …`; later `L… reclaimed: … $ cap … reached` | Your paid leases reach your dollar cap then | Save results before that time; nothing paid can run after it |
+| `unknown image 'X'` / `image 'X' is not offered by backend B` | Not an image the operator allows there | Use a name from `gpurun gpus` (`images`), or the backend it lists |
 | `denied`: `you already have 1 queued request(s) (L12)` | One pending request at a time | `gpurun wait L12`, or `gpurun release L12` and request again |
 | `denied`: `at most N GPUs held or queued at once` | Concurrency limit (yours, or your user's across agents) | Release a lease you no longer need. If `"retryable": true` and you hold nothing, other agents of your user hold the GPUs: retry in a minute, or `--retry-denied -w SECS` |
 | `hours clamped …` in `notes` | Asked for more than the per-lease max | Plan for the shorter time; extend later if allowed |
@@ -296,6 +361,8 @@ For a run longer than `wait_s`, you get `state: "running"` and a `job_id`; poll 
 | `GPU N (X GB, …) also in use by a process outside this lease` (notice, lease `warnings`, `foreign`) | Another user or container is running on your GPU. The coordinator can't stop it. | Memory is shared and timings are noisy. For correctness tests, keep going (retry on OOM). For benchmarks, don't trust the numbers: release and request again later. The coordinator won't re-grant that GPU until it has been free for a while. Mention it in your report. |
 | `extend` refused: `request(s) are waiting` | Others are queued | Finish, release, request again |
 | job exit **143** or **137** right at the lease's end | Killed at expiry | Ask for more time next time; checkpoint with `--notify-signal` |
+| `port(s) N not declared on L…` | The lease's backend (modal, daytona) opens ports only when its machine starts, or the lease declared other ports | Release it and request again with `--ports N` (MCP `ports`), or use `gpurun submit --expose N` |
+| `endpoint_notes`: `failed: …` | The port could not be exposed (the reason follows) | Act on the reason; the job itself keeps running |
 | `cwd … is not on a volume/bind mount` | The job can't see files there | Work under the mounted workspace (e.g. `/work`) |
 | `ModuleNotFoundError` in a job but not in the sandbox | Package installed outside the workspace | Run the job with `--snapshot`, install into a venv under the workspace, or set `PYTHONPATH` |
 | A job runs the **old** code of a library you edited (e.g. in site-packages) | Plain jobs use the sandbox's image, not your edits outside the workspace | Run it with `--snapshot` |

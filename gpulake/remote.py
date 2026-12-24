@@ -37,8 +37,9 @@ import shutil
 import time
 from dataclasses import asdict, dataclass, field
 
-from .config import parse_duration
+from .config import parse_duration, parse_images
 from .inventory import GpuInfo
+from .endpoints import bracket
 from .runner import DROP_ENV, MachineUnavailable, RunnerError, Sandbox, sh
 
 log = logging.getLogger("gpulake.remote")
@@ -67,6 +68,16 @@ IMAGE_ENV = ("if [ -r /proc/1/environ ]; then tr '\\0' '\\n' < /proc/1/environ |
              "sed \"s/=\\(.*\\)/='\\1'/\")\";; esac\n"
              "done > /tmp/.gpulake-image-env; . /tmp/.gpulake-image-env; fi\n"
              "export PATH=\"$PATH:/usr/local/cuda/bin:/usr/local/nvidia/bin\"\n")
+# A job on a named image (a model server: `images:` of a backend) gets ALL of the environment the image declares
+# (Dockerfile ENV: where its weights and caches live, its preset, ...), as `docker run IMAGE` would give its entry
+# point; only the session's own variables and the provider's login plumbing are left out.
+IMAGE_ENV_ALL = ("if [ -r /proc/1/environ ]; then tr '\\0' '\\n' < /proc/1/environ | while IFS= read -r kv; do\n"
+                 "  case \"$kv\" in HOME=*|HOSTNAME=*|PWD=*|OLDPWD=*|SHLVL=*|TERM=*|_=*|USER=*|LOGNAME=*|SHELL=*|"
+                 "MAIL=*|SSH_*|PUBLIC_KEY=*|JUPYTER_PASSWORD=*|*\\'*) ;;\n"
+                 "  [A-Za-z_]*=*) n=\"${kv%%=*}\"; case \"$n\" in *[!A-Za-z0-9_]*) ;; *) printf \"export %s='%s'\\n\" "
+                 "\"$n\" \"${kv#*=}\";; esac;; esac\n"
+                 "done > /tmp/.gpulake-image-env.$$; . /tmp/.gpulake-image-env.$$; rm -f /tmp/.gpulake-image-env.$$; fi\n"
+                 "export PATH=\"$PATH:/usr/local/cuda/bin:/usr/local/nvidia/bin\"\n")
 
 
 # ============================================================================ transports
@@ -117,6 +128,13 @@ class Ssh(Transport):
 
     def __repr__(self):
         return f"ssh {self.user}@{self.host}:{self.port}"
+
+    def forward_argv(self, bind: str, lport: int, host: str, port: int) -> list[str]:
+        """A long-lived `ssh -N -L bind:lport:host:port` to this machine (a job endpoint): exits if the port can't
+        be had, and notices a dead connection within a minute."""
+        a = self.argv("")[:-2]   # (without the target and command)
+        return [a[0], "-N", *a[1:], "-o", "ExitOnForwardFailure=yes",
+                "-L", f"{bracket(bind)}:{lport}:{bracket(host)}:{port}", f"{self.user}@{self.host}"]
 
 
 class DockerExec(Transport):
@@ -171,50 +189,72 @@ RUNPOD_SSHD = (SSHD_INSTALL + " && echo \"$PUBLIC_KEY\" >> /root/.ssh/authorized
                " && /usr/sbin/sshd && sleep infinity")
 
 
+RUNPOD_DRIVER_CAPS = "compute,utility,video,graphics"
+
+
 class RunPod(_Http):
-    """RunPod pods (REST API v1). The pod image must run sshd with PUBLIC_KEY, as RunPod's own images do."""
-    API = "https://rest.runpod.io/v1"
+    """RunPod pods (REST API v2; v1 at rest.runpod.io was retired 2026-11-15). The pod image must run sshd with
+    PUBLIC_KEY, as RunPod's own images do."""
+    API = "https://api.runpod.io/v2"
 
     def __init__(self, cfg):
         super().__init__(cfg, "RUNPOD_API_KEY")
 
-    async def create(self, name, gpus, image, pubkey, pull_auth=None):
+    def _body(self, name, gpu_type, gpus, image, pubkey, o) -> dict:
         c = self.cfg
-        body = {"name": name, "imageName": image, "gpuTypeIds": list(_as_list(c["gpu_type"])), "gpuCount": gpus,
-                "containerDiskInGb": int(c.get("disk_gb", 50)),
-                "volumeInGb": 0, "ports": ["22/tcp"], "env": dict(c.get("env") or {}, PUBLIC_KEY=pubkey)}
+        gpu = {"id": gpu_type, "count": gpus}
+        if c.get("min_cuda"):   # the host's CUDA version (driver), compared numerically by RunPod
+            gpu["minCudaVersion"] = str(c["min_cuda"])
+        ram = o.get("min_ram_gb") or c.get("min_ram_gb")   # host RAM (a named image may need more: weights
+        if ram:                                             # streamed from pinned host memory)
+            gpu["minRamPerGpu"] = -(-int(ram) // max(gpus, 1))
+        if c.get("min_vcpu_per_gpu"):
+            gpu["minVcpuCountPerGpu"] = int(c["min_vcpu_per_gpu"])
+        body = {"name": name, "image": image, "gpu": gpu,
+                "disk": int(o.get("disk_gb") or c.get("disk_gb", 50)), "ports": ["22/tcp"],
+                # RunPod's runtime mounts the driver's NVENC/NVDEC and OptiX libraries only when the POD's env asks
+                # (the image's own ENV is not read for it): without this, h264_nvenc failed with "Cannot load
+                # libnvidia-encode.so.1" (2026-12-24, RTX A4000); with it the same image encoded
+                "env": dict({"NVIDIA_DRIVER_CAPABILITIES": RUNPOD_DRIVER_CAPS}, **(c.get("env") or {}),
+                            **(o.get("env") or {}), PUBLIC_KEY=pubkey)}
         if c.get("data_centers"):
             body["dataCenterIds"] = list(_as_list(c["data_centers"]))
-        if c.get("min_cuda"):
-            body["allowedCudaVersions"] = [v for v in ("11.8", "12.0", "12.1", "12.2", "12.3", "12.4", "12.5", "12.6",
-                                                       "12.7", "12.8", "12.9", "13.0")   # what the API accepts
-                                           if tuple(map(int, v.split("."))) >= tuple(map(int, str(c["min_cuda"]).split(".")))]
         if not image.startswith("runpod/"):   # RunPod's own images start sshd with PUBLIC_KEY; others need help
-            body["dockerEntrypoint"] = ["bash", "-c"]   # (an image's own ENTRYPOINT would get the command as args)
-            body["dockerStartCmd"] = [RUNPOD_SSHD]
-        if pull_auth:
-            body["containerRegistryAuthId"] = await self._registry_auth(*pull_auth)
+            body["entrypoint"] = ["bash", "-c"]   # (an image's own ENTRYPOINT would get the command as args)
+            body["cmd"] = [RUNPOD_SSHD]
+        return body
+
+    async def create(self, name, gpus, image, pubkey, pull_auth=None, opts=None):
+        c, o = self.cfg, opts or {}   # opts: a named image's env / disk_gb (backend `images`)
+        reg = await self._registry_auth(*pull_auth) if pull_auth else None
         err = None
-        for cloud in _as_list(c.get("cloud_type", "SECURE")):   # e.g. [SECURE, COMMUNITY]: the next when one is out
-            try:
-                _, d = await self.req("POST", f"{self.API}/pods", dict(body, cloudType=cloud))
-                return d["id"], float(d.get("costPerHr") or 0)
-            except RunnerError as e:
-                if "no instances currently available" not in str(e):
-                    raise
-                err = e
+        # a pod takes one GPU type (v2): try each type in order, each in each cloud, until one has capacity
+        for gpu_type in _as_list(c["gpu_type"]):
+            for cloud in _as_list(c.get("cloud_type", "SECURE")):   # e.g. [COMMUNITY, SECURE]: the next when one is out
+                body = dict(self._body(name, gpu_type, gpus, image, pubkey, o), cloud=cloud)
+                if reg:
+                    body["registry"] = reg
+                try:
+                    _, d = await self.req("POST", f"{self.API}/pods", body)
+                    return d["id"], float(d.get("cost") or d.get("costPerHr") or 0)
+                except RunnerError as e:
+                    if not _rp_no_capacity(str(e)):
+                        raise
+                    err = e
+        filt = [f"{k} {v}" for k, v in (("host CUDA >=", c.get("min_cuda")),
+                                        ("host RAM GB >=", o.get("min_ram_gb") or c.get("min_ram_gb"))) if v]
         raise RunnerError(f"RunPod has no {gpus}x {' / '.join(_as_list(c['gpu_type']))} available right now "
-                          f"({' or '.join(_as_list(c.get('cloud_type', 'SECURE')))} cloud)") from err
+                          f"({' or '.join(_as_list(c.get('cloud_type', 'SECURE')))} cloud"
+                          f"{'; ' + ', '.join(filt) if filt else ''})") from err
 
     async def _registry_auth(self, user, password) -> str:
         """RunPod pulls private images with a stored credential: create it once (named after its content)."""
         name = "gpulake-" + hashlib.sha256(f"{user}:{password}".encode()).hexdigest()[:12]
-        _, d = await self.req("GET", f"{self.API}/containerregistryauth")
-        for a in d or []:
+        _, d = await self.req("GET", f"{self.API}/registries")
+        for a in (d or {}).get("registries") or []:
             if a.get("name") == name:
                 return a["id"]
-        _, d = await self.req("POST", f"{self.API}/containerregistryauth",
-                              {"name": name, "username": user, "password": password})
+        _, d = await self.req("POST", f"{self.API}/registries", {"name": name, "username": user, "password": password})
         return d["id"]
 
     GQL = "https://api.runpod.io/graphql"
@@ -234,6 +274,9 @@ class RunPod(_Http):
                 raise
             log.info("RunPod REST API rate-limited; using GraphQL")
             return await gql()
+        except (OSError, asyncio.TimeoutError) as e:   # REST host unreachable (seen: v1's host retired, NXDOMAIN):
+            log.info("RunPod REST API unreachable (%s); using GraphQL", str(e)[:120])   # still give machines back
+            return await gql()
 
     async def status(self, mid):
         return await self._rest_or_gql(lambda: self._status_rest(mid), lambda: self._status_gql(mid))
@@ -252,12 +295,16 @@ class RunPod(_Http):
 
     async def _status_rest(self, mid):
         code, d = await self.req("GET", f"{self.API}/pods/{mid}")
-        if code == 404 or not d or d.get("desiredStatus") == "TERMINATED":
+        st = (d or {}).get("status") or ""
+        if code == 404 or not d or st == "TERMINATED":
             return {"state": "gone", "transport": None, "detail": "pod not found"}
-        ip, port = d.get("publicIp"), (d.get("portMappings") or {}).get("22")
-        if d.get("desiredStatus") == "RUNNING" and ip and port:
-            return {"state": "running", "transport": Ssh(ip, port, "root", self.cfg["_key"]), "detail": ""}
-        return {"state": "booting", "transport": None, "detail": d.get("desiredStatus") or ""}
+        if st == "ERROR":
+            return {"state": "gone", "transport": None, "detail": "pod is in ERROR"}
+        direct = ((d.get("ssh") or {}).get("direct") or {})   # sshd on the pod's published 22/tcp (not the proxy:
+        if st == "RUNNING" and direct.get("host") and direct.get("port"):   # no port forwards through it)
+            return {"state": "running", "transport": Ssh(direct["host"], direct["port"], "root", self.cfg["_key"]),
+                    "detail": ""}
+        return {"state": "booting", "transport": None, "detail": st}
 
     async def terminate(self, mid):
         await self._rest_or_gql(lambda: self.req("DELETE", f"{self.API}/pods/{mid}"),
@@ -265,13 +312,26 @@ class RunPod(_Http):
 
     async def list(self, prefix):
         async def rest():
-            _, d = await self.req("GET", f"{self.API}/pods")
-            return [p["id"] for p in (d or []) if str(p.get("name", "")).startswith(prefix)]
+            ids, cursor = [], None
+            for _ in range(100):   # paginated (up to 1000 per page)
+                _, d = await self.req("GET", f"{self.API}/pods?limit=1000" + (f"&cursor={cursor}" if cursor else ""))
+                ids += [p["id"] for p in (d or {}).get("pods") or [] if str(p.get("name", "")).startswith(prefix)]
+                pg = (d or {}).get("pagination") or {}
+                cursor = pg.get("nextCursor")
+                if not pg.get("hasNextPage") or not cursor:
+                    return ids
+            return ids
 
         async def gql():
             pods = ((await self._gql("query { myself { pods { id name } } }")).get("myself") or {}).get("pods") or []
             return [p["id"] for p in pods if str(p.get("name", "")).startswith(prefix)]
         return await self._rest_or_gql(rest, gql)
+
+
+def _rp_no_capacity(text: str) -> bool:
+    t = text.lower()
+    return any(x in t for x in ("no instances", "not available", "no available", "unavailable", "capacity",
+                                "could not find", "no gpu", "not enough", "instances available", "no longer any"))
 
 
 class Vast(_Http):
@@ -281,16 +341,27 @@ class Vast(_Http):
     def __init__(self, cfg):
         super().__init__(cfg, "VAST_API_KEY")
 
-    async def create(self, name, gpus, image, pubkey, pull_auth=None):
-        c = self.cfg
+    async def create(self, name, gpus, image, pubkey, pull_auth=None, opts=None):
+        c = dict(self.cfg)
+        if opts:   # a named image's env / disk_gb / host needs (backend `images`)
+            c["env"] = dict(c.get("env") or {}, **(opts.get("env") or {}))
+            for k in ("disk_gb", "min_ram_gb", "download_gb"):
+                if opts.get(k):
+                    c[k] = opts[k]
         q = {"verified": {"eq": True}, "external": {"eq": False}, "rentable": {"eq": True}, "rented": {"eq": False},
              "gpu_name": {"eq": c["gpu_type"]}, "num_gpus": {"eq": gpus},
              "disk_space": {"gte": int(c.get("disk_gb", 50))}, "order": [["dph_total", "asc"]],
-             "type": "on-demand", "limit": 50}
+             "type": "on-demand", "limit": 100}
         if c.get("max_price_per_hour"):
             q["dph_total"] = {"lte": float(c["max_price_per_hour"])}
         if c.get("min_cuda"):
             q["cuda_max_good"] = {"gte": float(c["min_cuda"])}
+        if c.get("min_ram_gb"):   # host RAM (MB in the API; hosts list a little under the nominal size)
+            q["cpu_ram"] = {"gte": float(c["min_ram_gb"]) * 1000}
+        if c.get("min_disk_bw"):   # MB/s: a model server reads tens of GB at start
+            q["disk_bw"] = {"gte": float(c["min_disk_bw"])}
+        if c.get("max_tb_cost") is not None:   # $/TB downloaded (some hosts charge $20-50/TB: $1-3 per 60 GB boot)
+            q["inet_down_cost"] = {"lte": float(c["max_tb_cost"]) / 1024}
         rel, down = float(c.get("min_reliability", 0.97)), float(c.get("min_inet_down_mbps", 200))
         tried: set = set()
         r = None
@@ -298,18 +369,19 @@ class Vast(_Http):
             _, d = await self.req("POST", f"{self.API}/bundles/", q)
             # the cheapest offers are often unreliable hosts or slow links (the image is pulled at start)
             offers = [o for o in (d or {}).get("offers") or [] if o["id"] not in tried
-                      and (o.get("reliability2") or o.get("reliability") or 0) >= rel and (o.get("inet_down") or 0) >= down]
+                      and (o.get("reliability2") or o.get("reliability") or 0) >= rel and (o.get("inet_down") or 0) >= down
+                      and not _excluded_country(o, c)]
             if not offers and search == 0:
                 raise RunnerError(f"Vast.ai has no rentable offer of {gpus}x {c['gpu_type']} (reliability >= {rel}, "
-                                  f"download >= {down:.0f} Mbps) right now")
-            res = await self._rent(offers[:10], tried, name, image, pubkey, pull_auth)
+                                  f"download >= {down:.0f} Mbps{_vast_filters_text(c)}) right now")
+            res = await self._rent(vast_rank(offers, c)[:10], tried, name, image, pubkey, pull_auth, c)
             if isinstance(res, tuple):
                 return res
             r = res
         raise RunnerError(f"Vast.ai: none of the {len(tried)} cheapest qualifying offers could be rented (last: {r})")
 
-    async def _rent(self, offers, tried, name, image, pubkey, pull_auth):
-        c = self.cfg
+    async def _rent(self, offers, tried, name, image, pubkey, pull_auth, c=None):
+        c = c or self.cfg
         onstart = ""
         if c.get("start_sshd"):   # images Vast's own ssh setup does not handle (seen: Ubuntu 24.04 CUDA images)
             onstart = (SSHD_INSTALL + f" && echo {shlex.quote(pubkey)} >> /root/.ssh/authorized_keys && "
@@ -320,7 +392,10 @@ class Vast(_Http):
             tried.add(o["id"])
             try:
                 body = {"client_id": "me", "image": image, "disk": int(c.get("disk_gb", 50)),
-                        "label": name, "runtype": "ssh", "onstart": onstart, "env": env}
+                        "label": name, "onstart": onstart, "env": env,
+                        # direct SSH to the host's mapped 22/tcp as well as Vast's proxy: job endpoints (ssh -L)
+                        # through the proxy moved 0.3-0.4 MB/s (a 1.6 MB PNG: +4-6 s per image, 2026-12-24)
+                        "runtype": "ssh_direc ssh_proxy" if c.get("direct_ssh", True) else "ssh"}
                 if pull_auth:
                     body["image_login"] = f"-u {pull_auth[0]} -p {pull_auth[1]} {image.split('/')[0]}"
                 _, r = await self.req("PUT", f"{self.API}/asks/{o['id']}/", body)
@@ -335,7 +410,7 @@ class Vast(_Http):
             return r
         mid = str(r["new_contract"])
         await self.req("POST", f"{self.API}/instances/{mid}/ssh/", {"ssh_key": pubkey})
-        return mid, float(o.get("dph_total") or 0)
+        return mid, float(o.get("dph_total") or 0), _download_cost(o, c)
 
     async def status(self, mid):
         code, d = await self.req("GET", f"{self.API}/instances/{mid}/?owner=me")
@@ -345,6 +420,9 @@ class Vast(_Http):
         st = i.get("actual_status") or ""
         if st in ("exited", "offline") and i.get("intended_status") == "stopped":
             return {"state": "gone", "transport": None, "detail": st}
+        direct = _vast_direct_ssh(i) if self.cfg.get("direct_ssh", True) else None
+        if st == "running" and direct:
+            return {"state": "running", "transport": Ssh(direct[0], direct[1], "root", self.cfg["_key"]), "detail": ""}
         if st == "running" and i.get("ssh_host") and i.get("ssh_port"):
             return {"state": "running", "transport": Ssh(i["ssh_host"], i["ssh_port"], "root", self.cfg["_key"]),
                     "detail": ""}
@@ -356,6 +434,51 @@ class Vast(_Http):
     async def list(self, prefix):
         _, d = await self.req("GET", f"{self.API}/instances/?owner=me")
         return [str(i["id"]) for i in (d or {}).get("instances") or [] if str(i.get("label") or "").startswith(prefix)]
+
+
+def _vast_direct_ssh(i: dict):
+    """(public IP, host port) of an instance's 22/tcp when the host maps it (direct SSH), else None (proxy only)."""
+    ip = str(i.get("public_ipaddr") or "").strip()
+    m = ((i.get("ports") or {}).get("22/tcp") or [])
+    port = next((p.get("HostPort") for p in m if isinstance(p, dict) and p.get("HostPort")), None)
+    return (ip, int(port)) if ip and port and str(port).isdigit() else None
+
+
+def _excluded_country(o: dict, c: dict) -> bool:
+    """Hosts in countries to skip (default: mainland China, where huggingface.co and Docker Hub are unreachable)."""
+    ex = {str(x).upper() for x in _as_list(c.get("exclude_countries", ["CN"]))}
+    geo = str(o.get("geolocation") or "")
+    return bool(ex) and geo.rsplit(",", 1)[-1].strip().upper() in ex
+
+
+def _download_cost(o: dict, c: dict) -> float:
+    """One-time $ for what the machine downloads (image + weights: `download_gb`) at the host's $/GB."""
+    return float(o.get("inet_down_cost") or 0) * float(c.get("download_gb") or 0)
+
+
+def vast_rank(offers: list[dict], c: dict) -> list[dict]:
+    """Order Vast.ai offers by what a machine costs: the hourly price plus the host's download charge for
+    `download_gb` spread over `rank_hours` (default 2); then prefer a fast link (>= `prefer_fast_mbps`, default
+    2000) when it costs at most `prefer_fast_within` (default 15 %) more than the cheapest: a model server's boot
+    is mostly its download, so a 4x faster link saves more minutes than it costs."""
+    hours = max(float(c.get("rank_hours", 2)), 0.1)
+    eff = {o["id"]: float(o.get("dph_total") or 0) + _download_cost(o, c) / hours for o in offers}
+    ranked = sorted(offers, key=lambda o: eff[o["id"]])
+    fast = float(c.get("prefer_fast_mbps", 2000) or 0)
+    if not ranked or not fast:
+        return ranked
+    limit = eff[ranked[0]["id"]] * (1 + float(c.get("prefer_fast_within", 0.15)))
+    pick = [o for o in ranked if (o.get("inet_down") or 0) >= fast and eff[o["id"]] <= limit]
+    return pick + [o for o in ranked if o not in pick]
+
+
+def _vast_filters_text(c: dict) -> str:
+    parts = [f"{k} {c[k]}" for k in ("min_ram_gb", "min_disk_bw", "max_tb_cost", "min_cuda", "max_price_per_hour")
+             if c.get(k) is not None]
+    ex = _as_list(c.get("exclude_countries", ["CN"]))
+    if ex:
+        parts.append("not in " + "/".join(map(str, ex)))
+    return (", " + ", ".join(parts)) if parts else ""
 
 
 class DockerMachines:
@@ -371,9 +494,12 @@ class DockerMachines:
                               '{{.Label "gpulake.machine.gpus"}}')
         return {g for line in out.split() for g in line.split(",") if g}
 
-    async def create(self, name, gpus, image, pubkey, pull_auth=None):
+    async def create(self, name, gpus, image, pubkey, pull_auth=None, opts=None):
         args = ["docker", "run", "-d", "--init", "--name", name, "--label", "gpulake.machine=1",
                 "--shm-size", str(self.cfg.get("shm_size", "8g"))]
+        for k, v in ((opts or {}).get("env") or {}).items():   # a named image's env and docker_args
+            args += ["-e", f"{k}={v}"]
+        args += list((opts or {}).get("docker_args") or [])
         if self.free_gpus:
             used = await self._used(name.rsplit("-", 1)[0])
             rc, out, _ = await sh("nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits")
@@ -414,6 +540,15 @@ class DockerMachines:
     async def terminate(self, mid):
         await sh("docker", "rm", "-f", mid)
 
+    async def endpoint(self, mid, port, hub, key):
+        """The machine container's IP on its Docker network (a stand-in for tests: reachable from this host)."""
+        rc, out, err = await sh("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+                                mid)
+        ip = (out.split() or [""])[0] if rc == 0 else ""
+        if not ip:
+            raise RunnerError(f"machine container {mid} has no IP address ({(err or out).strip()[-200:]})")
+        return {"kind": "direct", "url": f"http://{bracket(ip)}:{port}"}
+
     async def list(self, prefix):
         rc, out, _ = await sh("docker", "ps", "-a", "--filter", f"name={prefix}", "--format", "{{.Names}}")
         return [n for n in out.split() if n.startswith(prefix)]
@@ -448,6 +583,13 @@ class SshHostConn:
 
     async def run(self, cmd: str, timeout: float = 120, stdin_file: str | None = None) -> tuple[int, str, str]:
         return await _HostTransport(self).run(cmd, stdin_file=stdin_file, timeout=timeout)
+
+    def control_argv(self, op: str, forward: str) -> list[str]:
+        """Add (op "forward") or remove ("cancel") a local port forward on the shared connection (ControlMaster)."""
+        return ["ssh", *self.opts, "-O", op, "-L", forward, self.target]
+
+    async def control(self, op: str, forward: str) -> tuple[int, str, str]:
+        return await sh(*self.control_argv(op, forward), timeout=60)
 
     def __repr__(self):
         return f"ssh {self.target}"
@@ -568,7 +710,8 @@ class SshHost:
             raise RunnerError(f"image {image} is not on {self.conn.target} and pulling it failed: "
                               f"{(err or out).strip()[-300:]}")
 
-    async def create(self, name, gpus, image, pubkey, pull_auth=None, slots=None):
+    async def create(self, name, gpus, image, pubkey, pull_auth=None, slots=None, opts=None):
+        """opts: a named image's docker_args (e.g. host weight directories mounted read-only) and env."""
         phys = self.physical(slots) if slots else self.gpus[:gpus]
         # never on a GPU someone else is using right now (the coordinator checks too; this closes the gap)
         rc, out, err = await self._host("nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits",
@@ -584,11 +727,15 @@ class SshHost:
         args = ["docker", "run", "-d", "--init", "--name", name, "--label", "gpulake.machine=1",
                 "--label", f"gpulake.machine.gpus={dev}", "--gpus", f'"device={dev}"',   # quoted: "4,5" is one value
                 "--shm-size", str(self.cfg.get("shm_size", "16g")), *map(str, self.cfg.get("docker_args") or []),
+                *[f"--env={k}={v}" for k, v in ((opts or {}).get("env") or {}).items()],
+                *map(str, (opts or {}).get("docker_args") or []),
                 "--entrypoint", "sleep", image, "infinity"]
         await self._host(f"docker rm -f {shlex.quote(name)} >/dev/null 2>&1", timeout=60)   # a leftover of a crash
         rc, out, err = await self._host(" ".join(shlex.quote(a) for a in args), timeout=300)
         if rc != 0:
             raise RunnerError(f"docker run on {self.conn.target} failed: {(err or out).strip()[-300:]}")
+        if self.cfg.get("usd_per_gpu_hour") is not None:
+            return name, float(self.cfg["usd_per_gpu_hour"]) * len(phys)
         return name, float(self.cfg.get("usd_per_hour", 0) or 0)
 
     async def status(self, mid):
@@ -619,6 +766,30 @@ class SshHost:
         rc, out, err = await self._host(f"docker rm -f {shlex.quote(mid)}", timeout=120)
         if rc != 0 and "No such container" not in err:
             raise RunnerError(f"docker rm on {self.conn.target} failed: {(err or out).strip()[-200:]}")
+
+    async def endpoint(self, mid, port, hub, key):
+        """An SSH local forward on the server's shared connection: bind:<free port> here -> the machine container's
+        IP:port there (127.0.0.1:port for a container on the host network)."""
+        rc, out, err = await self._host("docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "
+                                        + shlex.quote(mid), timeout=60)
+        if rc != 0:
+            raise RunnerError(f"{self.conn.target}: cannot find machine {mid} ({(err or out).strip()[-200:]})")
+        ip = (out.split() or ["127.0.0.1"])[0]
+        rc, out, err = await self._host("true", timeout=60)   # the shared connection must be up to take a forward
+        if rc != 0:
+            raise RunnerError(f"{self.conn.target} is unreachable over SSH ({(err or out).strip()[-200:]})")
+        for _ in range(3):
+            lport = hub.free_port(key)
+            fwd = f"{bracket(hub.bind)}:{lport}:{bracket(ip)}:{port}"
+            rc, out, err = await self.conn.control("forward", fwd)
+            if rc == 0:
+                return {"kind": "ssh-mux", "url": hub.url(lport), "lport": lport, "forward": fwd}
+            hub.forget(key)
+        raise RunnerError(f"SSH port forward to {self.conn.target} failed: {(err or out).strip()[-200:]}")
+
+    async def close_endpoint(self, rec, hub):
+        if rec.get("forward"):
+            await self.conn.control("cancel", rec["forward"])
 
     async def list(self, prefix):
         rc, out, err = await self._host(f"docker ps -a --filter name={shlex.quote(prefix)} --format '{{{{.Names}}}}'",
@@ -766,7 +937,10 @@ MODAL_PRICES = {"T4": 0.59, "L4": 0.80, "A10G": 1.10, "A10": 1.10, "L40S": 1.95,
 
 class Modal:
     """Modal Sandboxes. token_file: the `modal token set --token-id ... --token-secret ...` line, or
-    "TOKEN_ID TOKEN_SECRET"; the credentials stay in memory (no profile is written)."""
+    "TOKEN_ID TOKEN_SECRET"; the credentials stay in memory (no profile is written).
+    Job endpoints: the ports a lease declares are opened as tunnels when its sandbox is created: TLS (https URLs) by
+    default, plain TCP (http://host:port) with `port_tls: false`."""
+    declare_ports = True
 
     def __init__(self, cfg):
         import re as _re
@@ -792,10 +966,10 @@ class Modal:
             return float(self.cfg["usd_per_hour"])
         return MODAL_PRICES.get(str(gpu_type).split(":")[0].upper(), 0) * gpus
 
-    async def create(self, name, gpus, image, pubkey, pull_auth=None):
+    async def create(self, name, gpus, image, pubkey, pull_auth=None, ports=(), opts=None):
         """Modal queues a sandbox while no GPU of the type is free, without saying so: wait `create_wait` per
         type in `gpu_type` (a list: fallbacks, like RunPod's), then try the next. An abandoned request leaves
-        no sandbox behind (checked live)."""
+        no sandbox behind (checked live). ports: tunnelled into the sandbox (job endpoints)."""
         modal, client, app = await self._c()
         t0 = time.monotonic()
         if image.startswith(self.SNAP):   # a sandbox's filesystem saved earlier (snapshot()): no build
@@ -814,6 +988,10 @@ class Modal:
         log.info("%s: image %s ready on Modal in %.0fs", self.cfg.get("_name", "modal"), image, time.monotonic() - t0)
         wait = parse_duration(self.cfg.get("create_wait", "2m"))
         kw = {k: v for k, v in (("cpu", self.cfg.get("cpu")), ("memory", self.cfg.get("memory_mb"))) if v}
+        if ports:
+            kw["encrypted_ports" if self.cfg.get("port_tls", True) else "unencrypted_ports"] = list(ports)
+        if (opts or {}).get("env"):   # a named image's env (backend `images`); disk_gb does not apply on Modal
+            kw["secrets"] = [modal.Secret.from_dict(dict(opts["env"]))]
         tried = []
         for t in _as_list(self.cfg["gpu_type"]):
             try:
@@ -859,6 +1037,20 @@ class Modal:
         sb = await modal.Sandbox.from_id.aio(mid, client=client)
         await sb.terminate.aio()
 
+    async def endpoint(self, mid, port, hub, key):
+        """The tunnel Modal opened for this port when it created the sandbox."""
+        modal, client, _ = await self._c()
+        sb = await modal.Sandbox.from_id.aio(mid, client=client)
+        tunnels = await sb.tunnels.aio(timeout=60)
+        t = tunnels.get(port)
+        if t is None:
+            raise RunnerError(f"port {port} was not opened when this Modal sandbox was created (open: "
+                              f"{sorted(tunnels) or 'none'}): declare it on the lease (ports)")
+        if self.cfg.get("port_tls", True):
+            return {"kind": "modal", "url": t.url}
+        h, p = t.tcp_socket
+        return {"kind": "modal", "url": f"http://{bracket(h)}:{p}"}
+
     async def list(self, prefix):
         modal, client, app = await self._c()
         out = []
@@ -870,7 +1062,10 @@ class Modal:
 
 class Daytona:
     """Daytona sandboxes with GPUs (gpu_type: one of the SDK's GpuType values, e.g. RTX-4090, L40S, H100).
-    Only sandboxes labelled by this backend are ever listed or touched."""
+    Only sandboxes labelled by this backend are ever listed or touched.
+    Job endpoints: a signed preview URL per port (works without headers; valid `preview_ttl`, default 24h, and
+    expired when the endpoint closes). Leases declare their ports, as on Modal."""
+    declare_ports = True
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -883,19 +1078,23 @@ class Daytona:
             self._c = daytona.AsyncDaytona(daytona.DaytonaConfig(api_key=self.key))
         return daytona, self._c
 
-    async def create(self, name, gpus, image, pubkey, pull_auth=None):
-        d, c = await self.client()
+    async def create(self, name, gpus, image, pubkey, pull_auth=None, ports=(), opts=None):
+        d, c = await self.client()   # (ports: Daytona opens a preview for any port on demand; see endpoint())
+        o = opts or {}   # a named image's env / disk_gb (backend `images`)
         if pull_auth:
             raise RunnerError("Daytona pulls private images through registries configured in its dashboard; "
                               "pull credentials are not passed per sandbox")
         # GPU sandboxes must be ephemeral (deleted when stopped); no auto-stop: the backend gives it back itself
         common = dict(labels={"gpulake": name}, os_user=self.cfg.get("os_user", "root"), auto_stop_interval=0,
                       auto_delete_interval=0, ephemeral=True)
+        if o.get("env"):
+            common["env_vars"] = dict(o["env"])
         if image.startswith(self.SNAP):   # a sandbox's filesystem saved earlier (snapshot()), with its resources
             params = d.CreateSandboxFromSnapshotParams(snapshot=image[len(self.SNAP):], **common)
         else:
             res = d.Resources(gpu=gpus, gpu_type=d.GpuType(str(_as_list(self.cfg["gpu_type"])[0])),
-                              cpu=self.cfg.get("cpu"), memory=self.cfg.get("memory_gb"), disk=self.cfg.get("disk_gb"))
+                              cpu=self.cfg.get("cpu"), memory=self.cfg.get("memory_gb"),
+                              disk=o.get("disk_gb") or self.cfg.get("disk_gb"))
             params = d.CreateSandboxFromImageParams(image=image, resources=res, **common)
         sb = await c.create(params, timeout=parse_duration(self.cfg.get("boot_timeout", "15m")))
         return sb.id, float(self.cfg.get("usd_per_hour", 0)) * gpus
@@ -940,6 +1139,21 @@ class Daytona:
     async def terminate(self, mid):
         d, c = await self.client()
         await c.delete(await c.get(mid))
+
+    async def endpoint(self, mid, port, hub, key):
+        d, c = await self.client()
+        sb = await c.get(mid)
+        s = await sb.create_signed_preview_url(port, expires_in_seconds=int(parse_duration(
+            self.cfg.get("preview_ttl", "24h"))))
+        return {"kind": "daytona", "url": s.url, "token": s.token}
+
+    async def close_endpoint(self, rec, hub):
+        d, c = await self.client()
+        try:
+            sb = await c.get(rec["machine"])
+        except Exception:
+            return   # the sandbox is gone, and its previews with it
+        await sb.expire_signed_preview_url(rec["port"], rec["token"])
 
     async def list(self, prefix):
         d, c = await self.client()
@@ -1201,11 +1415,14 @@ class Machine:
     ready_at: float | None = None
     idle_since: float | None = None
     cost_per_hr: float = 0.0
+    cost_once: float = 0.0        # one-time charges expected (Vast.ai: $/TB downloaded x the image's download_gb)
     error: str = ""
     synced: dict = field(default_factory=dict)   # cwd -> sha256 of the tree last copied there
     base: str = ""                # the image its environment builds on (image: sandbox: the sandbox's, by local id)
     env: str = ""                 # the saved environment it was started from (envs), if any
     used: bool = False            # a job ran on it (so its filesystem may be worth saving)
+    ports: list = field(default_factory=list)    # ports opened when it was created (providers that declare_ports)
+    image_name: str = ""          # the named image (backend `images`) it runs; "": the backend's default image
 
 
 @dataclass
@@ -1218,6 +1435,8 @@ class RJob:
     user: str
     pid: int = 0
     sync: list = field(default_factory=list)   # extra directories copied up and back, besides cwd
+    workspace: bool = True                     # False: no sandbox files copied either way (gpulake.files)
+    outputs: list = field(default_factory=list)   # paths (relative to cwd) packed for download when it exits
 
 
 class PodBackend:
@@ -1239,11 +1458,20 @@ class PodBackend:
         self.spend_limit = float(cfg.get("spend_limit_usd", 0) or 0)   # 0: no limit
         # how much one job may copy to its machine (only what changed is copied): a server on the LAN takes more
         self.sync_max = int(float(cfg.get("sync_max_mb", 16384 if kind == "ssh" else 2048)) * 2**20)
+        self.outputs_max_mb = 4096   # (runner.outputs_max_mb, set by build(); a backend may set its own)
         # On the sandbox's own image a workspace venv or node_modules works on the machine too (same paths, same
         # interpreter), so it is copied like any other file; on another image it would not run, so it is left out.
         same = cfg.get("image", "sandbox" if kind == "ssh" else "") == "sandbox"
         self.excludes = list(cfg.get("sync_exclude", ["__pycache__", "*.pyc"] if same else
                                      [".git", "__pycache__", "*.pyc", ".venv", "node_modules"]))
+        # (a machine on a named image is on another image than the sandbox's)
+        self.excludes_other = list(cfg.get("sync_exclude", [".git", "__pycache__", "*.pyc", ".venv", "node_modules"]))
+        # named images a lease may ask for (`image: NAME`), instead of the default image above
+        self.images = parse_images(cfg.get("images"), f"backend {name!r}", docker_args_ok=kind in ("ssh", "docker"))
+        # what a GPU-hour costs leases on this backend (USD caps): set here, it is what leases are charged; else a
+        # rented machine's own price (estimated until the machine exists), and nothing for an owned server
+        self.usd_per_gpu_hour = None if cfg.get("usd_per_gpu_hour") is None else float(cfg["usd_per_gpu_hour"])
+        self.rate_seen = 0.0   # $/GPU-hour of the last machine created (estimates before the next one exists)
         self._trees: dict[tuple[str, str], dict[str, str]] = {}   # (machine, dir) -> path -> stat of what it has
         # Saved environments, one per agent ("user/agent"): a machine's filesystem saved when it is given back
         # (providers with snapshots), or the sandbox's own changes baked into an image in `registry` (others).
@@ -1338,6 +1566,7 @@ class PodBackend:
         self.machines = {m["id"]: Machine(**m) for m in d.get("machines", [])}
         self.jobs = {int(j["id"]): RJob(**j) for j in d.get("jobs", [])}
         self.envs = d.get("envs", {})
+        self.rate_seen = float(d.get("rate_seen", 0.0) or 0.0)
 
     def _save(self):
         tmp = self.state_path + ".tmp"
@@ -1345,13 +1574,47 @@ class PodBackend:
             json.dump({"spent": self.spent, "machines": [asdict(m) for m in self.machines.values()],
                        "jobs": [asdict(j) for j in self.jobs.values()], "zombies": sorted(self.zombies),
                        "failures": self.failures, "failed_at": self._failed_at, "last_error": self.last_error,
-                       "envs": self.envs},
+                       "envs": self.envs, "rate_seen": self.rate_seen},
                       f, indent=1)
         os.replace(tmp, self.state_path)
 
+    # ------------------------------------------------------------------ dollars (gpulake.spend)
+    def rate_estimate(self, gpus: int) -> tuple[float | None, str]:
+        """($/hour for a lease of `gpus` GPUs here, where the number comes from) before its machine exists:
+        usd_per_gpu_hour if set; an owned server's usd_per_hour; the provider's list price (Modal) or price cap
+        (Vast max_price_per_hour, Daytona usd_per_hour per GPU); else the last machine's price; else (None, ...)."""
+        if self.usd_per_gpu_hour is not None:
+            return self.usd_per_gpu_hour * gpus, "config"
+        kind = self.cfg.get("provider", self.name)
+        if self.owned or kind == "docker":
+            return float(self.cfg.get("usd_per_hour", 0) or 0), "config"
+        if hasattr(self.provider, "price") and self.cfg.get("gpu_type"):
+            p = self.provider.price(_as_list(self.cfg["gpu_type"])[0], gpus)
+            if p:
+                return float(p), "estimate"
+        if kind == "daytona" and self.cfg.get("usd_per_hour"):
+            return float(self.cfg["usd_per_hour"]) * gpus, "estimate"
+        if kind == "vast" and self.cfg.get("max_price_per_hour"):
+            return float(self.cfg["max_price_per_hour"]), "estimate"   # (the most a rented machine may cost)
+        if self.rate_seen:
+            return self.rate_seen * gpus, "estimate"
+        return None, "unknown until a machine has started"
+
+    def lease_rate(self, l: dict) -> tuple[float | None, str]:
+        """A granted lease's $/hour: usd_per_gpu_hour if set, else its machine's price (apportioned per GPU), else
+        the estimate."""
+        n = len(l.get("gpu_uuids") or []) or l["gpus"]
+        if self.usd_per_gpu_hour is not None:
+            return self.usd_per_gpu_hour * n, "config"
+        m = next((m for m in self.machines.values() if m.lease == l["id"]), None)
+        if m is not None and not m.id.startswith("pending-") and m.state != "failed":
+            return m.cost_per_hr * n / max(len(m.slots), 1), "machine"
+        return self.rate_estimate(n)
+
     def spend(self, now=None) -> float:
         now = now or time.time()
-        return self.spent + sum(m.cost_per_hr * (now - m.created) / 3600 for m in self.machines.values())
+        return self.spent + sum(m.cost_per_hr * (now - m.created) / 3600 + m.cost_once
+                                for m in self.machines.values())
 
     # ------------------------------------------------------------------ inventory
     PID_NS = 32   # an owned server's pids are reported as (index_base << 32) | pid: never mistaken for this host's
@@ -1412,12 +1675,19 @@ class PodBackend:
         """Explain a 'command not found' (127) on a machine, whose image is not the sandbox's."""
         if code != 127 or not argv:
             return None
-        img = "your sandbox's image" if self.sandbox_image else f"image {self.image}"
+        rj = self.jobs.get(job_id)
+        m = self.machines.get(rj.machine) if rj else None
+        img = self._image_text(m)
         have = self.tools_of()
         return (f"exit 127 (command not found) on the {self.name} machine, which runs {img}: "
                 f"{os.path.basename(argv[0])} may not be there"
                 + (f" (it has: {', '.join(have)})" if have else "")
                 + ", or a file the command runs was not built yet. `--backend local` runs on this host.")
+
+    def _image_text(self, m: Machine | None) -> str:
+        if m is not None and m.image_name:
+            return f"image {m.image}"
+        return "your sandbox's image" if self.sandbox_image else f"image {self.image}"
 
     def booting_since(self, job_id) -> float | None:
         """When a starting job began waiting for its machine to boot (monotonic), if it still is."""
@@ -1436,9 +1706,9 @@ class PodBackend:
 
     def ready_for(self, l: dict, uuid: str) -> bool:
         """Is a machine for this slot up right now, kept for this lease's agent (no boot to wait for)?"""
-        owner = f"{l['user']}/{l['agent']}"
-        return any(uuid in m.slots and m.lease is None and m.state == "warm" and m.owner == owner
-                   for m in self.machines.values())
+        owner, img = f"{l['user']}/{l['agent']}", l.get("image") or ""
+        return any(uuid in m.slots and m.lease is None and m.state == "warm" and m.owner == owner and
+                   m.image_name == img for m in self.machines.values())
 
     def start_note(self, job_id) -> str | None:
         ph = self._phase.get(job_id)
@@ -1465,10 +1735,10 @@ class PodBackend:
     def preference(self, l: dict, uuid: str) -> int:
         """0: a machine still warm for this agent holds the GPU; 2: one warm for another agent (taking it ends
         that machine); 1: no machine."""
-        owner = f"{l['user']}/{l['agent']}"
+        owner, img = f"{l['user']}/{l['agent']}", l.get("image") or ""
         for m in self.machines.values():
             if uuid in m.slots and m.lease is None and m.state in ("warm", "booting"):
-                return 0 if m.owner == owner else 2
+                return 0 if m.owner == owner and m.image_name == img else 2
         return 1
 
     def cooldown(self) -> float:
@@ -1534,8 +1804,14 @@ class PodBackend:
             if m.lease == l["id"]:
                 return m
         want = sorted(l["gpu_uuids"])
+        # a provider that opens ports only at creation (Modal): the machine must have the lease's declared ports
+        ports = sorted(json.loads(l["ports"])) if l.get("ports") and getattr(self.provider, "declare_ports", False) \
+            else []
+        img = l.get("image") or ""   # a warm machine is reused only on the same image (and with the declared ports)
+        spec = self.images.get(img) if img else None   # (gone from the config: _boot fails the machine)
         for m in self.machines.values():
-            if m.state == "warm" and sorted(m.slots) == want and m.owner == owner:
+            if m.state == "warm" and sorted(m.slots) == want and m.owner == owner and set(ports) <= set(m.ports) \
+                    and m.image_name == img:
                 m.lease, m.state, m.idle_since = l["id"], "ready", None
                 log.info("%s: L%d reuses warm machine %s", self.name, l["id"], m.id)
                 self._save()
@@ -1543,8 +1819,8 @@ class PodBackend:
         for m in list(self.machines.values()):   # another agent's warm machine on these slots: gone
             if m.lease is None and set(m.slots) & set(want):
                 self._terminate(m, "its GPUs went to another lease", keep_env=True)
-        m = Machine(id=f"pending-L{l['id']}", slots=want, owner=owner, image=self.image, lease=l["id"],
-                    created=time.time())
+        m = Machine(id=f"pending-L{l['id']}", slots=want, owner=owner, image=spec["image"] if spec else self.image,
+                    lease=l["id"], created=time.time(), ports=ports, image_name=img)
         self.machines[m.id] = m
         t = self._ready[m.id] = asyncio.get_running_loop().create_task(self._boot(m, l))
         t.add_done_callback(lambda t: t.cancelled() or t.exception())   # failures surface at the job's start
@@ -1557,7 +1833,13 @@ class PodBackend:
                                   f"(spent ~${self.spend():.2f}); no new machines")
             name = f"{self.prefix}L{l['id']}"
             pull_auth = None
-            if self.sandbox_image:   # the sandbox's own image: push it where the provider can pull it
+            spec = self.images.get(m.image_name) if m.image_name else None
+            if m.image_name and spec is None:
+                raise RunnerError(f"{self.name} no longer offers image {m.image_name!r} (images: "
+                                  f"{', '.join(self.images) or 'none'})")
+            if spec:   # a named image (backend `images`)
+                m.image = m.base = spec["image"]
+            elif self.sandbox_image:   # the sandbox's own image: push it where the provider can pull it
                 sb = await self.local.inspect(l.get("sandbox") or "") if l.get("sandbox") else None
                 if sb is None:
                     raise MachineUnavailable("image: sandbox, but the lease's sandbox container is gone")
@@ -1570,10 +1852,16 @@ class PodBackend:
                 await asyncio.gather(*self._terminating, return_exceptions=True)   # agent's environment is saved)
             env = self._env_for(m.owner, m.base)
             kw = {"slots": m.slots} if getattr(self.provider, "slot_aware", False) else {}
+            if m.ports:
+                kw["ports"] = list(m.ports)
+            opts = {k: spec[k] for k in ("docker_args", "env", "disk_gb", "min_ram_gb", "download_gb")
+                    if spec and spec.get(k)}
+            if opts:
+                kw["opts"] = opts
             mid = None
             if env:   # the agent's saved environment; if it can't be had (expired, deleted), the plain image
                 try:
-                    mid, cost = await asyncio.wait_for(
+                    mid, cost, *once = await asyncio.wait_for(
                         self.provider.create(name, len(m.slots), env["ref"], self.pubkey, pull_auth, **kw),
                         self.boot_timeout)
                     m.env = env["ref"]
@@ -1583,7 +1871,7 @@ class PodBackend:
                     await self._drop_env(m.owner)
             for attempt in range(0 if mid else 3):   # a transient API error (5xx, timeout) is retried; no capacity is not
                 try:
-                    mid, cost = await asyncio.wait_for(
+                    mid, cost, *once = await asyncio.wait_for(
                         self.provider.create(name, len(m.slots), m.image, self.pubkey, pull_auth, **kw),
                         self.boot_timeout)
                     break
@@ -1599,6 +1887,9 @@ class PodBackend:
             self.machines.pop(m.id, None)
             self._ready[mid] = self._ready.pop(m.id, None)
             m.id, m.cost_per_hr, m.created = mid, cost, time.time()
+            m.cost_once = float(once[0]) if once else 0.0
+            if cost and self.usd_per_gpu_hour is None:
+                self.rate_seen = cost / max(len(m.slots), 1)
             self.machines[mid] = m
             self._save()
             log.info("%s: L%d: created machine %s ($%.2f/h)", self.name, l["id"], mid, cost)
@@ -1661,12 +1952,60 @@ class PodBackend:
                                  "true", timeout=60)
         if rc == 0:
             self.tools[m.image] = sorted(set(out.split()))
+        await self._cuda_check(m, t)
+        await self._speed_check(m, t)
         if self.cfg.get("setup"):   # once per machine, e.g. tools the image lacks
             t0 = time.monotonic()
             rc, out, err = await t.run(self.cfg["setup"], timeout=parse_duration(self.cfg.get("setup_timeout", "15m")))
             if rc != 0:
                 raise RunnerError(f"the machine setup command failed (rc {rc}): {(err or out).strip()[-400:]}")
             log.info("%s: setup of %s took %.0fs", self.name, m.id, time.monotonic() - t0)
+
+    async def _cuda_check(self, m: Machine, t: Transport):
+        """nvidia-smi answering is not CUDA working: seen on a RunPod RTX 4090 host (2026-12-24), every CUDA
+        program failed with `CUDA unknown error` (cuInit 999) although nvidia-smi listed the GPU. Initialize the
+        driver API once (python3 + ctypes, when the image has python3) and fail the machine if it can't, so the
+        lease gets another one instead of a job failing minutes later. Also create a context on device 0: a Vast L40S
+        host (2026-12-24) passed cuInit but every context failed (cuDevicePrimaryCtxRetain 999, "device busy or
+        unavailable"), so its server died after downloading 60 GB."""
+        if not self.cfg.get("cuda_check", self.cfg.get("provider", self.name) in ("vast", "runpod")) or self.owned:
+            return
+        rc, out, _ = await t.run(IMAGE_ENV + "command -v python3 >/dev/null 2>&1 || { echo skip; exit 0; }; "
+                                 "python3 -c 'import ctypes; c = ctypes.CDLL(\"libcuda.so.1\"); n = ctypes.c_int(0); "
+                                 "r = c.cuInit(0); g = c.cuDeviceGetCount(ctypes.byref(n)) if r == 0 else -1; "
+                                 "d = ctypes.c_int(0); x = ctypes.c_void_p(); "
+                                 "k = (c.cuDeviceGet(ctypes.byref(d), 0) or c.cuDevicePrimaryCtxRetain(ctypes.byref(x), d)) "
+                                 "if r == 0 and g == 0 and n.value else -1; "
+                                 "print(\"cuInit\", r, g, n.value, k)'", timeout=90)
+        p = out.split()
+        if rc == 0 and len(p) >= 4 and p[0] == "cuInit" and (p[1] != "0" or p[2] != "0" or p[3] == "0"):
+            raise RunnerError(f"machine {m.id}: CUDA does not work there (cuInit {p[1]}, devices {p[3]}) although "
+                              f"nvidia-smi sees the GPU: a bad host")
+        if rc == 0 and len(p) >= 5 and p[0] == "cuInit" and p[4] != "0":
+            raise RunnerError(f"machine {m.id}: CUDA cannot create a context there (cuDevicePrimaryCtxRetain {p[4]}) "
+                              f"although cuInit works: a bad host")
+
+    SPEED_PROBE = ("import time, torch; a = torch.randn(4096, 4096, device='cuda', dtype=torch.bfloat16); "
+                   "b = a @ a; torch.cuda.synchronize(); n = 0; t = time.perf_counter()\n"
+                   "while time.perf_counter() - t < 2.0:\n    b = a @ a; n += 1\n"
+                   "torch.cuda.synchronize(); print('tflops', round(2 * 4096**3 * n / (time.perf_counter() - t) / 1e12, 1))")
+
+    async def _speed_check(self, m: Machine, t: Transport):
+        """`min_bf16_tflops`: refuse a board far slower than its model should be (seen 2026-12-24: a Vast.ai RTX 5090
+        ran FLUX 8x slower than other 5090s: clocks or power locked by the host). A 2-3 s bf16 matmul loop with the
+        image's torch; images without torch are not checked."""
+        want = float(self.cfg.get("min_bf16_tflops") or 0)
+        if not want or self.owned:
+            return
+        rc, out, _ = await t.run(IMAGE_ENV + "command -v python3 >/dev/null 2>&1 || { echo skip; exit 0; }; "
+                                 f"python3 -c {shlex.quote(self.SPEED_PROBE)} 2>/dev/null || echo skip", timeout=120)
+        p = out.split()
+        if rc == 0 and len(p) >= 2 and p[-2] == "tflops":
+            got = float(p[-1])
+            log.info("%s: machine %s: %.0f bf16 TFLOPS", self.name, m.id, got)
+            if got < want:
+                raise RunnerError(f"machine {m.id}: {got:.0f} bf16 TFLOPS < min_bf16_tflops {want:.0f}: a throttled or "
+                                  f"shared GPU")
 
     async def transport(self, m: Machine) -> Transport:
         task = self._ready.get(m.id)
@@ -1702,7 +2041,7 @@ class PodBackend:
                 callable(getattr(self.provider, "snapshot", None)) and not m.id.startswith("pending-"))
         self.machines.pop(m.id, None)
         transport = self._transport.pop(m.id, None)
-        self.spent += m.cost_per_hr * (time.time() - m.created) / 3600
+        self.spent += m.cost_per_hr * (time.time() - m.created) / 3600 + m.cost_once
         task = self._ready.pop(m.id, None)
         if task and not task.done() and not m.id.startswith("pending-"):   # (pending: _boot cleans up)
             task.cancel()
@@ -1937,12 +2276,15 @@ class PodBackend:
     def rootfs_path(self, job_id: int) -> str:
         return os.path.join(self.log_dir, f"j{job_id}.rootfs")
 
+    def _excludes(self, m: Machine) -> list[str]:
+        return self.excludes_other if m.image_name else self.excludes
+
     async def _sync_cwd(self, job_id, m: Machine, t: Transport, sb: Sandbox, cwd: str, snapshot: bool,
                         pretaken: bool):
         if snapshot and self.local is not None:   # the local snapshot image taken at submit time is not used here
             await self.local._drop_snapshot(job_id)
         if not (snapshot and os.path.exists(self.snap_path(job_id))):
-            now = await list_tree(sb.id, cwd, self.excludes)
+            now = await list_tree(sb.id, cwd, self._excludes(m))
             if now is not None:
                 await self._push_tree(job_id, m, t, sb, cwd, now)
                 return
@@ -2017,8 +2359,8 @@ class PodBackend:
         """--snapshot: the sandbox's own filesystem changes (what `docker commit` captures for a local job) applied
         to the machine. Only where the machine runs the sandbox's image: the changes are relative to it.
         Returns a note when they could not be applied."""
-        if not self.sandbox_image:
-            return (f"--snapshot: the machine runs {self.image}, not your sandbox's image, so only {cwd} was copied; "
+        if not self.sandbox_image or m.image_name:
+            return (f"--snapshot: the machine runs {m.image}, not your sandbox's image, so only {cwd} was copied; "
                     f"your installs and patched libraries elsewhere are not there")
         if m.base and m.base != sb.image:
             return "--snapshot: the machine runs another sandbox's image, so only your working directory was copied"
@@ -2145,7 +2487,10 @@ class PodBackend:
         return path, h.hexdigest()
 
     async def start(self, job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=False,
-                    pretaken=False, sync=()) -> str:
+                    pretaken=False, sync=(), workspace=True, files=None, outputs=()) -> str:
+        """workspace=False: a job without a workspace (a host token's, or asked for; sb may be None). Nothing of a
+        sandbox is copied; `files` (a tar on this host) is unpacked in cwd, and `outputs` (paths relative to cwd)
+        are packed into j<id>.outputs.tar here when the job exits."""
         m = next((x for x in self.machines.values() if x.lease == lease_id), None)
         if m is None:
             raise RunnerError(f"no {self.name} machine for L{lease_id}")
@@ -2171,18 +2516,25 @@ class PodBackend:
         m.used = True
         t0 = time.monotonic()
         self._phase[job_id] = ("copy", m.id, t0)
-        await self._sync_cwd(job_id, m, t, sb, cwd, snapshot, pretaken)
-        snap_note = await self._sync_rootfs(job_id, m, t, sb, cwd, pretaken) if snapshot else None
-        extra = [x for x in sync if x != cwd and not x.startswith(cwd.rstrip("/") + "/")]
-        for d in extra:   # e.g. a grader's /tests (up) and /logs/verifier (back): copied as they are now
-            await self._upload_dir(job_id, sb, t, d)
+        snap_note, extra = None, []
+        if workspace:
+            await self._sync_cwd(job_id, m, t, sb, cwd, snapshot, pretaken)
+            snap_note = await self._sync_rootfs(job_id, m, t, sb, cwd, pretaken) if snapshot else None
+            extra = [x for x in sync if x != cwd and not x.startswith(cwd.rstrip("/") + "/")]
+            for d in extra:   # e.g. a grader's /tests (up) and /logs/verifier (back): copied as they are now
+                await self._upload_dir(job_id, sb, t, d)
+        else:
+            await self._put_files(m, t, cwd, files)
         self.snapshot_s[job_id] = time.monotonic() - t0
-        envs = "".join(f"export {k}={shlex.quote(v)}\n"
-                       for k, v in remote_env(env, self.cfg.get("pass_env") or ()).items())
+        spec = self.images.get(m.image_name) if m.image_name else None
+        envs = "".join(f"export {k}={shlex.quote(v)}\n"   # (a named image's env last: a login shell lacks it)
+                       for k, v in dict(remote_env(env, self.cfg.get("pass_env") or ()),
+                                        **((spec or {}).get("env") or {})).items())
         j = f"{WORK}/j{job_id}"
         # umask 022 as for a job on this host (the launcher's 077 protects the env file only): files the job writes
         # are copied back with their modes, and e.g. a Harbor grader's reward must be readable by Harbor
-        script = (IMAGE_ENV + f"umask 022\ncd {shlex.quote(cwd)} || exit 97\n. {j}.env\nrm -f {j}.env\n"
+        script = ((IMAGE_ENV_ALL if spec else IMAGE_ENV) +
+                  f"umask 022\ncd {shlex.quote(cwd)} || exit 97\n. {j}.env\nrm -f {j}.env\n"
                   f"export CUDA_DEVICE_ORDER=PCI_BUS_ID\n"
                   f"exec {' '.join(shlex.quote(a) for a in argv)}\n")
         launch = (f"umask 077; mkdir -p {WORK}; cat > {j}.env; printf %s {shlex.quote(script)} > {j}.sh; touch {j}.start; "
@@ -2196,17 +2548,31 @@ class PodBackend:
         if rc != 0 or not out.strip().isdigit():
             raise RunnerError(f"starting the job on {m.id} failed: {(err or out).strip()[-300:]}")
         self._phase.pop(job_id, None)
-        self.jobs[job_id] = RJob(job_id, m.id, lease_id, cwd, sb.id, user or "", int(out.strip()), extra)
+        self.jobs[job_id] = RJob(job_id, m.id, lease_id, cwd, sb.id if sb else "", user or "", int(out.strip()),
+                                 extra, workspace=bool(workspace), outputs=list(outputs or []))
         self.ran.add(job_id)
         self._save()
         open(self.log_path(job_id), "wb").close()
+        for ext in (".outputs.tar", ".outputs.json"):   # (a rerun's: from scratch)
+            try:
+                os.unlink(self._outputs_base(job_id) + ext)
+            except OSError:
+                pass
         where = f"your server {self.name}" if self.owned else f"a rented {self.name} machine"
-        img = "in your sandbox's image" if self.sandbox_image else f"in image {self.image}"
-        snap = ("; your sandbox's changes outside the workspace (installs, patched libraries) were applied there "
-                "too (--snapshot)" if snapshot and not snap_note else "")
-        self.notes[job_id] = (f"runs on {where} {img}: {cwd} was copied there (what changed since the last job), "
-                              f"and the files the job creates or changes in it are copied back when it exits{snap}; "
-                              f"other paths and your localhost are not shared" + (f". {snap_note}" if snap_note else ""))
+        img = "in " + self._image_text(m)
+        if not workspace:
+            self.notes[job_id] = (f"runs on {where} {img}, in {cwd}, without a workspace: "
+                                  + ("its uploaded files were put there" if files else "no files were copied there")
+                                  + (f"; its outputs ({', '.join(outputs)}) are packed for download when it exits "
+                                     f"(`gpurun outputs J{job_id}`)" if outputs else "")
+                                  + "; nothing else is copied back")
+        else:
+            snap = ("; your sandbox's changes outside the workspace (installs, patched libraries) were applied "
+                    "there too (--snapshot)" if snapshot and not snap_note else "")
+            self.notes[job_id] = (f"runs on {where} {img}: {cwd} was copied there (what changed since the last "
+                                  f"job), and the files the job creates or changes in it are copied back when it "
+                                  f"exits{snap}; other paths and your localhost are not shared"
+                                  + (f". {snap_note}" if snap_note else ""))
         self._tasks[job_id] = asyncio.get_running_loop().create_task(self._wait(job_id))
         return self.job_name(job_id)
 
@@ -2263,6 +2629,9 @@ class PodBackend:
             if code is not None:
                 await self._copy_back(job_id, m, t)
         except asyncio.CancelledError:
+            # only the coordinator stopping cancels a watcher: the job goes on on its machine, and a restarted
+            # coordinator re-attaches to it (the job stays in the state file; the coordinator is not told it ended)
+            self._tasks.pop(job_id, None)
             raise
         except Exception as e:  # pragma: no cover - defensive
             log.exception("%s job %s watcher failed", self.name, job_id)
@@ -2276,11 +2645,10 @@ class PodBackend:
                 error = LOST + error
                 if m is not None:
                     self._machine_lost(m, str(e)[:200])
-        finally:
-            self._tasks.pop(job_id, None)
-            self.jobs.pop(job_id, None)
-            self._save()
-            self.on_exit(job_id, code, error)
+        self._tasks.pop(job_id, None)
+        self.jobs.pop(job_id, None)
+        self._save()
+        self.on_exit(job_id, code, error)
 
     async def _upload_dir(self, job_id: int, sb: Sandbox, t: Transport, d: str):
         q = shlex.quote(d)
@@ -2304,13 +2672,80 @@ class PodBackend:
 
     async def _copy_back(self, job_id: int, m: Machine, t: Transport):
         rj = self.jobs[job_id]
-        for d in [rj.cwd] + list(rj.sync or []):
-            await self._copy_back_dir(job_id, m, t, rj, d)
+        if rj.workspace:
+            for d in [rj.cwd] + list(rj.sync or []):
+                await self._copy_back_dir(job_id, m, t, rj, d)
+        if rj.outputs:
+            await self._fetch_outputs(job_id, m, t, rj)
+
+    # --------------------------------------------------------------- files and outputs (jobs without a workspace)
+    def _outputs_base(self, job_id: int) -> str:
+        return os.path.join(self.log_dir, f"j{job_id}.outputs")
+
+    async def _put_files(self, m: Machine, t: Transport, cwd: str, files: str | None):
+        """The job's working directory, with its uploaded files (a tar checked at upload) unpacked in it."""
+        q = shlex.quote(cwd)
+        if files:
+            rc, _, err = await t.run(f"mkdir -p {q} && tar --no-same-owner -C {q} -xf -", stdin_file=files,
+                                     timeout=1800)
+        else:
+            rc, _, err = await t.run(f"mkdir -p {q}", timeout=120)
+        self._check_copy(m, rc, err, f"the job's files to {cwd}" if files else cwd)
+
+    async def _fetch_outputs(self, job_id: int, m: Machine, t: Transport, rj: RJob):
+        """Pack the job's outputs (paths relative to its cwd) into j<id>.outputs.tar here, up to outputs_max_mb;
+        what happened goes to j<id>.outputs.json (the coordinator shows it). Never raises: the job's own result
+        stands either way."""
+        base = self._outputs_base(job_id)
+        info: dict = {"paths": list(rj.outputs)}
+        cap = int(float(self.cfg.get("outputs_max_mb", self.outputs_max_mb)) * 2**20)
+        try:
+            qs = " ".join(shlex.quote(p) for p in rj.outputs)
+            rc, out, err = await t.run(f"cd {shlex.quote(rj.cwd)} || exit 3; for p in {qs}; do "
+                                       f"if [ -e \"$p\" ]; then echo \"+$p\"; else echo \"-$p\"; fi; done", timeout=120)
+            if rc != 0:
+                raise RunnerError(f"the job's working directory {rj.cwd} is not there" if rc == 3 else
+                                  (err or out).strip()[-300:] or f"rc {rc}")
+            have = [x[1:] for x in out.splitlines() if x.startswith("+")]
+            info["missing"] = [x[1:] for x in out.splitlines() if x.startswith("-")]
+            if not have:
+                info.update(state="none", note="none of the outputs exist in the job's working directory")
+            else:
+                qh = " ".join(shlex.quote(p) for p in have)
+                rc, out, err = await t.run(f"cd {shlex.quote(rj.cwd)} && du -skc -- {qh} | tail -n 1", timeout=300)
+                kb = out.split()[0] if rc == 0 and out.split() else ""
+                if kb.isdigit() and int(kb) * 1024 > cap:
+                    info.update(state="too_large", note=f"{int(kb) / 1024:.1f} MiB, over the {cap / 2**20:.1f} MiB "
+                                                        f"outputs may have (runner.outputs_max_mb)")
+                else:
+                    tmp = base + ".tar.part"
+                    rc, _, err = await t.run(f"cd {shlex.quote(rj.cwd)} && tar -cf - -- {qh}", stdout_file=tmp,
+                                             timeout=3600)
+                    size = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+                    if rc != 0 or size > cap:
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
+                        raise RunnerError(f"{size / 2**20:.0f} MiB, over the limit" if rc == 0 else
+                                          f"packing them failed: {err.strip()[-300:]}")
+                    os.replace(tmp, base + ".tar")
+                    info.update(state="ready", bytes=size)
+                    log.info("%s: J%d: outputs %s (%.1f MiB) brought back", self.name, job_id, have, size / 2**20)
+        except Exception as e:
+            info.update(state="failed", note=f"collecting the outputs failed: {str(e)[-300:]}")
+            log.warning("%s: J%d: %s", self.name, job_id, info["note"])
+        if info.get("state") != "ready":
+            with open(self.log_path(job_id), "a") as f:
+                f.write(f"\n[gpulake] outputs: {info['state']}" + (f" ({info['note']})" if info.get("note") else "")
+                        + (f"; missing: {', '.join(info['missing'])}" if info.get("missing") else "") + "\n")
+        with open(base + ".json", "w") as f:
+            json.dump(info, f)
 
     async def _copy_back_dir(self, job_id: int, m: Machine, t: Transport, rj, d: str):
         j = f"{WORK}/j{job_id}"
         path = os.path.join(self.log_dir, f"j{job_id}.down.tar")
-        ex = " ".join(f"! -path {shlex.quote('*/' + e + '/*')} ! -name {shlex.quote(e)}" for e in self.excludes)
+        ex = " ".join(f"! -path {shlex.quote('*/' + e + '/*')} ! -name {shlex.quote(e)}" for e in self._excludes(m))
         rc, _, err = await t.run(f"cd {shlex.quote(d)} && find . -type f -newer {j}.start {ex} -print0 | "
                                  f"tar --null -T - -cf -", stdout_file=path, timeout=1800)
         try:
@@ -2380,6 +2815,29 @@ class PodBackend:
 
     async def list_job_containers(self) -> dict[int, tuple[str, bool]]:
         return {jid: (self.job_name(jid), rj.machine in self.machines) for jid, rj in self.jobs.items()}
+
+    # ------------------------------------------------------------------ endpoints
+    async def expose(self, job_id: int, port: int, hub, sb=None) -> dict:
+        """A URL for the job's port: the provider's own way (a Modal tunnel, a Daytona preview, an owned server's
+        SSH forward, a docker machine's IP), else an `ssh -N -L` to 127.0.0.1:port on the machine (Vast, RunPod)."""
+        rj = self.jobs.get(job_id)
+        m = self.machines.get(rj.machine) if rj else None
+        if m is None:
+            raise RunnerError(f"the {self.name} machine of J{job_id} is gone")
+        key = f"j{job_id}:{port}"
+        if hasattr(self.provider, "endpoint"):
+            rec = await self.provider.endpoint(m.id, port, hub, key)
+        else:
+            t = await self.transport(m)
+            if not hasattr(t, "forward_argv"):
+                raise RunnerError(f"backend {self.name} cannot expose ports")
+            lport = await hub.ssh_forward(key, lambda lp: t.forward_argv(hub.bind, lp, "127.0.0.1", port))
+            rec = {"kind": "ssh-proc", "key": key, "url": hub.url(lport), "lport": lport}
+        return dict(rec, backend=self.name, machine=m.id, port=port)
+
+    async def unexpose(self, job_id: int, rec: dict, hub):
+        if hasattr(self.provider, "close_endpoint"):
+            await self.provider.close_endpoint(rec, hub)
 
     async def reattach(self, job_id: int, name: str):
         if job_id in self.jobs:

@@ -19,6 +19,7 @@ import os
 import time
 
 from .remote import PodBackend
+from .runner import RunnerError
 
 
 class Backends:
@@ -55,9 +56,29 @@ class Backends:
         r = self._by_gpu(uuid)
         return r.preference(l, uuid) if r else 1
 
+    def sandbox_image_of(self, backend: str) -> bool:
+        """Do this remote backend's machines run the caller's sandbox image by default (`image: sandbox`)?"""
+        r = next((r for r in self.remotes if r.name == backend), None)
+        return bool(r is not None and r.sandbox_image)
+
     def image_of(self, backend: str) -> str:
         r = next((r for r in self.remotes if r.name == backend), None)
         return "" if r is None else ("your sandbox's own image" if r.sandbox_image else r.image)
+
+    # ------------------------------------------------------------- named images and dollars (remote backends)
+    def images_of(self, backend: str) -> dict[str, dict]:
+        """Named images a remote backend offers (name -> spec); {} for local (the coordinator has local's)."""
+        r = next((r for r in self.remotes if r.name == backend), None)
+        return dict(r.images) if r is not None else {}
+
+    def rate_estimate(self, backend: str, gpus: int) -> tuple[float | None, str]:
+        r = next((r for r in self.remotes if r.name == backend), None)
+        return r.rate_estimate(gpus) if r is not None else (None, "unknown backend")
+
+    def lease_rate(self, l: dict) -> tuple[float | None, str] | None:
+        """A granted lease's $/hour from its remote backend (None: a local lease; the coordinator prices those)."""
+        r = self._by_gpu(l["gpu_uuids"][0]) if l.get("gpu_uuids") else None
+        return r.lease_rate(l) if r is not None else None
 
     def host_of(self, backend: str) -> str | None:
         """The SSH target of an owned server's backend (provider ssh); None for rented ones."""
@@ -202,13 +223,19 @@ class Backends:
         return None
 
     async def start(self, job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=False, pretaken=False,
-                    sync=()):
+                    sync=(), image=None, workspace=True, files=None, outputs=()):
+        """image: a named image's spec for a local job (`local.images`); a remote machine already runs its lease's.
+        workspace=False (files, outputs): a job without a workspace, on a remote machine only (gpulake.files)."""
         r = self._by_gpu(gpu_uuids[0]) if gpu_uuids else None
         if r is None:   # a local job sees the sandbox's files: nothing to copy
+            if not workspace:
+                raise RunnerError("a job without a workspace runs on a remote machine, not on this host's GPUs")
+            kw = {"image": image} if image else {}
             return await self.local.start(job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user,
-                                          snapshot=snapshot, pretaken=pretaken)
+                                          snapshot=snapshot, pretaken=pretaken, **kw)
+        kw = {} if workspace else {"workspace": False, "files": files, "outputs": list(outputs or [])}
         return await r.start(job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=snapshot,
-                             pretaken=pretaken, sync=sync)
+                             pretaken=pretaken, sync=sync, **kw)
 
     async def signal(self, name, sig):
         await self._by_name(name).signal(name, sig)
@@ -221,6 +248,28 @@ class Backends:
 
     async def reattach(self, job_id, name):
         await self._by_name(name).reattach(job_id, name)
+
+    # ------------------------------------------------------------- endpoints (job ports as URLs)
+    def declares_ports(self, uuid: str) -> bool:
+        """Must a lease on this GPU declare its ports when requested (its machine opens them only at creation)?"""
+        r = self._by_gpu(uuid)
+        return bool(r and getattr(r.provider, "declare_ports", False))
+
+    async def expose(self, job_id, port, hub, sb):
+        r = self._by_job(job_id)
+        if r is self.local:
+            if not hasattr(self.local, "expose"):
+                raise RuntimeError("local jobs cannot expose ports here")
+            return await self.local.expose(job_id, port, hub, sb)
+        return await r.expose(job_id, port, hub, sb)
+
+    async def unexpose(self, job_id, rec, hub):
+        """rec (what expose() returned) names its backend: the job itself may be gone by now."""
+        r = next((r for r in self.remotes if r.name == rec.get("backend")), None)
+        if r is not None:
+            await r.unexpose(job_id, rec, hub)
+        elif hasattr(self.local, "unexpose"):
+            await self.local.unexpose(job_id, rec, hub)
 
     async def list_job_containers(self):
         d = await self.local.list_job_containers()
@@ -250,7 +299,10 @@ class Backends:
                         **({"host": r.provider.conn.target} if r.owned else {}),
                         "spent_usd": round(r.spend(), 2), "spend_limit_usd": r.spend_limit or None,
                         "health": r.health(),
+                        **({"images": {k: v["image"] for k, v in r.images.items()}} if r.images else {}),
+                        **({"usd_per_gpu_hour": r.usd_per_gpu_hour} if r.usd_per_gpu_hour is not None else {}),
                         "machines": [{"id": m.id, "gpus": m.slots, "state": m.state, "lease": m.lease,
+                                      "image": m.image, **({"image_name": m.image_name} if m.image_name else {}),
                                       "owner": m.owner, "usd_per_hour": m.cost_per_hr, "error": m.error or None,
                                       **({"from_env": m.env} if m.env else {})}
                                      for m in r.machines.values()],
@@ -271,4 +323,5 @@ def build(cfg: dict, local_inventory, local_runner, on_exit) -> Backends:
         remotes.append(PodBackend(name, bc, 1000 * (k + 1), cfg["server"]["log_dir"], state_dir,
                                   cfg["server"]["instance"], on_exit,
                                   stop_timeout=int(cfg["runner"].get("stop_timeout", 30)), local=local_runner))
+        remotes[-1].outputs_max_mb = float(cfg["runner"].get("outputs_max_mb", 4096))
     return Backends(local_inventory, local_runner, remotes)

@@ -13,12 +13,19 @@ import secrets
 import time
 from dataclasses import dataclass
 
-from .config import parse_duration
+from . import files as jobfiles, spend
+from .config import parse_duration, parse_images
+from .endpoints import HUB_KINDS, EndpointHub, parse_ports
 from .inventory import resolve
-from .policy import Decision, Policy, usage
+from .policy import Budget, Decision, Policy, usage
 from .runner import GpuFault, MachineUnavailable, GONE, RunnerError, Sandbox
 
 LOST = "machine lost: "   # (gpulake.remote.LOST) a job error meaning the machine failed, not the job
+ENDPOINT_NOTE = ("`endpoints` (also in `gpurun job J`) maps each exposed port to a URL, open while the job runs. "
+                 "Make your server listen on 0.0.0.0 (not 127.0.0.1) at that port; the URL answers once it is up, "
+                 "so poll it (e.g. its /health).")
+
+JOB_WORK = "/gpulake/jobs"   # a job without a workspace runs in JOB_WORK/J<id> on its machine unless it gives a cwd
 
 log = logging.getLogger("gpulake")
 
@@ -148,6 +155,24 @@ class Coordinator:
         self._last_sample = 0.0
         self._last_sample_prune = 0.0
         self._tasks: set[asyncio.Task] = set()
+        # job endpoints (expose): coordinator-side ports, and per job the task opening them and a lock that keeps
+        # opening and closing apart
+        self.hub = EndpointHub(cfg["server"], cfg["server"].get("log_dir", ""))
+        self._ep_tasks: dict[int, asyncio.Task] = {}
+        self._ep_locks: dict[int, asyncio.Lock] = {}
+        self._ep_closing: set[int] = set()
+        # this host's GPUs as a backend: named images local jobs may run in, and what a GPU-hour costs (USD caps)
+        lc = cfg.get("local") or {}
+        self.local_images = parse_images(lc.get("images"), "local")
+        self.local_rate = float(lc.get("usd_per_gpu_hour", 0) or 0)
+        # jobs without a workspace (gpulake.files): uploaded inputs and the outputs brought back
+        rc = cfg["runner"]
+        self.files_max = int(float(rc.get("files_max_mb", 512)) * 2**20)
+        self.files_ttl = parse_duration(rc.get("files_ttl", "1h"))
+        self.outputs_keep = parse_duration(rc.get("outputs_keep", "24h"))
+        db = cfg["server"]["db"]
+        self.upload_dir = os.path.join(cfg["server"]["log_dir"] if db == ":memory:" else
+                                       os.path.dirname(os.path.abspath(db)), "uploads")
         self.refresh_inventory()
         self._seed_pool()
 
@@ -177,7 +202,8 @@ class Coordinator:
     def create_token(self, user: str, agent: str, container: str | None = None, ttl: float | None = None,
                      host: bool = False) -> str:
         """Sandbox token (default): only accepted from its container (named here, or pinned on first use).
-        Host token: only accepted from this machine's loopback; cannot run jobs."""
+        Host token: only accepted from this machine's loopback; its leases on this host's GPUs are cooperative (it
+        runs on them itself), and its jobs run on remote machines without a workspace (files / outputs)."""
         if host and container:
             raise ApiError(400, "a host token cannot be bound to a container")
         tok = "gct_" + secrets.token_urlsafe(24)
@@ -392,7 +418,7 @@ class Coordinator:
         return d, denial
 
     def _insert_lease(self, p: Principal, gpus: int, d, purpose: str, autorun_job: int | None = None,
-                      want: tuple | None = None) -> int:
+                      want: tuple | None = None, ports: list[int] | None = None) -> int:
         now = self.clock()
         lid = self.store.x("INSERT INTO leases(user,agent,gpus,hours,purpose,state,priority,created,queued_at,"
                            "sandbox,autorun_job) VALUES(?,?,?,?,?,'queued',?,?,?,?,?)", p.user, p.agent, int(gpus),
@@ -401,18 +427,30 @@ class Coordinator:
         if want and (want[0] or want[1]):
             self.store.update_lease(lid, want_backends=json.dumps(want[0]) if want[0] else None,
                                     want_gpu_type=want[1])
+        if want and len(want) > 2 and want[2]:
+            self.store.update_lease(lid, image=want[2])
+        if want and len(want) > 3 and want[3]:
+            self.store.update_lease(lid, machine_only=1)
+        if ports:
+            self.store.update_lease(lid, ports=json.dumps(list(ports)))
+        est = self._estimate(p, int(gpus), want or (None, None, None))
+        if est is not None:   # (what a queued lease commits of a USD cap; priced exactly once granted)
+            self.store.update_lease(lid, usd_per_hour=est, usd_rate_src="estimate")
         log.info("L%d requested by %s/%s: %d GPU x %.2fh (%s)%s%s", lid, p.user, p.agent, gpus, d.hours, purpose,
                  f" to run J{autorun_job}" if autorun_job else "",
-                 f" on {want[0] or 'any backend'}{', ' + want[1] if want[1] else ''}" if want and any(want) else "")
+                 f" on {want[0] or 'any backend'}{', ' + want[1] if want[1] else ''}"
+                 f"{', image ' + want[2] if len(want) > 2 and want[2] else ''}" if want and any(want) else "")
         return lid
 
     # ---------------------------------------------------------------- where a lease may run
     def backend_names(self) -> list[str]:
         return ["local"] + [r.name for r in getattr(self.runner, "remotes", [])]
 
-    def _want(self, backend=None, gpu_type=None) -> tuple:
-        """An agent's choice of backends ("runpod", "local,vast", ["vast"]) and GPU type ("4090", "H200", "8.9",
-        "sm_89"), checked. (None, None): the scheduler picks."""
+    def _want(self, backend=None, gpu_type=None, image=None, machine_only=False) -> tuple:
+        """An agent's choice of backends ("runpod", "local,vast", ["vast"]), GPU type ("4090", "H200", "8.9",
+        "sm_89") and named image (one of the backends' `images`), checked. (None, None, None, False): the scheduler
+        picks (and machines run their backend's default image). machine_only: a job without a workspace, which runs
+        only on remote machines (not this host's GPUs)."""
         names = None
         if backend:
             names = [x.strip() for x in (backend.split(",") if isinstance(backend, str) else backend) if x.strip()]
@@ -420,7 +458,38 @@ class Coordinator:
             if bad:
                 raise ApiError(400, f"unknown backend {', '.join(bad)}; this server has: "
                                     f"{', '.join(self.backend_names())} (omit it to let the scheduler pick)")
-        return names or None, (str(gpu_type).strip() or None) if gpu_type else None
+        img = None
+        if image is not None and str(image).strip():
+            img = str(image).strip()
+            offers = {b: self._images_of(b) for b in self.backend_names()}
+            having = [b for b, imgs in offers.items() if img in imgs]
+            known = ", ".join(f"{n} ({', '.join(b for b, i in offers.items() if n in i)})"
+                              for n in sorted({n for i in offers.values() for n in i})) or "none"
+            if not having:
+                raise ApiError(400, f"unknown image {img!r}; images here (and the backends offering them): {known}. "
+                                    f"Omit image to run in a backend's default image")
+            bad = [b for b in names or [] if b not in having]
+            if bad:
+                raise ApiError(400, f"image {img!r} is not offered by backend {', '.join(bad)}; it is offered by "
+                                    f"{', '.join(having)}")
+        return names or None, (str(gpu_type).strip() or None) if gpu_type else None, img, bool(machine_only)
+
+    def _sandbox_image(self, backend: str) -> bool:
+        """Do a remote backend's machines run the caller's sandbox image by default (`image: sandbox`)?"""
+        f = getattr(self.runner, "sandbox_image_of", None)
+        return bool(f(backend)) if f else False
+
+    def _images_of(self, backend: str) -> dict[str, dict]:
+        """Named images a backend offers: `local.images` for this host, `backends.<name>.images` for the others."""
+        if backend == "local":
+            return self.local_images
+        return self.runner.images_of(backend) if hasattr(self.runner, "images_of") else {}
+
+    @staticmethod
+    def _want_of(l: dict) -> tuple:
+        """What a lease asked for (backends, GPU type, image, machine only), to queue it again as it was."""
+        return (json.loads(l["want_backends"]) if l.get("want_backends") else None, l.get("want_gpu_type"),
+                l.get("image"), bool(l.get("machine_only")))
 
     @staticmethod
     def _type_ok(g, gpu_type: str | None) -> bool:
@@ -430,13 +499,23 @@ class Coordinator:
         cc = (getattr(g, "compute_cap", "") or "")
         return bool(t) and (t in (g.name or "").lower() or t == cc or t == "sm_" + cc.replace(".", ""))
 
-    def _gpu_ok(self, uuid: str, user: str, agent: str, want_backends, want_type) -> bool:
-        """May a lease of this agent, asking for these backends / GPU type, get this GPU?"""
+    def _gpu_ok(self, uuid: str, user: str, agent: str, want_backends, want_type, image=None, machine_only=False,
+                sandboxless=False) -> bool:
+        """May a lease of this agent, asking for these backends / GPU type / named image, get this GPU?
+        machine_only: a job without a workspace (remote machines only). sandboxless: a host token's lease, which
+        has no sandbox image for a backend whose machines run the sandbox's own image (`image: sandbox`)."""
         b = self._group(uuid)
         allowed = self.policy.agent_limits(user, agent).backends
         if allowed is not None and b not in allowed:
             return False
         if want_backends and b not in want_backends:
+            return False
+        if image and image not in self._images_of(b):
+            return False
+        if b == "local":
+            if machine_only:
+                return False
+        elif sandboxless and not image and self._sandbox_image(b):
             return False
         return self._type_ok(self.gpus.get(uuid), want_type) if want_type else True
 
@@ -452,8 +531,7 @@ class Coordinator:
         self.store.update_job(jid, state="queued", started=None, setup_s=None)
         p = Principal(l["user"], l["agent"], "", l["sandbox"])
         nl = self._insert_lease(p, l["gpus"], Decision(True, hours=l["hours"]), l["purpose"], autorun_job=jid,
-                                want=(json.loads(l["want_backends"]) if l["want_backends"] else None,
-                                      l["want_gpu_type"]))
+                                want=self._want_of(l), ports=self._lease_ports(l))
         self.store.update_lease(nl, queued_at=0)          # first in line: it already waited once
         self._avoid[nl] = set(l["gpu_uuids"])
         self.store.update_job(jid, lease_id=nl)
@@ -617,8 +695,8 @@ class Coordinator:
         return out
 
     def _lease_gpu_ok(self, l: dict, uuid: str) -> bool:
-        wb = json.loads(l["want_backends"]) if l.get("want_backends") else None
-        return self._gpu_ok(uuid, l["user"], l["agent"], wb, l.get("want_gpu_type"))
+        return self._gpu_ok(uuid, l["user"], l["agent"], *self._want_of(l),
+                            sandboxless=l.get("sandbox", "") is None)
 
     def _unfit(self, p: Principal, gpus: int, want: tuple) -> dict | None:
         """A denial when no machine in the pool could ever give this request its GPUs."""
@@ -626,14 +704,24 @@ class Coordinator:
             return None   # simply more GPUs than the pool has: the policy's own denial says so
         sizes: dict[str, int] = {}
         for r in self.pool():
-            if r["state"] == "active" and self._gpu_ok(r["uuid"], p.user, p.agent, *want):
+            if r["state"] == "active" and self._gpu_ok(r["uuid"], p.user, p.agent, *want,
+                                                       sandboxless=p.container is None):
                 sizes[self._group(r["uuid"])] = sizes.get(self._group(r["uuid"]), 0) + 1
         if max(sizes.values(), default=0) >= gpus:
             return None
         asked = " and ".join(x for x in (f"backend {', '.join(want[0])}" if want[0] else "",
-                                         f"GPU type {want[1]!r}" if want[1] else "") if x) or "your allowed backends"
+                                         f"GPU type {want[1]!r}" if want[1] else "",
+                                         f"image {want[2]!r}" if len(want) > 2 and want[2] else "") if x) \
+            or "your allowed backends"
         if want[0] and "local" in want[0] and not self.has_local_gpus():
             asked += " (this server has no GPUs of its own: all its GPUs are on other machines)"
+        if len(want) > 3 and want[3]:
+            asked += (" on a remote machine (a job without a workspace runs in an image on a remote backend, not on "
+                      "this host's GPUs)")
+        if p.container is None and any(self._sandbox_image(b) for b in self.backend_names() if b != "local") \
+                and not (len(want) > 2 and want[2]):
+            asked += (" (backends whose machines run the caller's sandbox image need a named `image` for a host "
+                      "token)")
         return {"state": "denied", "retryable": False,
                 "reason": f"no machine here has {gpus} GPU(s) matching {asked}"
                           + (f" (most: {max(sizes.values())})" if sizes else ""),
@@ -642,20 +730,171 @@ class Coordinator:
                         "--gpu-type to let the scheduler pick"}
 
     def request(self, p: Principal, gpus: int, hours: float, purpose: str = "", backend=None,
-                gpu_type=None) -> dict:
-        want = self._want(backend, gpu_type)
+                gpu_type=None, ports=None, image=None) -> dict:
+        """ports: TCP ports jobs on this lease may expose (`expose`). Needed up front on backends that open them
+        when the machine is created (Modal, Daytona); elsewhere optional (if given, jobs may expose only these).
+        image: a named image (a backend's `images`) the lease's machine, or local jobs, run in."""
+        ports = self._ports_arg(ports, "ports")
+        want = self._want(backend, gpu_type, image)
         unfit = self._unfit(p, int(gpus), want)
         if unfit:
             return unfit
         d, denial = self._admit(p, gpus, hours)
         if denial:
             return denial
-        lid = self._insert_lease(p, gpus, d, purpose, want=want)
+        want, usd_notes, denial = self._admit_usd(p, int(gpus), d.hours, want)
+        if denial:
+            return denial
+        lid = self._insert_lease(p, gpus, d, purpose, want=want, ports=ports)
         self.schedule()
         v = self.lease_view(self.store.lease(lid))
-        if d.notes:
-            v["notes"] = d.notes
+        if d.notes or usd_notes:
+            v["notes"] = d.notes + usd_notes
         return v
+
+    # ---------------------------------------------------------------- dollars (gpulake.spend)
+    def _rate(self, backend: str, gpus: int) -> tuple[float | None, str]:
+        """$/hour of a lease of `gpus` GPUs on a backend, before it is granted (an estimate for rented machines)."""
+        if backend == "local":
+            return self.local_rate * gpus, "config"
+        if hasattr(self.runner, "rate_estimate"):
+            return self.runner.rate_estimate(backend, gpus)
+        return None, "unknown"
+
+    def _lease_rate(self, l: dict) -> tuple[float | None, str] | None:
+        """A granted lease's $/hour: its backend's config price, or its machine's (estimated until it exists)."""
+        if not l.get("gpu_uuids"):
+            return None
+        if self._group(l["gpu_uuids"][0]) == "local":
+            return self.local_rate * len(l["gpu_uuids"]), "config"
+        r = self.runner.lease_rate(l) if hasattr(self.runner, "lease_rate") else None
+        return r
+
+    def _candidates(self, p: Principal, gpus: int, want: tuple) -> list[str]:
+        """Backends that could give this request its GPUs (in one machine), in pool order."""
+        sizes: dict[str, int] = {}
+        for r in self.pool():
+            if r["state"] == "active" and self._gpu_ok(r["uuid"], p.user, p.agent, *want,
+                                                       sandboxless=p.container is None):
+                b = self._group(r["uuid"])
+                sizes[b] = sizes.get(b, 0) + 1
+        return [b for b, n in sizes.items() if n >= gpus]
+
+    def _estimate(self, p: Principal, gpus: int, want: tuple) -> float | None:
+        """What a queued lease commits per hour: the dearest known rate among the backends it could get."""
+        rates = [r for r, _ in (self._rate(b, gpus) for b in self._candidates(p, gpus, want)) if r is not None]
+        return max(rates) if rates else None
+
+    def usd_cap(self, user: str, agent: str = "") -> dict | None:
+        return self.store.one("SELECT * FROM usd_caps WHERE user=? AND agent=?", user, agent)
+
+    def set_usd_cap(self, user: str, agent: str = "", usd: float | None = None, window: float = 0.0) -> dict | None:
+        """An admin's USD cap on an agent (agent: its name; set with the agent's token, for one run) or on a user
+        (agent ''). It counts what leases cost from now on (and within `window`, if given). usd None: removed."""
+        if usd is None:
+            self.store.x("DELETE FROM usd_caps WHERE user=? AND agent=?", user, agent)
+            return None
+        if float(usd) < 0:
+            raise ApiError(400, "usd must be >= 0")
+        self.store.x("INSERT OR REPLACE INTO usd_caps(user,agent,usd,window,since) VALUES(?,?,?,?,?)", user, agent,
+                     float(usd), float(window or 0), self.clock())
+        log.info("USD cap for %s: $%.2f%s", f"{user}/{agent}" if agent else f"user {user}", float(usd),
+                 f" per {window / 86400:g} d" if window else " from now on")
+        return self.usd_cap(user, agent)
+
+    def _usd_leases(self, user: str, agent: str | None, since: float) -> list[dict]:
+        where = f"user=? AND (state IN {OPEN} OR (granted IS NOT NULL AND (ended IS NULL OR ended > ?)))"
+        if agent is not None:
+            return self.store.leases(where + " AND agent=?", user, since, agent)
+        return [l for l in self.store.leases(where, user, since) if not self.policy.user_exempt(user, l["agent"])]
+
+    def _usd_budgets(self, user: str, agent: str) -> list[tuple[str, Budget, list[dict]]]:
+        """(scope, budget, leases counted) for every USD cap on this agent: the policy's `budgets: [{usd, window}]`
+        for the agent and its user, and the caps an admin set (gpuctl token create --usd, gpuctl cap)."""
+        now = self.clock()
+        out = []
+        for scope, who, lim in (("agent", agent, self.policy.agent_limits(user, agent)),
+                                ("user", None, self.policy.user_limits(user, agent))):
+            bs = [b for b in lim.budgets if b.usd is not None]
+            if scope == "agent" or not self.policy.user_exempt(user, agent):
+                cap = self.usd_cap(user, agent if scope == "agent" else "")
+                if cap:
+                    bs.append(Budget(0.0, cap["window"], usd=cap["usd"], since=cap["since"]))
+            if bs:
+                start = min(spend.window_start(b, now) for b in bs)
+                ls = self._usd_leases(user, who, start if start > 0 else 0.0)
+                out += [(scope, b, ls) for b in bs]
+        return out
+
+    def _usd_state(self, user: str, agent: str) -> list[tuple]:
+        now = self.clock()
+        out = []
+        for scope, b, ls in self._usd_budgets(user, agent):
+            s, c = spend.spent(ls, b, now), spend.committed(ls, now)
+            out.append((scope, b, s, c, b.usd - s - c))
+        return out
+
+    def _admit_usd(self, p: Principal, gpus: int, hours: float, want: tuple) -> tuple[tuple, list[str], dict | None]:
+        """USD caps: a request is admitted on the backends whose rate x hours fits what is left of every cap (free
+        GPUs always fit). Returns (want, narrowed to those backends when only some fit; notes; denial)."""
+        caps = self._usd_state(p.user, p.agent)
+        if not caps:
+            return want, [], None
+        want = tuple(want) + (None,) * (3 - len(want))
+        cands = self._candidates(p, gpus, want)
+        rates = {b: self._rate(b, gpus) for b in cands}
+        tight = min(c[4] for c in caps)
+        ok = [b for b in cands if spend.fits(rates[b][0], hours, tight)]
+        f = spend.fmt_usd
+        if ok:
+            notes = []
+            if len(ok) < len(cands):
+                notes.append(f"limited to backend {', '.join(ok)}: on {', '.join(b for b in cands if b not in ok)} "
+                             f"this request would cost more than is left of your $ cap ({f(max(tight, 0))})")
+                want = (ok,) + want[1:]
+            unknown = [b for b in ok if rates[b][0] is None]
+            if unknown:
+                notes.append(f"the price on {', '.join(unknown)} is known once its machine starts; your $ cap is "
+                             f"enforced as the lease's cost accrues")
+            return want, notes, None
+        scope, b, s, c, rem = min(caps, key=lambda x: x[4])
+        rem = max(rem, 0.0)
+        costs, fit_txt, fit_list = [], [], []
+        for bk in cands:
+            r = rates[bk][0]
+            if not r:
+                continue
+            costs.append(f"{f(r * hours)} on {bk} ({f(r / gpus)}/GPU-h)")
+            h = rem / r
+            g = int(rem / (r / gpus * hours)) if hours > 0 else 0
+            fit_list.append({"backend": bk, "usd_per_gpu_hour": round(r / gpus, 4),
+                             "max_hours_with_these_gpus": round(h, 3), "max_gpus_for_these_hours": min(g, gpus)})
+            if h >= self.policy.min_hours:
+                fit_txt.append(f"{gpus} GPU(s) for {h * 60:.0f} min on {bk}")
+            elif g >= 1:
+                fit_txt.append(f"{g} GPU(s) for {hours:g} h on {bk}")
+        msg = (f"{scope} $ cap {b.label()} would be exceeded: spent {f(s)}, committed by open leases {f(c)}, "
+               f"remaining {f(rem)}; this request ({gpus} GPU x {hours:g} h) would cost {' or '.join(costs) or '?'}.")
+        msg += (f" What fits now: {'; '.join(fit_txt)}." if fit_txt else
+                " Nothing paid fits now" + ("; release or finish your open leases first." if c > spend.EPS else "."))
+        have = {self._group(r["uuid"]) for r in self.pool() if r["state"] == "active"}
+        free = [x for x in self.backend_names() if x in have and x not in cands and self._rate(x, gpus)[0] == 0]
+        if free:
+            msg += f" Free backends (not charged): {', '.join(free)}."
+        return want, [], {"state": "denied", "reason": msg, "retryable": c > spend.EPS or bool(b.window),
+                          "fits": fit_list, "budgets": self.budgets(p)}
+
+    def _check_usd_extend(self, l: dict, hours: float) -> str | None:
+        r = spend.rate(l)
+        if r <= 0:
+            return None
+        for scope, b, s, c, rem in self._usd_state(l["user"], l["agent"]):
+            if r * hours > rem + spend.EPS:
+                rem = max(rem, 0.0)
+                return (f"{scope} $ cap {b.label()}: extending L{l['id']} by {hours:g} h would cost "
+                        f"{spend.fmt_usd(r * hours)} at {spend.fmt_usd(r)}/h, but only {spend.fmt_usd(rem)} is left "
+                        f"(spent {spend.fmt_usd(s)}, committed {spend.fmt_usd(c)}): it fits {rem / r * 60:.0f} min")
+        return None
 
     async def wait(self, p: Principal, lid, wait_s: float) -> dict:
         l = self.own_lease(p, lid)
@@ -674,6 +913,10 @@ class Coordinator:
         waiting = len(self.store.leases("state='queued' AND gpus<=?", self.capacity()))
         d = self.policy.check_extend(l, float(hours), self._scope_leases(p.user, p.agent),
                                      self._user_leases(p.user, p.agent), waiting, now)
+        if d.ok:
+            why = self._check_usd_extend(l, float(hours))
+            if why:
+                d = Decision(False, reason=why)
         if not d.ok:
             v = self.lease_view(l)
             v.update(extended=False, reason=d.reason, retry_at=iso(d.retry_at))
@@ -702,6 +945,8 @@ class Coordinator:
         for u in l["gpu_uuids"]:
             self.released_at[u] = now
         for j in self.store.jobs("lease_id=? AND state IN ('starting','running')", l["id"]):
+            if j.get("expose"):   # at once, not when the job has stopped: the lease is over
+                self._close_endpoints_soon(j["id"], f"L{l['id']} {state}")
             if j["container"]:
                 self.spawn(self.runner.stop(j["container"]))
             elif j["state"] == "starting" and hasattr(self.runner, "abort_start") and \
@@ -847,6 +1092,59 @@ class Coordinator:
     def _granted_hook(self, lid: int):
         if hasattr(self.runner, "lease_granted"):
             self.runner.lease_granted(self.store.lease(lid))
+        self._price(self.store.lease(lid))
+
+    def _price(self, l: dict):
+        """Keep a granted lease's rate current: its backend's price, then its machine's once that exists."""
+        r = self._lease_rate(l)
+        if r is None:
+            return
+        rate, src = r
+        if rate is None and l.get("usd_per_hour") is not None:
+            return   # (keep the estimate it was admitted with until the machine's price is known)
+        if (rate, src) != (l.get("usd_per_hour"), l.get("usd_rate_src")):
+            self.store.update_lease(l["id"], usd_per_hour=rate, usd_rate_src=src)
+            if rate is not None and l.get("usd_per_hour") is not None and abs(rate - l["usd_per_hour"]) > 1e-9:
+                log.info("L%d: $%.4f/h (%s)", l["id"], rate, src)
+
+    def _enforce_usd(self, now: float):
+        """USD caps on running leases. When what the paid leases of a cap's scope will cost by their expiry would go
+        past the cap, they are cut short to the time the cap is reached (their agent is told, and jobs that asked
+        for a pre-expiry signal get it before then); once spent reaches the cap they are reclaimed (queued paid
+        leases of the scope are cancelled). Leases of rate 0 are never touched."""
+        paid = [l for l in self.store.leases("state='granted'") if spend.rate(l) > 0]
+        done = set()
+        for u, a in sorted({(l["user"], l["agent"]) for l in paid}):
+            for scope, b, ls in self._usd_budgets(u, a):
+                key = (scope, u, a if scope == "agent" else "", b.label())
+                if key in done:
+                    continue
+                done.add(key)
+                s = spend.spent(ls, b, now)
+                if s >= b.usd - spend.EPS:
+                    why = f"{scope} $ cap {b.label()} reached (spent {spend.fmt_usd(s)})"
+                    for l in ls:
+                        cur = self.store.lease(l["id"])
+                        if cur["state"] in ("queued", "granted") and spend.rate(cur) > 0:
+                            self.end_lease(cur, "reclaimed" if cur["state"] == "granted" else "cancelled", why)
+                    continue
+                running = [l for l in ls if l["state"] == "granted" and spend.rate(l) > 0 and l["claimed"] is not None]
+                bn = spend.burn(running)
+                if not running or bn <= 0:
+                    continue
+                if s + spend.committed(running, now) <= b.usd + spend.EPS:
+                    continue
+                t_cap = now + (b.usd - s) / bn * 3600
+                for l in running:
+                    if l["expires"] > t_cap + 1:
+                        note = (f"L{l['id']} now ends at {iso(t_cap)[11:16]} (was {iso(l['expires'])[11:16]}): the "
+                                f"{scope} $ cap {b.label()} is reached then at the rate your paid leases cost "
+                                f"({spend.fmt_usd(bn)}/h; spent {spend.fmt_usd(s)} so far). Save your work before; "
+                                f"it is stopped at the cap.")
+                        self.store.update_lease(l["id"], expires=t_cap, cap_note=note, cap_notified=0)
+                        log.info("L%d (%s/%s): cut to %s by the %s $ cap %s", l["id"], l["user"], l["agent"],
+                                 iso(t_cap), scope, b.label())
+                        self.notify()
 
     # ================================================================ enforcement loop
     async def tick(self):
@@ -867,6 +1165,9 @@ class Coordinator:
                     log.info("J%d: client detached for %.0fs; stopping", j["id"], now - since)
                     self.detached_at[j["id"]] = math.inf
                     self.spawn(self.runner.stop(j["container"]))
+        for l in self.store.leases("state='granted'"):
+            self._price(l)
+        self._enforce_usd(now)
         self._send_expiry_signals(now)
         self._move_off_booting()
         for l in self.store.leases("state='granted'"):
@@ -899,6 +1200,7 @@ class Coordinator:
         if time.monotonic() - self._last_liveness > 30:
             self._last_liveness = time.monotonic()
             await self._sandbox_liveness()
+            self._prune_files(now)
             if hasattr(self.runner, "prune_logs"):
                 self.runner.prune_logs()
             if hasattr(self.runner, "prune_snapshots"):
@@ -953,7 +1255,9 @@ class Coordinator:
                 # a process that exited between the NVML listing and its attribution is nobody's: counting
                 # it as foreign would make the GPU sit out a settle period after this lease for nothing
                 procs = [(p, m) for p, m in g.procs if owner.get(p) != GONE]
-                if l["sandbox"] is None:
+                # (a host token's lease on a remote machine is not cooperative: only its jobs run there)
+                coop = l["sandbox"] is None and self._group(u) == "local"
+                if coop:
                     # cooperative lease (host token): the agent runs on the GPU directly, so its processes
                     # can't be told apart from anyone else's; all of them count as its own, except other
                     # leases' job containers
@@ -968,7 +1272,7 @@ class Coordinator:
                     if mem == 0:  # NVML did not report per-process memory
                         mem = max(g.mem_used_mib - sum(m for _, m in mine if m > 0), 0)
                     found.append({"gpu": g.index, "uuid": u, "processes": len(other), "mem_mib": mem})
-                elif not g.procs and g.mem_used_mib >= self.busy_mem and l["sandbox"] is not None:
+                elif not g.procs and g.mem_used_mib >= self.busy_mem and not coop:
                     # memory in use but no process visible (e.g. one in a PID namespace NVML can't map).
                     # The same shows for a moment while a CUDA process starts or exits (e.g. the lease's own
                     # job running nvcc -arch=native, ncu, nsys), so only a lasting state counts.
@@ -1056,12 +1360,19 @@ class Coordinator:
             if c and c[1] and l and l["state"] == "granted":
                 await self.runner.reattach(j["id"], c[0])
                 log.info("reattached J%d (%s)", j["id"], c[0])
+                if j.get("expose") and j["state"] == "running":
+                    self._open_endpoints_soon(j["id"], reopen=True)
             else:
                 if c:
                     await self.runner.remove(c[0])
                 self.store.update_job(j["id"], state="lost", ended=self.clock(), error="lost across restart")
         for jid, (name, _) in conts.items():
             await self.runner.remove(name)
+        # endpoints of jobs that are no longer running (ended while the coordinator was down, or lost): close what
+        # may be left of them
+        for j in self.store.jobs("endpoints IS NOT NULL AND state NOT IN ('queued','starting','running')"):
+            if any(r.get("state") in ("ready", "opening") for r in self._ep_recs(j["id"]).values()):
+                self._close_endpoints_soon(j["id"], "the job is no longer running")
         for l in self.store.leases("state='granted' AND autorun_job IS NOT NULL"):
             j = self.store.job(l["autorun_job"])
             if j and j["state"] == "queued":
@@ -1080,10 +1391,17 @@ class Coordinator:
     async def submit_job(self, p: Principal, lid, argv: list[str], cwd: str | None = None,
                          env: dict | None = None, user: str | None = None, detach: bool = False,
                          notify_signal: str | None = None, notify_before: float | None = None,
-                         snapshot: bool | None = None, sync=None) -> dict:
+                         snapshot: bool | None = None, sync=None, expose=None, workspace: bool | None = None,
+                         files: str | None = None, outputs=None) -> dict:
         """notify_signal: opt-in signal (e.g. USR1) sent to the job's main process notify_before seconds
         before the lease expires, so it can checkpoint. Unhandled, most signals terminate a process.
-        snapshot: start the job from a snapshot of the sandbox's filesystem (default: runner.snapshot)."""
+        snapshot: start the job from a snapshot of the sandbox's filesystem (default: runner.snapshot).
+        expose: TCP ports of the job to open as endpoints (URLs in the job's view) while it runs.
+        workspace=False (always for a host token): the job runs on the lease's remote machine in its image, with
+        no sandbox files copied; files (an upload id, POST /v1/files) is unpacked in its working directory, and
+        outputs (paths relative to it) are brought back when it exits (GET /v1/jobs/J/outputs)."""
+        expose = self._ports_arg(expose, "expose")
+        workspace, files, outputs = self._job_mode(p, workspace, files, outputs, sync)
         l = self.own_lease(p, lid)
         if l["state"] == "queued" and l["id"] in self._lease_notes:
             # the coordinator moved this lease (its machine was lost): wait for its new GPUs, then run there
@@ -1102,6 +1420,8 @@ class Coordinator:
                                 "submit another job, or request a lease")
         if not argv or not all(isinstance(a, str) for a in argv):
             raise ApiError(400, "argv must be a non-empty list of strings")
+        if expose:
+            self._check_expose(l, expose)
         if notify_signal:
             notify_signal = norm_signal(notify_signal)
             notify_before = float(notify_before if notify_before is not None else self.notify_before)
@@ -1109,27 +1429,48 @@ class Coordinator:
                 raise ApiError(400, "notify_before must be in (0, 3600] seconds")
         else:
             notify_signal, notify_before = None, None
-        if not p.container:
-            raise ApiError(400, "cannot run jobs: this token is not bound to a sandbox container "
-                                "(jobs are started next to the calling container)")
-        sb = await self.sandbox(p.container, max_age=0)
-        if sb is None or not sb.running:
-            raise ApiError(409, f"sandbox container {p.container!r} is not running")
-        cwd = cwd or sb.workdir
-        snapshot = self._snapshot_choice(snapshot, env, sb)
-        warnings = self._cwd_warnings(cwd, sb, snapshot)
-        if l["gpu_uuids"] and self._group(l["gpu_uuids"][0]) != "local":
-            warnings = []   # a remote job copies its working directory: the local-sharing warnings don't apply
-        if env is None:
-            env = dict(e.split("=", 1) for e in sb.env if "=" in e)
-        # A sandbox that runs as a non-root user can't ask for another user (e.g. root) in its jobs.
-        if user is None or (sb.user and sb.user.split(":")[0] not in ("0", "root")):
-            user = sb.user
+        if not workspace:
+            if not l["gpu_uuids"] or self._group(l["gpu_uuids"][0]) == "local":
+                raise ApiError(400, self._local_no_workspace(p, l))
+            sb, user, warnings = None, None, []
+            cwd = self._machine_cwd(cwd)
+            if snapshot:
+                warnings.append("--snapshot does not apply: a job without a workspace runs in the machine's image "
+                                "and gets only its `files`")
+            snapshot, env = False, dict(env or {})   # (only what the caller set for the job: no sandbox env)
+        else:
+            if not p.container:
+                raise ApiError(400, "cannot run jobs: this token is not bound to a sandbox container "
+                                    "(jobs are started next to the calling container)")
+            sb = await self.sandbox(p.container, max_age=0)
+            if sb is None or not sb.running:
+                raise ApiError(409, f"sandbox container {p.container!r} is not running")
+            cwd = cwd or sb.workdir
+            asked_snapshot = snapshot
+            snapshot = self._snapshot_choice(snapshot, env, sb)
+            warnings = self._cwd_warnings(cwd, sb, snapshot)
+            if l["gpu_uuids"] and self._group(l["gpu_uuids"][0]) != "local":
+                warnings = []   # a remote job copies its working directory: the local-sharing warnings don't apply
+            elif l.get("image"):
+                if asked_snapshot:
+                    warnings.append(f"--snapshot does not apply: the job runs in image {l['image']!r}, not your "
+                                    f"sandbox's (it sees your sandbox's mounted volumes)")
+                snapshot = False
+            if env is None:
+                env = dict(e.split("=", 1) for e in sb.env if "=" in e)
+            # A sandbox that runs as a non-root user can't ask for another user (e.g. root) in its jobs.
+            if user is None or (sb.user and sb.user.split(":")[0] not in ("0", "root")):
+                user = sb.user
         now = self.clock()
         jid = self.store.x("INSERT INTO jobs(lease_id,user,agent,argv,cwd,detach,state,created,started,"
-                           "notify_signal,notify_before,snapshot) VALUES(?,?,?,?,?,?,'starting',?,?,?,?,?)",
+                           "notify_signal,notify_before,snapshot,expose,workspace,files,outputs) "
+                           "VALUES(?,?,?,?,?,?,'starting',?,?,?,?,?,?,?,?,?)",
                            l["id"], p.user, p.agent, json.dumps(argv), cwd, int(bool(detach)), now, now,
-                           notify_signal, notify_before, int(snapshot))
+                           notify_signal, notify_before, int(snapshot), json.dumps(expose) if expose else None,
+                           int(workspace), files, json.dumps(outputs) if outputs else None)
+        if cwd is None:
+            cwd = f"{JOB_WORK}/J{jid}"
+            self.store.update_job(jid, cwd=cwd)
         self.store.update_lease(l["id"], last_active=now)
         sync = self._sync_paths(sync)
         for attempt in range(3):
@@ -1156,12 +1497,167 @@ class Coordinator:
             v = self.job_view(self.store.job(jid))
             v["warnings"] = warnings
             return v
+        t = self._ep_tasks.get(jid)
+        if t is not None:   # the endpoints usually open in a second or two: answer with their URLs
+            await asyncio.wait({t}, timeout=self.ep_reply_wait)
         v = self.job_view(self.store.job(jid))
         v["warnings"] = warnings + self.lease_view(self.store.lease(l["id"]))["warnings"]
         note = self.runner.job_note(jid) if hasattr(self.runner, "job_note") else None
         if note:
             v["notes"] = [note]
+        if expose:
+            v.setdefault("notes", []).append(ENDPOINT_NOTE)
         return v
+
+    # ---------------------------------------------------------------- jobs without a workspace (gpulake.files)
+    def _job_mode(self, p: Principal, workspace, files, outputs, sync=None) -> tuple[bool, str | None, list[str]]:
+        """(workspace, upload id, outputs) of a job, checked. A host token has no sandbox: its jobs never have a
+        workspace. A sandbox token's job has one unless it asks for none (or gives files / outputs)."""
+        try:
+            outputs = jobfiles.check_outputs(outputs)
+        except jobfiles.FilesError as e:
+            raise ApiError(e.status, e.msg) from None
+        if workspace is not None and not isinstance(workspace, bool):
+            raise ApiError(400, "workspace must be true or false")
+        if files is not None and (not isinstance(files, str) or not files.strip()):
+            raise ApiError(400, "files must be the id of an upload (POST /v1/files; `gpurun --file` does it)")
+        files = files.strip() if files else None
+        if p.container is None:
+            if workspace:
+                raise ApiError(400, "a host token has no sandbox workspace to copy: its jobs run in the lease "
+                                    "machine's image; send inputs as `files` and get results back as `outputs`")
+            workspace = False
+        elif workspace is None:
+            workspace = not (files or outputs)
+        elif workspace and (files or outputs):
+            raise ApiError(400, "files and outputs are for jobs without a workspace (workspace: false, "
+                                "`--no-workspace`); a workspace job copies its working directory to the machine "
+                                "and back")
+        if not workspace and sync:
+            raise ApiError(400, "sync copies sandbox directories: a job without a workspace takes `files` instead")
+        if files:
+            self._upload(p, files)
+        return workspace, files, outputs
+
+    @staticmethod
+    def _machine_cwd(cwd) -> str | None:
+        if cwd is None or cwd == "":
+            return None   # JOB_WORK/J<id>, once the job has its id
+        if not isinstance(cwd, str) or not cwd.startswith("/") or "\n" in cwd or ".." in cwd.split("/"):
+            raise ApiError(400, "cwd of a job without a workspace must be an absolute path on the machine "
+                                f"(default: {JOB_WORK}/J<id>, a new directory)")
+        return cwd.rstrip("/") or "/"
+
+    def _local_no_workspace(self, p: Principal, l: dict) -> str:
+        remotes = [b for b in self.backend_names() if b != "local"]
+        where = (f"request a lease on a remote backend ({', '.join(remotes)}; `--backend NAME`, with `--image NAME` "
+                 f"for the server image), or `gpurun submit`, which picks one" if remotes else
+                 "this server has no remote backends; to run image jobs on its own GPUs, give them to a "
+                 "`provider: docker` backend (`gpus: [0, 1]`) instead of the local pool (README: host-process jobs)")
+        if p.container is None:
+            return (f"L{l['id']} is on this host's GPUs, which a host token uses directly (a cooperative lease: run "
+                    f"your program on them yourself). A host token's jobs run on remote machines, in the lease's "
+                    f"image, without a workspace: {where}")
+        return (f"a job without a workspace (files / outputs / --no-workspace) runs on a remote machine, but L{l['id']} "
+                f"is on this host's GPUs, where a job sees your sandbox's files anyway: run it with your workspace, "
+                f"or {where}")
+
+    def _upload(self, p: Principal, fid: str) -> dict:
+        u = self.store.one("SELECT * FROM uploads WHERE id=?", fid)
+        if not u or u["user"] != p.user or u["agent"] != p.agent:
+            raise ApiError(404, f"no uploaded files {fid!r} for this agent (an upload no job uses is deleted after "
+                                f"{self.files_ttl / 60:.0f} min)")
+        return u
+
+    async def upload_files(self, p: Principal, content) -> dict:
+        """A job's input files: an uncompressed tar streamed in (at most runner.files_max_mb), kept until no job
+        uses it any more (files_ttl after its last use)."""
+        os.makedirs(self.upload_dir, mode=0o700, exist_ok=True)
+        fid = jobfiles.new_id()
+        path = os.path.join(self.upload_dir, fid + ".tar")
+        try:
+            n = await jobfiles.receive(content, path, self.files_max)
+            entries, _ = await asyncio.get_running_loop().run_in_executor(None, jobfiles.check_tar, path)
+        except jobfiles.FilesError as e:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise ApiError(e.status, e.msg) from None
+        self.store.x("INSERT INTO uploads(id,user,agent,path,bytes,entries,created) VALUES(?,?,?,?,?,?,?)", fid,
+                     p.user, p.agent, path, n, entries, self.clock())
+        log.info("%s/%s uploaded %s: %d entries, %.1f MiB", p.user, p.agent, fid, entries, n / 2**20)
+        return {"files": fid, "bytes": n, "entries": entries, "max_bytes": self.files_max,
+                "hint": f"pass it as `files` with a job without a workspace; unpacked in the job's working directory. "
+                        f"Deleted {self.files_ttl / 60:.0f} min after its last use"}
+
+    def _files_path(self, fid: str | None) -> str | None:
+        """The tar of an upload a job uses (marked used now); RunnerError if it is gone."""
+        if not fid:
+            return None
+        u = self.store.one("SELECT * FROM uploads WHERE id=?", fid)
+        if not u or not os.path.exists(u["path"]):
+            raise RunnerError(f"the job's uploaded files {fid} are gone (deleted {self.files_ttl / 60:.0f} min after "
+                              f"their last use): upload them again")
+        self.store.x("UPDATE uploads SET used=? WHERE id=?", self.clock(), fid)
+        return u["path"]
+
+    def outputs_path(self, jid: int) -> str:
+        """(Remote backends write j<id>.outputs.tar and .json in the log directory: gpulake.remote._fetch_outputs.)"""
+        return os.path.join(os.path.expanduser(self.cfg["server"]["log_dir"]), f"j{jid}.outputs.tar")
+
+    def outputs_file(self, p: Principal, jid) -> tuple[str, dict]:
+        """(path of the tar, info) of a job's outputs, for download."""
+        j = self.own_job(p, jid)
+        if not j.get("outputs"):
+            raise ApiError(404, f"J{j['id']} declared no outputs (`--output PATH`, outputs=[...])")
+        if j["state"] in ("queued", "starting", "running"):
+            raise ApiError(409, f"J{j['id']} is {j['state']}: its outputs are collected when it exits")
+        info = json.loads(j["outputs_info"]) if j.get("outputs_info") else {}
+        path = self.outputs_path(j["id"])
+        if info.get("state") != "ready" or not os.path.exists(path):
+            raise ApiError(404, f"J{j['id']} has no outputs to download: "
+                                + (info.get("note") or info.get("state") or "none were collected"))
+        return path, dict(info, job_id=f"J{j['id']}")
+
+    def _collect_outputs_info(self, j: dict, code):
+        """After a job ended: what its runner brought back of its outputs (written next to the tar)."""
+        if not j.get("outputs"):
+            return
+        info = None
+        try:
+            with open(os.path.splitext(self.outputs_path(j["id"]))[0] + ".json") as f:
+                info = json.load(f)
+        except (OSError, ValueError):
+            pass
+        if info is None:
+            info = {"state": "none", "note": "the job did not exit normally (its machine was lost or it was stopped "
+                                             "before it ran): nothing was collected" if code is None else
+                                     "nothing was collected"}
+        self.store.update_job(j["id"], outputs_info=json.dumps(info))
+
+    def _prune_files(self, now: float):
+        """Uploads no queued or running job needs, unused for files_ttl; outputs older than outputs_keep."""
+        for u in self.store.q("SELECT * FROM uploads"):
+            if now - max(u["created"], u["used"] or 0) < self.files_ttl:
+                continue
+            if self.store.jobs("files=? AND state IN ('queued','starting','running')", u["id"]):
+                continue
+            try:
+                os.unlink(u["path"])
+            except OSError:
+                pass
+            self.store.x("DELETE FROM uploads WHERE id=?", u["id"])
+            log.info("deleted upload %s of %s/%s (unused)", u["id"], u["user"], u["agent"])
+        for j in self.store.jobs("outputs_info IS NOT NULL AND ended IS NOT NULL AND ended < ? "
+                                 "AND outputs_info LIKE '%\"ready\"%'", now - self.outputs_keep):
+            try:
+                os.unlink(self.outputs_path(j["id"]))
+            except OSError:
+                pass
+            info = dict(json.loads(j["outputs_info"]), state="expired",
+                        note=f"deleted {self.outputs_keep / 3600:g} h after the job ended")
+            self.store.update_job(j["id"], outputs_info=json.dumps(info))
 
     @staticmethod
     def _sync_paths(sync) -> list[str]:
@@ -1182,6 +1678,16 @@ class Coordinator:
             kw = {"pretaken": True} if pretaken else {}
             if sync:
                 kw["sync"] = list(sync)
+            jr = self.store.job(jid)
+            if jr and not jr.get("workspace", 1):   # no workspace: the upload goes in, the outputs come back
+                kw.update(workspace=False, files=self._files_path(jr.get("files")),
+                          outputs=json.loads(jr["outputs"]) if jr.get("outputs") else [])
+            if l.get("image") and l["gpu_uuids"] and self._group(l["gpu_uuids"][0]) == "local":
+                spec = self.local_images.get(l["image"])
+                if spec is None:
+                    raise RunnerError(f"this server no longer offers image {l['image']!r} for local jobs")
+                kw["image"] = spec   # (the job runs in that image: no sandbox snapshot)
+                snapshot = False
             self._launching[jid] = l["id"]
             try:
                 name = await self.runner.start(jid, l["id"], l["gpu_uuids"], sb, argv, cwd, env, user,
@@ -1229,6 +1735,8 @@ class Coordinator:
         self.detached_at[jid] = self.clock()
         if self.store.lease(l["id"])["state"] != "granted":  # lease ended while starting
             self.spawn(self.runner.stop(name))
+        elif j0 and j0.get("expose"):
+            self._open_endpoints_soon(jid)
         log.info("J%d started on L%d: %s", jid, l["id"], argv)
         return True
 
@@ -1260,43 +1768,70 @@ class Coordinator:
 
     async def submit(self, p: Principal, gpus: int, hours: float, argv: list[str], purpose: str = "",
                      cwd: str | None = None, env: dict | None = None, user: str | None = None,
-                     snapshot: bool | None = None, backend=None, gpu_type=None, sync=None) -> dict:
+                     snapshot: bool | None = None, backend=None, gpu_type=None, sync=None, expose=None,
+                     image=None, workspace: bool | None = None, files: str | None = None, outputs=None) -> dict:
         """Queue a job that starts by itself once `gpus` GPUs are free, and releases them when it exits.
         The caller does not wait: it gets the job id at once and polls (or is told on its next call).
-        With snapshot, the sandbox is captured now, so the job runs what the agent had at submit time."""
+        With snapshot, the sandbox is captured now, so the job runs what the agent had at submit time.
+        expose: TCP ports opened as endpoints while it runs (its lease declares them, for any backend).
+        workspace=False (always for a host token): see submit_job; the job runs on a remote backend only."""
         if not argv or not all(isinstance(a, str) for a in argv):
             raise ApiError(400, "argv must be a non-empty list of strings")
-        if not p.container:
-            raise ApiError(400, "cannot submit jobs: this token is not bound to a sandbox container "
-                                "(jobs are started next to the calling container)")
-        sb = await self.sandbox(p.container, max_age=0)
-        if sb is None or not sb.running:
-            raise ApiError(409, f"sandbox container {p.container!r} is not running")
-        want = self._want(backend, gpu_type)
+        expose = self._ports_arg(expose, "expose")
+        if expose and not hasattr(self.runner, "expose"):
+            raise ApiError(400, "this server cannot expose job ports")
+        workspace, files, outputs = self._job_mode(p, workspace, files, outputs, sync)
+        sb = None
+        if workspace:
+            if not p.container:
+                raise ApiError(400, "cannot submit jobs: this token is not bound to a sandbox container "
+                                    "(jobs are started next to the calling container)")
+            sb = await self.sandbox(p.container, max_age=0)
+            if sb is None or not sb.running:
+                raise ApiError(409, f"sandbox container {p.container!r} is not running")
+        want = self._want(backend, gpu_type, image, machine_only=not workspace)
         unfit = self._unfit(p, int(gpus), want)
         if unfit:
             return unfit
-        cwd = cwd or sb.workdir
-        missing = await self._missing_files(sb, cwd, argv)
-        if missing:   # fail now, not after waiting in the queue (and, on a rented GPU, after its machine boots)
-            return {"state": "denied", "retryable": False,
-                    "reason": f"{', '.join(missing)} not found in your sandbox (relative to {cwd}): build or create it "
-                              f"before submitting (the job runs exactly this command, from this directory)"}
+        if workspace:
+            cwd = cwd or sb.workdir
+            missing = await self._missing_files(sb, cwd, argv)
+            if missing:   # fail now, not after waiting in the queue (and, on a rented GPU, after its machine boots)
+                return {"state": "denied", "retryable": False,
+                        "reason": f"{', '.join(missing)} not found in your sandbox (relative to {cwd}): build or "
+                                  f"create it before submitting (the job runs exactly this command, from this "
+                                  f"directory)"}
+        else:
+            cwd = self._machine_cwd(cwd)
         d, denial = self._admit(p, gpus, hours)
         if denial:
             return denial
-        snapshot = self._snapshot_choice(snapshot, env, sb)
-        warnings = self._cwd_warnings(cwd, sb, snapshot)
-        if not snapshot and sb.shared_path(cwd):
-            warnings.append("the job reads your files when it starts, not now: if you keep editing them while it "
-                            "is queued, it runs the edited version (copy the candidate to its own directory, "
-                            "or submit with --snapshot)")
-        if user is None or (sb.user and sb.user.split(":")[0] not in ("0", "root")):
-            user = sb.user
+        _, _, denial = self._admit_usd(p, int(gpus), d.hours, want)
+        if denial:
+            return denial
+        if workspace:
+            snapshot = self._snapshot_choice(snapshot, env, sb)
+            warnings = self._cwd_warnings(cwd, sb, snapshot)
+            if not snapshot and sb.shared_path(cwd):
+                warnings.append("the job reads your files when it starts, not now: if you keep editing them while "
+                                "it is queued, it runs the edited version (copy the candidate to its own directory, "
+                                "or submit with --snapshot)")
+            if user is None or (sb.user and sb.user.split(":")[0] not in ("0", "root")):
+                user = sb.user
+        else:
+            warnings = (["--snapshot does not apply: a job without a workspace runs in the machine's image and gets "
+                         "only its `files`"] if snapshot else [])
+            snapshot, user, env = False, None, dict(env or {})
         now = self.clock()
-        jid = self.store.x("INSERT INTO jobs(lease_id,user,agent,argv,cwd,detach,state,created,snapshot) "
-                           "VALUES(0,?,?,?,?,1,'queued',?,?)", p.user, p.agent, json.dumps(argv), cwd, now,
-                           int(snapshot))
+        jid = self.store.x("INSERT INTO jobs(lease_id,user,agent,argv,cwd,detach,state,created,snapshot,expose,"
+                           "workspace,files,outputs) VALUES(0,?,?,?,?,1,'queued',?,?,?,?,?,?)", p.user, p.agent,
+                           json.dumps(argv), cwd, now, int(snapshot), json.dumps(expose) if expose else None,
+                           int(workspace), files, json.dumps(outputs) if outputs else None)
+        if cwd is None:
+            cwd = f"{JOB_WORK}/J{jid}"
+            self.store.update_job(jid, cwd=cwd)
+        if files:   # (in use from now: not deleted while the job waits)
+            self.store.x("UPDATE uploads SET used=? WHERE id=?", now, files)
         self.store.update_job(jid, error=None)
         self._specs[jid] = {"env": env, "user": user, "sync": self._sync_paths(sync)}
         if snapshot and hasattr(self.runner, "presnapshot"):
@@ -1310,19 +1845,23 @@ class Coordinator:
                 self.store.update_job(jid, state="failed", ended=self.clock(), error=str(e)[-2000:])
                 return self.job_view(self.store.job(jid))
         d, denial = self._admit(p, gpus, hours)  # again: another call may have raced the snapshot
+        usd_notes = []
+        if not denial:
+            want, usd_notes, denial = self._admit_usd(p, int(gpus), d.hours, want)
         if denial:
             self._specs.pop(jid, None)
             self.store.update_job(jid, state="cancelled", ended=self.clock(), error="denied: " + denial["reason"])
             if snapshot and hasattr(self.runner, "drop_snapshot"):
                 await self.runner.drop_snapshot(jid)
             return denial
-        lid = self._insert_lease(p, gpus, d, purpose or " ".join(argv)[:200], autorun_job=jid, want=want)
+        lid = self._insert_lease(p, gpus, d, purpose or " ".join(argv)[:200], autorun_job=jid, want=want,
+                                 ports=expose)
         self.store.update_job(jid, lease_id=lid)
         self.schedule()
         v = self.job_view(self.store.job(jid))
         v["warnings"] = warnings
-        if d.notes:
-            v["notes"] = d.notes
+        if d.notes or usd_notes:
+            v["notes"] = d.notes + usd_notes
         return v
 
     async def _autostart(self, lid: int):
@@ -1335,16 +1874,17 @@ class Coordinator:
         jid = j["id"]
         spec = self._specs.pop(jid, {})
         self._started_spec[jid] = spec
-        sb = await self.sandbox(l["sandbox"], max_age=0) if l["sandbox"] else None
-        if sb is None or not sb.running:
+        ws = bool(j.get("workspace", 1))   # (a job without a workspace needs no sandbox)
+        sb = await self.sandbox(l["sandbox"], max_age=0) if l["sandbox"] and ws else None
+        if ws and (sb is None or not sb.running):
             self.store.update_job(jid, state="failed", ended=self.clock(), error="sandbox is not running")
             self.end_lease(self.store.lease(lid), "released", f"J{jid} could not start: sandbox is not running")
             self.schedule()
             return
         env = spec.get("env")
         if env is None:  # after a coordinator restart the caller's env is gone: use the sandbox's
-            env = dict(e.split("=", 1) for e in sb.env if "=" in e)
-        user = spec.get("user", sb.user)
+            env = dict(e.split("=", 1) for e in sb.env if "=" in e) if sb else {}
+        user = spec.get("user", sb.user if sb else None)
         now = self.clock()
         self.store.update_job(jid, state="starting", started=now)
         self.store.update_lease(lid, last_active=now)
@@ -1363,8 +1903,7 @@ class Coordinator:
             self.store.update_job(jid, state="queued", started=None)
             p = Principal(l["user"], l["agent"], "", l["sandbox"])
             nl = self._insert_lease(p, l["gpus"], Decision(True, hours=l["hours"]), l["purpose"], autorun_job=jid,
-                                    want=(json.loads(l["want_backends"]) if l["want_backends"] else None,
-                                          l["want_gpu_type"]))
+                                    want=self._want_of(l), ports=self._lease_ports(l))
             self.store.update_lease(nl, queued_at=l["queued_at"] or l["created"])
             self.store.update_job(jid, lease_id=nl)
             if moved:
@@ -1399,6 +1938,147 @@ class Coordinator:
                 f"there are NOT visible to the job (unless you use --snapshot). "
                 f"Shared mounts: {sb.mounts or 'none'}"]
 
+    # ---------------------------------------------------------------- endpoints (expose)
+    ep_reply_wait = 20.0   # a job start answers once its endpoints are open, or after this long
+
+    def _ports_arg(self, v, what: str) -> list[int]:
+        try:
+            return parse_ports(v, what, self.hub.max_ports)
+        except ValueError as e:
+            raise ApiError(400, str(e)) from None
+
+    @staticmethod
+    def _lease_ports(l: dict) -> list[int] | None:
+        return json.loads(l["ports"]) if l.get("ports") else None
+
+    def _declares_ports(self, l: dict) -> str | None:
+        """The lease's backend, if it opens ports only when its machine is created (Modal, Daytona)."""
+        if not l.get("gpu_uuids") or not hasattr(self.runner, "declares_ports"):
+            return None
+        u = l["gpu_uuids"][0]
+        return self._group(u) if self.runner.declares_ports(u) else None
+
+    def _check_expose(self, l: dict, ports: list[int]):
+        """A job may expose only ports its lease declared, when the lease declared any or its backend needs them."""
+        if not hasattr(self.runner, "expose"):
+            raise ApiError(400, "this server cannot expose job ports")
+        declared, b = self._lease_ports(l), self._declares_ports(l)
+        if declared is None and not b:
+            return
+        missing = [x for x in ports if x not in (declared or [])]
+        if not missing:
+            return
+        why = (f"L{l['id']} runs on {b}, which opens a machine's ports only when it creates the machine, so they "
+               f"must be declared when the lease is requested" if b else f"L{l['id']} declared only ports {declared}")
+        want = ",".join(map(str, sorted(set(ports) | set(declared or []))))
+        raise ApiError(400, f"port(s) {', '.join(map(str, missing))} not declared on L{l['id']} "
+                            f"({'ports: ' + str(declared) if declared else 'no ports declared'}): {why}. Release it "
+                            f"and request a lease with them (`gpurun request ... --ports {want}`, MCP "
+                            f"gpu_request(ports=[...])), or use `gpurun submit --expose`, which declares them itself.")
+
+    def _ep_recs(self, jid: int) -> dict:
+        j = self.store.job(jid)
+        return json.loads(j["endpoints"]) if j and j.get("endpoints") else {}
+
+    def _ep_save(self, jid: int, recs: dict):
+        self.store.update_job(jid, endpoints=json.dumps(recs))
+        self.notify()
+
+    def _ep_lock(self, jid: int) -> asyncio.Lock:
+        return self._ep_locks.setdefault(jid, asyncio.Lock())
+
+    def _open_endpoints_soon(self, jid: int, reopen: bool = False):
+        try:
+            t = self.spawn(self._open_endpoints(jid, reopen))
+        except RuntimeError:   # no event loop (direct calls in tests)
+            return
+        self._ep_tasks[jid] = t
+        t.add_done_callback(lambda t, jid=jid: self._ep_tasks.pop(jid, None) if self._ep_tasks.get(jid) is t else None)
+
+    def _close_endpoints_soon(self, jid: int, why: str):
+        self._ep_closing.add(jid)   # (now: an endpoint being opened is closed again at once)
+        try:
+            self.spawn(self._close_endpoints(jid, why))
+        except RuntimeError:
+            self._ep_closing.discard(jid)
+
+    async def _open_endpoints(self, jid: int, reopen: bool = False):
+        """One endpoint per exposed port of a running job. reopen (after a restart): what the previous run left is
+        cleaned up first (an SSH forward kept by its server's shared connection), and the same ports are reused."""
+        async with self._ep_lock(jid):
+            j = self.store.job(jid)
+            if not j or not j.get("expose"):
+                return
+            ports = json.loads(j["expose"])
+            if reopen:
+                for p, r in self._ep_recs(jid).items():
+                    if r.get("state") == "ready":
+                        await self._unexpose(jid, r)
+                        self.hub.prefer(f"j{jid}:{p}", r.get("lport"))
+            recs = {str(p): {"state": "opening"} for p in ports}
+            self._ep_save(jid, recs)
+            l = self.store.lease(j["lease_id"])
+            sb = await self.sandbox(l["sandbox"]) if l and l.get("sandbox") else None
+            for port in ports:
+                if jid in self._ep_closing:
+                    break
+                try:
+                    rec = await asyncio.wait_for(self.runner.expose(jid, port, self.hub, sb), self.hub.open_timeout)
+                    rec = dict(rec, state="ready", port=port)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    msg = str(e) or (f"timed out after {self.hub.open_timeout:.0f}s"
+                                     if isinstance(e, asyncio.TimeoutError) else type(e).__name__)
+                    rec = {"state": "failed", "note": msg[-300:]}
+                    log.warning("J%d: endpoint for port %d failed: %s", jid, port, msg[-300:])
+                cur = self.store.job(jid)
+                if jid in self._ep_closing or cur["state"] not in ("starting", "running"):
+                    if rec["state"] == "ready":
+                        await self._unexpose(jid, rec)
+                    rec = {"state": "closed", "note": "the job ended"}
+                elif rec["state"] == "ready":
+                    log.info("J%d: port %d at %s", jid, port, rec.get("url"))
+                recs[str(port)] = rec
+                self._ep_save(jid, recs)
+
+    async def _unexpose(self, jid: int, rec: dict):
+        try:
+            if rec.get("kind") in HUB_KINDS:
+                await self.hub.close(rec.get("key") or f"j{jid}:{rec.get('port')}")
+            elif hasattr(self.runner, "unexpose"):
+                await asyncio.wait_for(self.runner.unexpose(jid, rec, self.hub), 60)
+        except Exception as e:
+            log.warning("J%d: closing the endpoint of port %s failed: %s", jid, rec.get("port"), e)
+
+    async def _close_endpoints(self, jid: int, why: str):
+        self._ep_closing.add(jid)
+        try:
+            async with self._ep_lock(jid):
+                recs = self._ep_recs(jid)
+                changed = False
+                for p, r in recs.items():
+                    if r.get("state") in ("ready", "opening"):
+                        if r.get("state") == "ready":
+                            await self._unexpose(jid, r)
+                        recs[p] = {"state": "closed", "note": why}
+                        changed = True
+                await self.hub.close_job(jid)   # also anything opened but not recorded yet
+                if changed:
+                    self._ep_save(jid, recs)
+                    log.info("J%d: endpoints closed (%s)", jid, why)
+        finally:
+            self._ep_closing.discard(jid)
+
+    async def shutdown_endpoints(self):
+        """Coordinator stopping: take down what it serves (an SSH forward would outlive it in its server's shared
+        connection). The records stay: a restart re-opens them for the jobs it re-attaches."""
+        for j in self.store.jobs("state IN ('starting','running') AND endpoints IS NOT NULL"):
+            for r in self._ep_recs(j["id"]).values():
+                if r.get("state") == "ready":
+                    await self._unexpose(j["id"], r)
+        await self.hub.shutdown()
+
     def on_job_exit(self, jid: int, code, error):
         j = self.store.job(jid)
         if not j:
@@ -1416,6 +2096,7 @@ class Coordinator:
                 error = error.replace(" `--backend local` runs on this host.", "")
         self.store.update_job(jid, state="exited" if code is not None else "lost", exit_code=code,
                               ended=now, error=error)
+        self._collect_outputs_info(j, code)
         l = self.store.lease(j["lease_id"])
         if l and l["state"] != "granted" and l["granted"] is not None and (l["ended"] or 0) < now:
             # the lease ended before its job died: the GPUs were blocked until now, so charge them
@@ -1428,6 +2109,8 @@ class Coordinator:
         self.attached.pop(jid, None)
         self.detached_at.pop(jid, None)
         self._moving.pop(jid, None)
+        if j.get("expose"):
+            self._close_endpoints_soon(jid, "job ended")
         log.info("J%d exited: code=%s error=%s", jid, code, error)
         self.notify()
         self.schedule()
@@ -1468,6 +2151,8 @@ class Coordinator:
                     await self.wait_change(0.2)
             return self.job_view(self.store.job(j["id"]))
         if j["state"] in ("starting", "running") and j["container"]:
+            if j.get("expose"):
+                self._close_endpoints_soon(j["id"], "job stopped")
             await self.runner.stop(j["container"])
             for _ in range(50):
                 if self.store.job(j["id"])["state"] not in ("starting", "running"):
@@ -1510,6 +2195,14 @@ class Coordinator:
         now = self.clock()
         v = {"lease_id": f"L{l['id']}", "state": l["state"], "gpus": l["gpus"], "hours": round(l["hours"], 3),
              "purpose": l["purpose"], "requested_at": iso(l["created"]), "warnings": []}
+        if l.get("ports"):
+            v["ports"] = json.loads(l["ports"])
+        if l.get("image"):
+            v["image"] = l["image"]
+        if l.get("usd_per_hour") is not None and (l["usd_per_hour"] > 0 or self._usd_budgets(l["user"], l["agent"])):
+            v["usd_per_hour"] = round(l["usd_per_hour"], 4)   # all its GPUs; cost_usd: accrued while held
+            v["usd_rate_source"] = l.get("usd_rate_src")
+            v["cost_usd"] = round(spend.cost(l, -math.inf, now, now), 4)
         if l.get("want_backends") or l.get("want_gpu_type"):
             v["asked_for"] = {k: x for k, x in (("backend", json.loads(l["want_backends"]) if l.get("want_backends")
                                                  else None), ("gpu_type", l.get("want_gpu_type"))) if x}
@@ -1520,6 +2213,10 @@ class Coordinator:
             v["gpu_indices"] = [getattr(self.gpus.get(u), "index", None) for u in l["gpu_uuids"]]
             v["granted_at"] = iso(l["granted"])
             v["expires_at"] = iso(l["expires"])
+            if l.get("image") and l["gpu_uuids"]:
+                img = self._images_of(v["backend"]).get(l["image"])
+                if img:
+                    v["image_ref"] = img["image"]
             end = l["ended"] if l["ended"] is not None else now
             v["charged_gpu_hours"] = round(l["gpus"] * (end - l["granted"]) / 3600, 3)
         if l["state"] == "granted" and l["claimed"] is None:  # only admins see this state
@@ -1539,6 +2236,8 @@ class Coordinator:
                 v["warnings"].append(self._foreign_text(l))
             if l["id"] in self._lease_notes:
                 v["warnings"].append(self._lease_notes[l["id"]])
+            if l.get("cap_note"):
+                v["warnings"].append(l["cap_note"])
             if any(u in self._missing for u in l["gpu_uuids"]):
                 v["warnings"].append("a GPU of this lease is no longer visible to the driver (failed or reset): "
                                      "release this lease and request again")
@@ -1598,6 +2297,11 @@ class Coordinator:
                     if text:
                         notices.append(text)
                 self.store.update_lease(l["id"], notified_key=key)
+            # cut short by a USD cap (the lease view carries it as a warning)
+            if l["state"] == "granted" and l.get("cap_note") and not l.get("cap_notified"):
+                if f"L{l['id']}" not in shown:
+                    notices.append(l["cap_note"])
+                self.store.update_lease(l["id"], cap_notified=1)
             # a new episode of foreign use on a granted lease's GPUs (the lease view carries it as a warning)
             if (l["state"] == "granted" and l["claimed"] is not None and l["foreign_since"] is not None
                     and l["foreign_notified"] != l["foreign_since"]):
@@ -1639,6 +2343,8 @@ class Coordinator:
              "cwd": j["cwd"], "detach": bool(j["detach"])}
         started = j.get("started")
         l = self.store.lease(j["lease_id"]) if j["lease_id"] else None
+        if l and l.get("image"):
+            v["image"] = l["image"]
         if l and l.get("autorun_job") == j["id"]:  # submitted
             v["submitted_at"] = iso(j["created"])
             v["gpus"], v["hours"] = l["gpus"], round(l["hours"], 3)
@@ -1685,13 +2391,54 @@ class Coordinator:
             v["notify_signal"] = j["notify_signal"]
             v["notify_before_s"] = j["notify_before"]
             v["signal_sent"] = j["notified_expires"] is not None
+        if j.get("expose"):
+            ports = json.loads(j["expose"])
+            recs = json.loads(j["endpoints"]) if j.get("endpoints") else {}
+            v["expose"] = ports
+            v["endpoints"] = {str(p): recs[str(p)]["url"] for p in ports if recs.get(str(p), {}).get("state") == "ready"}
+            notes = {}
+            for p in ports:
+                r = recs.get(str(p))
+                if r is None:
+                    if j["state"] in ("queued", "starting"):
+                        notes[str(p)] = "opened when the job runs"
+                elif r.get("state") != "ready":
+                    notes[str(p)] = r.get("state", "?") + (f": {r['note']}" if r.get("note") else "")
+            if notes:
+                v["endpoint_notes"] = notes
+        if not j.get("workspace", 1):
+            v["workspace"] = False
+        if j.get("files"):
+            u = self.store.one("SELECT bytes, entries FROM uploads WHERE id=?", j["files"])
+            v["files"] = dict({"id": j["files"]}, **(u or {"note": "deleted"}))
+        if j.get("outputs"):
+            v["outputs"] = json.loads(j["outputs"])
+            info = json.loads(j["outputs_info"]) if j.get("outputs_info") else None
+            if info is None:
+                v["outputs_state"] = "pending" if j["state"] in ("queued", "starting", "running") else "none"
+            else:
+                v["outputs_state"] = info.get("state")
+                for k in ("bytes", "missing", "note"):
+                    if info.get(k):
+                        v["outputs_" + k] = info[k]
+            if v["outputs_state"] == "ready":
+                v["outputs_download"] = (f"gpurun outputs J{j['id']} [-d DIR] (or GET /v1/jobs/J{j['id']}/outputs: "
+                                         f"a tar); kept {self.outputs_keep / 3600:g} h")
         return v
 
     def budgets(self, p: Principal) -> list[dict]:
         now = self.clock()
         al, ul = self.policy.agent_limits(p.user, p.agent), self.policy.user_limits(p.user, p.agent)
         return (self.policy.budget_report("agent", al.budgets, self._scope_leases(p.user, p.agent), now)
-                + self.policy.budget_report("user", ul.budgets, self._user_leases(p.user, p.agent), now))
+                + self.policy.budget_report("user", ul.budgets, self._user_leases(p.user, p.agent), now)
+                + [spend.report(scope, b, ls, now) for scope, b, ls in self._usd_budgets(p.user, p.agent)])
+
+    def spent_usd(self, user: str, agent: str | None = None) -> float:
+        """What this agent's (or user's) leases have cost, all time."""
+        now = self.clock()
+        q = "user=? AND granted IS NOT NULL AND usd_per_hour > 0"
+        rows = self.store.leases(q, user) if agent is None else self.store.leases(q + " AND agent=?", user, agent)
+        return sum(spend.cost(l, -math.inf, now, now) for l in rows)
 
     def pool_summary(self) -> dict:
         now = self.clock()
@@ -1727,6 +2474,12 @@ class Coordinator:
                                         f"sitting out after {h.get('failures')} failure(s) in a row until "
                                         f"{iso(h['unavailable_until'])[11:16] if h.get('unavailable_until') else '?'}"
                                         f" (last: {(h.get('last_error') or '')[:120]}); other backends are used")
+            imgs = self._images_of(backend)
+            if imgs:
+                m["images"] = {k: x["image"] for k, x in imgs.items()}
+            rt = self._rate(backend, 1)[0]
+            if rt:
+                m["usd_per_gpu_hour"] = round(rt, 4)
             if backend != "local" and hasattr(self.runner, "tools_of"):
                 tools = self.runner.tools_of(backend)
                 m["tools"] = tools if tools is not None else "known once a machine has started"
@@ -1756,6 +2509,8 @@ class Coordinator:
                "choose": "request / batch / submit take --backend (" + ", ".join(sorted({m["backend"] for m in models}))
                          + ") and --gpu-type (a model, e.g. a substring of a name above, or a compute capability); "
                            "leave them out and the scheduler picks"
+                         + ("; --image NAME runs the lease's machine (or local job) in one of the `images` listed "
+                            "(only backends offering it are used)" if any(m.get("images") for m in models) else "")
                          + (" (local GPUs first)" if self.has_local_gpus() else
                             " (this server has no GPUs of its own: every GPU is on another machine, a server reached "
                             "over SSH or one rented when a lease is granted)")}
@@ -1787,6 +2542,7 @@ class Coordinator:
                 "leases": [self.lease_view(l) for l in mine[-10:]],
                 "jobs": [self.job_view(j) for j in jobs[-10:]],
                 "server": self.pool_summary(), "gpu_models": self.gpu_models(p), "budgets": self.budgets(p),
+                "spent_usd": round(self.spent_usd(p.user, p.agent), 4),
                 "limits": {"max_gpus_per_lease": lim.max_gpus_per_lease,
                            "max_hours_per_lease": lim.max_hours_per_lease,
                            "max_concurrent_gpus": lim.max_concurrent_gpus,
@@ -1814,4 +2570,16 @@ class Coordinator:
                 "leases": [dict(self.lease_view(l, owner=False), agent=f"{l['user']}/{l['agent']}")
                            for l in self.store.leases(f"state IN {OPEN}")],
                 "jobs": [self.job_view(j) for j in self.store.jobs("state IN ('starting','running')")],
-                "backends": self.runner.describe() if hasattr(self.runner, "describe") else []}
+                "backends": self.runner.describe() if hasattr(self.runner, "describe") else [],
+                "usd_caps": self.caps_report()}
+
+    def caps_report(self) -> list[dict]:
+        """Caps set by an admin (gpuctl token create --usd, gpuctl cap), with what has been spent against them."""
+        now, out = self.clock(), []
+        for c in self.store.q("SELECT * FROM usd_caps ORDER BY user, agent"):
+            b = Budget(0.0, c["window"], usd=c["usd"], since=c["since"])
+            ls = self._usd_leases(c["user"], c["agent"] or None, max(spend.window_start(b, now), 0.0))
+            out.append(dict(spend.report("agent" if c["agent"] else "user", b, ls, now),
+                            user=c["user"], agent=c["agent"] or None, since=iso(c["since"]),
+                            window_s=c["window"] or None))
+        return out
