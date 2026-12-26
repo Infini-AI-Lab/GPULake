@@ -260,12 +260,15 @@ class DockerRunner:
 
     async def start(self, job_id: int, lease_id: int, gpu_uuids: list[str], sb: Sandbox,
                     argv: list[str], cwd: str, env: dict[str, str], user: str, snapshot: bool = False,
-                    pretaken: bool = False, image: dict | None = None) -> str:
+                    pretaken: bool = False, image: dict | None = None, env_wins: bool = True) -> str:
         """pretaken: the snapshot was taken at submit time (presnapshot); if it is gone (e.g. pruned across
         a restart), a fresh one is taken now.
         image: a named image (`local.images`: {image, docker_args, env}) the job runs in instead of the sandbox's.
         It still gets the sandbox's volumes (--volumes-from), network namespace and working directory; not its
-        snapshot, its user unless numeric, or the sandbox environment's paths (PATH, HOME, ...)."""
+        snapshot, its user unless numeric, or the sandbox environment's paths (PATH, HOME, ...).
+        env_wins: env is what the caller set for this job, so it beats the image's env (e.g. the PORT a server
+        must use next to another one in the same sandbox network); False: env is only the sandbox's environment,
+        which the image's env beats."""
         t_enter = time.monotonic()
         # every attempt has its own name: a container a timed-out attempt leaves behind (see _reap_late) must not
         # collide with, or be mistaken for, a later attempt of the same job
@@ -276,7 +279,8 @@ class DockerRunner:
             image, snapshot = spec["image"], False
             await self._pull(image)
             env = {k: v for k, v in env.items() if k not in IMAGE_DROP_ENV}
-            env.update(spec.get("env") or {})
+            img_env = {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
+            env = {**img_env, **env} if env_wins else {**env, **img_env}
             if user and not all(x.isdigit() for x in user.split(":")):
                 user = ""   # a user name of the sandbox may not exist in that image
         if snapshot:

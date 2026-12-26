@@ -223,14 +223,14 @@ class Backends:
         return None
 
     async def start(self, job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user, snapshot=False, pretaken=False,
-                    sync=(), image=None, workspace=True, files=None, outputs=()):
+                    sync=(), image=None, workspace=True, files=None, outputs=(), env_wins=True):
         """image: a named image's spec for a local job (`local.images`); a remote machine already runs its lease's.
         workspace=False (files, outputs): a job without a workspace, on a remote machine only (gpulake.files)."""
         r = self._by_gpu(gpu_uuids[0]) if gpu_uuids else None
         if r is None:   # a local job sees the sandbox's files: nothing to copy
             if not workspace:
                 raise RunnerError("a job without a workspace runs on a remote machine, not on this host's GPUs")
-            kw = {"image": image} if image else {}
+            kw = {"image": image, "env_wins": env_wins} if image else {}
             return await self.local.start(job_id, lease_id, gpu_uuids, sb, argv, cwd, env, user,
                                           snapshot=snapshot, pretaken=pretaken, **kw)
         kw = {} if workspace else {"workspace": False, "files": files, "outputs": list(outputs or [])}

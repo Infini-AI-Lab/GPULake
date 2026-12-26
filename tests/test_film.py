@@ -217,6 +217,43 @@ async def test_docker_runner_runs_a_named_image_with_its_args_and_env(tmp_path, 
     assert not any(c[:2] == ["docker", "commit"] for c in calls)   # no sandbox snapshot
 
 
+async def test_job_env_beats_the_named_images_env(tmp_path, monkeypatch):
+    """Two FLUX servers in one sandbox network: the 2nd got its own PORT=8001 but the image's PORT=8000 won, so it
+    died on 'address already in use'. The env a caller sets for its job beats the image's; the sandbox's own
+    environment (a job with no env of its own) does not."""
+    seen = []
+
+    async def sh(*args, timeout=60):
+        args = list(args)
+        if args[:3] == ["docker", "run", "-d"]:
+            ef = args[args.index("--env-file") + 1]
+            seen.append(dict(line.split("=", 1) for line in open(ef).read().splitlines()))
+        if args[:3] == ["docker", "image", "inspect"]:
+            return 1, "", "no such image"
+        return 0, "cid\n", ""
+    monkeypatch.setattr(runner_mod, "sh", sh)
+    r = runner_mod.DockerRunner({}, str(tmp_path), on_exit=lambda *a: None, instance="gct")
+    monkeypatch.setattr(r, "_watch", lambda *a, **kw: None)
+    sb = Sandbox("id-sb", "sb", "sandbox-img", "/work", "agent", [], ["/work"], ["172.18.0.2"])
+    spec = {"image": "example/flux-server:1", "env": {"PORT": "8000", "MODEL": "flux2"}}
+    await r.start(7, 3, ["GPU-a"], sb, ["serve"], "/work", {"PORT": "8001", "PATH": "/x"}, "agent", image=spec)
+    assert seen[-1] == {"PORT": "8001", "MODEL": "flux2"}          # the job's PORT; the sandbox's PATH still dropped
+    await r.start(8, 3, ["GPU-a"], sb, ["serve"], "/work", {"PORT": "9", "OTHER": "1"}, "agent", image=spec,
+                  env_wins=False)
+    assert seen[-1] == {"PORT": "8000", "MODEL": "flux2", "OTHER": "1"}   # only the sandbox's env: the image wins
+
+
+async def test_coordinator_marks_only_the_callers_env_as_winning(tmp_path):
+    c, b, prov, local = mixed(tmp_path)
+    p = P(container="sb1")
+    lv = c.request(p, 1, 0.5, image="flux", backend="local")
+    await c.submit_job(p, lv["lease_id"], ["serve"], env={"PORT": "8001"}, detach=True)
+    assert local.started[-1]["env_wins"] is True and local.started[-1]["env"] == {"PORT": "8001"}
+    lv2 = c.request(P("b", container="sb1"), 1, 0.5, image="flux", backend="local")
+    await c.submit_job(P("b", container="sb1"), lv2["lease_id"], ["serve"], detach=True)
+    assert local.started[-1]["env_wins"] is False
+
+
 async def test_ssh_and_docker_machines_get_the_images_args_and_env(tmp_path, monkeypatch):
     calls = []
 

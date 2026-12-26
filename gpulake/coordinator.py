@@ -1429,6 +1429,7 @@ class Coordinator:
                 raise ApiError(400, "notify_before must be in (0, 3600] seconds")
         else:
             notify_signal, notify_before = None, None
+        env_wins = True   # (False below if the job gets only its sandbox's environment)
         if not workspace:
             if not l["gpu_uuids"] or self._group(l["gpu_uuids"][0]) == "local":
                 raise ApiError(400, self._local_no_workspace(p, l))
@@ -1457,7 +1458,7 @@ class Coordinator:
                                     f"sandbox's (it sees your sandbox's mounted volumes)")
                 snapshot = False
             if env is None:
-                env = dict(e.split("=", 1) for e in sb.env if "=" in e)
+                env, env_wins = dict(e.split("=", 1) for e in sb.env if "=" in e), False
             # A sandbox that runs as a non-root user can't ask for another user (e.g. root) in its jobs.
             if user is None or (sb.user and sb.user.split(":")[0] not in ("0", "root")):
                 user = sb.user
@@ -1475,7 +1476,8 @@ class Coordinator:
         sync = self._sync_paths(sync)
         for attempt in range(3):
             only = not self.store.jobs("lease_id=? AND id<>? AND state IN ('starting','running')", l["id"], jid)
-            ok = await self._start_job(l, jid, sb, argv, cwd, env, user, snapshot, sync=sync, requeue=only)
+            ok = await self._start_job(l, jid, sb, argv, cwd, env, user, snapshot, sync=sync, requeue=only,
+                                       env_wins=env_wins)
             if ok != "requeue":
                 break
             # its rented machine could not be had: the same lease gets other GPUs, and the job starts there
@@ -1671,9 +1673,11 @@ class Coordinator:
         return [x.rstrip("/") or "/" for x in sync if x.rstrip("/")]
 
     async def _start_job(self, l: dict, jid: int, sb: Sandbox, argv, cwd, env, user, snapshot: bool,
-                         pretaken: bool = False, requeue: bool = False, sync=()) -> bool | str:
+                         pretaken: bool = False, requeue: bool = False, sync=(), env_wins: bool = True) -> bool | str:
         """Start job jid (state 'starting') on lease l. False if the runner could not start it; "requeue" (only
-        when requeue=True) if the machine behind the lease's GPUs could not be had, so the job can wait for others."""
+        when requeue=True) if the machine behind the lease's GPUs could not be had, so the job can wait for others.
+        env_wins: env is what the caller set for this job (it beats a named image's env); False when it is only
+        the sandbox's environment (the image's env beats it)."""
         try:
             kw = {"pretaken": True} if pretaken else {}
             if sync:
@@ -1687,6 +1691,7 @@ class Coordinator:
                 if spec is None:
                     raise RunnerError(f"this server no longer offers image {l['image']!r} for local jobs")
                 kw["image"] = spec   # (the job runs in that image: no sandbox snapshot)
+                kw["env_wins"] = env_wins
                 snapshot = False
             self._launching[jid] = l["id"]
             try:
@@ -1881,16 +1886,17 @@ class Coordinator:
             self.end_lease(self.store.lease(lid), "released", f"J{jid} could not start: sandbox is not running")
             self.schedule()
             return
-        env = spec.get("env")
+        env, env_wins = spec.get("env"), True
         if env is None:  # after a coordinator restart the caller's env is gone: use the sandbox's
-            env = dict(e.split("=", 1) for e in sb.env if "=" in e) if sb else {}
+            env, env_wins = (dict(e.split("=", 1) for e in sb.env if "=" in e) if sb else {}), False
         user = spec.get("user", sb.user if sb else None)
         now = self.clock()
         self.store.update_job(jid, state="starting", started=now)
         self.store.update_lease(lid, last_active=now)
         ok = await self._start_job(self.store.lease(lid), jid, sb, j["argv"], j["cwd"], env, user,
                                    bool(j["snapshot"]), pretaken=bool(j["snapshot"]),
-                                   requeue=self._requeues.get(jid, 0) < 3, sync=spec.get("sync") or ())
+                                   requeue=self._requeues.get(jid, 0) < 3, sync=spec.get("sync") or (),
+                                   env_wins=env_wins)
         if ok == "requeue":   # its machine could not be had: back in the queue, in its old place, for other GPUs
             moved = self._moving.pop(jid, None)
             if not moved:
