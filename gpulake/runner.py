@@ -312,6 +312,8 @@ class DockerRunner:
         args += list(self.cfg.get("extra_args") or [])
         if spec:
             args += list(spec.get("docker_args") or [])
+            for target, src in (spec.get("secret_files") or {}).items():   # (paths only: the value stays in the file)
+                args += ["-v", f"{src}:{target}:ro"]
         args += ["--entrypoint", argv[0], image, *argv[1:]]
         start_timeout = float(self.cfg.get("start_timeout", 120))
         rc, out, err = await sh(*args, timeout=start_timeout)

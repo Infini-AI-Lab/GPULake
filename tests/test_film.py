@@ -87,7 +87,7 @@ async def boot(b):
 def test_image_config_is_checked_at_start_up(tmp_path):
     assert parse_images({"flux": "example/flux:1"}, "x") == {
         "flux": {"image": "example/flux:1", "docker_args": [], "env": {}, "disk_gb": None, "min_ram_gb": None,
-                 "download_gb": None}}
+                 "download_gb": None, "secret_files": {}}}
     assert parse_images({"h3": {"image": "a", "min_ram_gb": 60, "download_gb": 66}}, "x")["h3"]["min_ram_gb"] == 60
     for bad, msg in (({"bad name": "a"}, "letters, digits"), ({"x": {"env": {}}}, "needs `image"),
                      ({"x": {"image": "a", "args": []}}, "unknown setting"),

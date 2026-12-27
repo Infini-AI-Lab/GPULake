@@ -224,13 +224,37 @@ class RunPod(_Http):
             body["cmd"] = [RUNPOD_SSHD]
         return body
 
+    async def gpu_prices(self) -> dict[str, dict[str, float]]:
+        """RunPod's on-demand price per GPU-hour by GPU type id and cloud ({id: {"SECURE": $, "COMMUNITY": $}}),
+        from its GraphQL API (`gpuTypes`: securePrice, communityPrice). {} when it cannot be read."""
+        try:
+            d = await self._gql("query { gpuTypes { id securePrice communityPrice } }")
+        except (RunnerError, OSError, asyncio.TimeoutError) as e:
+            log.warning("%s: RunPod prices could not be read (%s); max_price_per_hour is checked against the "
+                        "price of the pod once created", self.cfg.get("_name", "runpod"), str(e)[:200])
+            return {}
+        out = {}
+        for g in d.get("gpuTypes") or []:
+            p = {cl: float(g[k]) for cl, k in (("SECURE", "securePrice"), ("COMMUNITY", "communityPrice"))
+                 if isinstance(g.get(k), (int, float)) and not isinstance(g.get(k), bool) and g[k] > 0}
+            if g.get("id") and p:
+                out[str(g["id"])] = p
+        return out
+
     async def create(self, name, gpus, image, pubkey, pull_auth=None, opts=None):
         c, o = self.cfg, opts or {}   # opts: a named image's env / disk_gb (backend `images`)
+        cap = float(c.get("max_price_per_hour") or 0)
+        prices = await self.gpu_prices() if cap else {}
+        over = []
         reg = await self._registry_auth(*pull_auth) if pull_auth else None
         err = None
         # a pod takes one GPU type (v2): try each type in order, each in each cloud, until one has capacity
         for gpu_type in _as_list(c["gpu_type"]):
             for cloud in _as_list(c.get("cloud_type", "SECURE")):   # e.g. [COMMUNITY, SECURE]: the next when one is out
+                p = (prices.get(str(gpu_type)) or {}).get(str(cloud).upper())
+                if cap and p is not None and p * gpus > cap + PRICE_EPS:   # never rent above the cap
+                    over.append(f"{gpu_type} ({cloud}) ${p * gpus:.2f}/h")
+                    continue
                 body = dict(self._body(name, gpu_type, gpus, image, pubkey, o), cloud=cloud)
                 if reg:
                     body["registry"] = reg
@@ -243,6 +267,11 @@ class RunPod(_Http):
                     err = e
         filt = [f"{k} {v}" for k, v in (("host CUDA >=", c.get("min_cuda")),
                                         ("host RAM GB >=", o.get("min_ram_gb") or c.get("min_ram_gb"))) if v]
+        if over and err is None:
+            raise RunnerError(f"RunPod: no {gpus}x {' / '.join(map(str, _as_list(c['gpu_type'])))} within "
+                              f"max_price_per_hour ${cap:.2f}: {', '.join(over)}")
+        if over:
+            filt.append(f"above max_price_per_hour ${cap:.2f}: {', '.join(over)}")
         raise RunnerError(f"RunPod has no {gpus}x {' / '.join(_as_list(c['gpu_type']))} available right now "
                           f"({' or '.join(_as_list(c.get('cloud_type', 'SECURE')))} cloud"
                           f"{'; ' + ', '.join(filt) if filt else ''})") from err
@@ -930,6 +959,14 @@ class DaytonaTransport(Transport):
             return 255, "", f"{type(e).__name__}: {e}"
 
 
+PRICE_EPS = 1e-6   # $/hour: a price equal to max_price_per_hour is within it
+
+
+def over_cap_text(who: str, quotes, cap: float) -> str:
+    return (f"{who}: no GPU type within max_price_per_hour ${cap:.2f}: "
+            + ", ".join(f"{t} ${p:.2f}/h" for t, p in quotes if p is not None))
+
+
 # list prices, $/GPU-hour, for spend accounting where the platform does not say (override with usd_per_hour)
 MODAL_PRICES = {"T4": 0.59, "L4": 0.80, "A10G": 1.10, "A10": 1.10, "L40S": 1.95, "A100": 2.10, "A100-40GB": 2.10,
                 "A100-80GB": 2.50, "H100": 3.95, "H200": 4.54, "B200": 6.25}
@@ -966,10 +1003,19 @@ class Modal:
             return float(self.cfg["usd_per_hour"])
         return MODAL_PRICES.get(str(gpu_type).split(":")[0].upper(), 0) * gpus
 
+    def quotes(self, gpus: int) -> list[tuple[str, float | None]]:
+        """(GPU type, $/hour for a machine of `gpus` GPUs, None: unknown) known before renting (list prices)"""
+        return [(str(t), self.price(t, gpus) or None) for t in _as_list(self.cfg["gpu_type"])]
+
     async def create(self, name, gpus, image, pubkey, pull_auth=None, ports=(), opts=None):
         """Modal queues a sandbox while no GPU of the type is free, without saying so: wait `create_wait` per
         type in `gpu_type` (a list: fallbacks, like RunPod's), then try the next. An abandoned request leaves
-        no sandbox behind (checked live). ports: tunnelled into the sandbox (job endpoints)."""
+        no sandbox behind (checked live). ports: tunnelled into the sandbox (job endpoints). max_price_per_hour:
+        GPU types whose list price (MODAL_PRICES, or usd_per_hour) is above it are not tried."""
+        cap = float(self.cfg.get("max_price_per_hour") or 0)
+        types = [t for t, p in self.quotes(gpus) if not (cap and p is not None and p > cap + PRICE_EPS)]
+        if not types:
+            raise RunnerError(over_cap_text("Modal", self.quotes(gpus), cap))
         modal, client, app = await self._c()
         t0 = time.monotonic()
         if image.startswith(self.SNAP):   # a sandbox's filesystem saved earlier (snapshot()): no build
@@ -993,7 +1039,7 @@ class Modal:
         if (opts or {}).get("env"):   # a named image's env (backend `images`); disk_gb does not apply on Modal
             kw["secrets"] = [modal.Secret.from_dict(dict(opts["env"]))]
         tried = []
-        for t in _as_list(self.cfg["gpu_type"]):
+        for t in types:
             try:
                 sb = await asyncio.wait_for(modal.Sandbox.create.aio(
                     "sleep", "infinity", app=app, image=img, gpu=str(t) + (f":{gpus}" if gpus > 1 else ""),
@@ -1078,7 +1124,16 @@ class Daytona:
             self._c = daytona.AsyncDaytona(daytona.DaytonaConfig(api_key=self.key))
         return daytona, self._c
 
+    def quotes(self, gpus: int) -> list[tuple[str, float | None]]:
+        """Daytona's price cannot be read: the rate the config states (usd_per_hour per GPU), None without one"""
+        r = float(self.cfg.get("usd_per_hour", 0) or 0) * gpus
+        return [(str(_as_list(self.cfg["gpu_type"])[0]), r or None)]
+
     async def create(self, name, gpus, image, pubkey, pull_auth=None, ports=(), opts=None):
+        cap = float(self.cfg.get("max_price_per_hour") or 0)
+        q = self.quotes(gpus)
+        if cap and q[0][1] is not None and q[0][1] > cap + PRICE_EPS:
+            raise RunnerError(over_cap_text("Daytona", q, cap))
         d, c = await self.client()   # (ports: Daytona opens a preview for any port on demand; see endpoint())
         o = opts or {}   # a named image's env / disk_gb (backend `images`)
         if pull_auth:
@@ -1471,6 +1526,10 @@ class PodBackend:
         # what a GPU-hour costs leases on this backend (USD caps): set here, it is what leases are charged; else a
         # rented machine's own price (estimated until the machine exists), and nothing for an owned server
         self.usd_per_gpu_hour = None if cfg.get("usd_per_gpu_hour") is None else float(cfg["usd_per_gpu_hour"])
+        # the most one rented machine may cost per hour (0: no cap). Each provider applies it when it picks what to
+        # rent (Vast.ai offers, RunPod GPU types and clouds by RunPod's prices, Modal GPU types by list price,
+        # Daytona's stated rate); a machine that still comes out dearer is given back at once (_boot)
+        self.max_price = float(cfg.get("max_price_per_hour") or 0)
         self.rate_seen = 0.0   # $/GPU-hour of the last machine created (estimates before the next one exists)
         self._trees: dict[tuple[str, str], dict[str, str]] = {}   # (machine, dir) -> path -> stat of what it has
         # Saved environments, one per agent ("user/agent"): a machine's filesystem saved when it is given back
@@ -1603,11 +1662,22 @@ class PodBackend:
                 return float(p), "estimate"
         if kind == "daytona" and self.cfg.get("usd_per_hour"):
             return float(self.cfg["usd_per_hour"]) * gpus, "estimate"
-        if kind == "vast" and self.cfg.get("max_price_per_hour"):
-            return float(self.cfg["max_price_per_hour"]), "estimate"   # (the most a rented machine may cost)
+        if self.max_price:
+            return self.max_price, "estimate"   # (the most a rented machine may cost)
         if self.rate_seen:
             return self.rate_seen * gpus, "estimate"
         return None, "unknown until a machine has started"
+
+    def price_block(self, gpus: int = 1) -> str | None:
+        """Why no machine of `gpus` GPUs can be had within max_price_per_hour, from the prices known before renting
+        (Modal's list prices, Daytona's stated rate); None: some may (or they are only known when renting)."""
+        quotes = getattr(self.provider, "quotes", None)
+        if not self.max_price or self.owned or not callable(quotes):
+            return None
+        q = quotes(gpus)
+        if q and all(p is not None and p > self.max_price + PRICE_EPS for _, p in q):
+            return over_cap_text(self.name, q, self.max_price)
+        return None
 
     def lease_rate(self, l: dict) -> tuple[float | None, str]:
         """A granted lease's $/hour: usd_per_gpu_hour if set, else its machine's price (apportioned per GPU), else
@@ -1772,14 +1842,19 @@ class PodBackend:
     def health(self) -> dict:
         until = self._failed_at + self.cooldown()
         over = bool(self.spend_limit and self.spend() >= self.spend_limit)
-        return {"ok": not over and time.time() >= until, "failures": self.failures,
+        price = self.price_block()
+        return {"ok": not over and not price and time.time() >= until, "failures": self.failures,
                 "last_error": self.last_error or None, "spend_limit_reached": over,
+                **({"reason": price} if price else {}),
                 "unavailable_until": until if self.failures and time.time() < until else None,
                 "unterminated_machines": sorted(self.zombies)}
 
     def allocatable(self) -> bool:
-        """False while no new machine can be had: spend limit reached, or cooling down after failures."""
+        """False while no new machine can be had: spend limit reached, every price known above max_price_per_hour,
+        or cooling down after failures."""
         if self.spend_limit and self.spend() >= self.spend_limit:
+            return False
+        if self.price_block():
             return False
         return time.time() - self._failed_at >= self.cooldown()
 
@@ -1840,6 +1915,9 @@ class PodBackend:
             if self.spend_limit and self.spend() >= self.spend_limit:
                 raise RunnerError(f"{self.name}: spend limit ${self.spend_limit:.2f} reached "
                                   f"(spent ~${self.spend():.2f}); no new machines")
+            why = self.price_block(len(m.slots))
+            if why:
+                raise RunnerError(why)
             name = f"{self.prefix}L{l['id']}"
             pull_auth = None
             spec = self.images.get(m.image_name) if m.image_name else None
@@ -1893,6 +1971,15 @@ class PodBackend:
                 log.info("%s: machine %s no longer needed; terminating", self.name, mid)
                 await self._terminate_retry(mid)
                 raise RunnerError("the lease ended before its machine started")
+            if self.max_price and not self.owned and cost and cost > self.max_price + PRICE_EPS:
+                # the provider's filter let it through (a price change, a price not readable before): never keep it
+                self.spent += float(cost) * (time.time() - m.created) / 3600 + (float(once[0]) if once else 0.0)
+                self._save()
+                log.warning("%s: machine %s costs $%.3f/h, above max_price_per_hour $%.2f: giving it back",
+                            self.name, mid, cost, self.max_price)
+                await self._terminate_retry(mid)
+                raise RunnerError(f"{self.name}: the machine it got ({mid}) costs ${cost:.2f}/h, above "
+                                  f"max_price_per_hour ${self.max_price:.2f}: given back at once")
             self.machines.pop(m.id, None)
             self._ready[mid] = self._ready.pop(m.id, None)
             m.id, m.cost_per_hr, m.created = mid, cost, time.time()
@@ -1950,6 +2037,7 @@ class PodBackend:
                                    f" || true)")
         if rc != 0:
             raise RunnerError(f"setting up {m.id} failed: {err.strip()}")
+        await self._put_secrets(m, t)
         for s, line in zip(m.slots, [x for x in out.splitlines() if x.strip()]):
             p = [x.strip() for x in line.split(",")]
             if len(p) >= 3:
@@ -1969,6 +2057,38 @@ class PodBackend:
             if rc != 0:
                 raise RunnerError(f"the machine setup command failed (rc {rc}): {(err or out).strip()[-400:]}")
             log.info("%s: setup of %s took %.0fs", self.name, m.id, time.monotonic() - t0)
+
+    def _secret_targets(self, m: Machine) -> list[str]:
+        spec = self.images.get(m.image_name) if m.image_name else None
+        return sorted((spec or {}).get("secret_files") or {})
+
+    async def _put_secrets(self, m: Machine, t: Transport):
+        """A named image's `secret_files` (e.g. a Hugging Face token for gated weights), written into the machine
+        through the transport's stdin: the value is never on a command line (ps, the provider's logs), in the
+        machine's environment (`docker inspect`, the provider's console), in the config, the state file or a log.
+        The file is 0600, owned by the user jobs run as (written as root and handed over where only root may
+        create it). It is removed again before the machine's filesystem is saved (_save_env_then_terminate)."""
+        spec = self.images.get(m.image_name) if m.image_name else None
+        for target, src in sorted(((spec or {}).get("secret_files") or {}).items()):
+            try:
+                with open(src, "rb") as f:
+                    data = f.read()
+            except OSError as e:
+                raise RunnerError(f"{self.name}: the secret file for {target} (image {m.image_name}) cannot be "
+                                  f"read here: {e.strerror}") from None
+            q = shlex.quote(target)
+            put = (f"umask 077 && mkdir -p {shlex.quote(os.path.dirname(target))} && rm -f {q} && cat > {q} && "
+                   f"chmod 600 {q}")
+            rc, _, err = await t.run(put, stdin=data, timeout=60)
+            root = getattr(self.provider, "root_transport", None)
+            if rc not in (0, 255, -1) and root is not None:   # e.g. /run/secrets as a non-root image user
+                urc, uid, _ = await t.run("id -u", timeout=30)
+                if urc == 0 and uid.strip().isdigit():
+                    rc, _, err = await root(m.id).run(put + f" && chown {uid.strip()} {q}", stdin=data, timeout=60)
+            if rc != 0:
+                raise RunnerError(f"putting the secret file {target} on {m.id} failed (rc {rc}): "
+                                  f"{err.strip()[-200:]}")
+            log.info("%s: machine %s: secret file %s put there (%d bytes)", self.name, m.id, target, len(data))
 
     async def _cuda_check(self, m: Machine, t: Transport):
         """nvidia-smi answering is not CUDA working: seen on a RunPod RTX 4090 host (2026-12-24), every CUDA
@@ -2129,8 +2249,17 @@ class PodBackend:
     async def _save_env_then_terminate(self, m: Machine, trees: dict, t: Transport | None):
         t0 = time.time()
         try:
-            if t is not None:   # the jobs' scripts and logs are not part of an environment
-                await t.run(f"rm -rf {WORK}/j*", timeout=60)
+            secrets = self._secret_targets(m)
+            if t is not None:   # the jobs' scripts and logs are not part of an environment, nor its secret files
+                rm = f"rm -rf {WORK}/j*" + "".join(f" {shlex.quote(x)}" for x in secrets)
+                rc, _, err = await t.run(rm, timeout=60)
+                root = getattr(self.provider, "root_transport", None)
+                if rc != 0 and secrets and root is not None:   # (put there as root)
+                    rc, _, err = await root(m.id).run(rm, timeout=60)
+                if rc != 0 and secrets:
+                    raise RunnerError(f"removing its secret files failed ({err.strip()[-120:]}): not saved")
+            elif secrets:
+                raise RunnerError("its secret files could not be removed (no connection): not saved")
             tag = f"{self.prefix}{hashlib.sha256(m.owner.encode()).hexdigest()[:10]}-{int(t0)}"
             ref = await asyncio.wait_for(self.provider.snapshot(m.id, tag, ttl=self.env_ttl),
                                          parse_duration(self.cfg.get("env_timeout", "10m")) + 60)

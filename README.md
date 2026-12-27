@@ -403,8 +403,8 @@ lease nears expiry, `warnings` say so.
   * A lease's rate (`usd_per_hour`, all its GPUs) is its backend's `usd_per_gpu_hour` when the config sets one
     (`local.usd_per_gpu_hour` for this host, `backends.<name>.usd_per_gpu_hour` for an owned server or to override a
     provider's price; default 0: free), else its rented machine's price (RunPod / Vast.ai report it; Modal list
-    prices; apportioned per GPU), estimated until the machine exists (Vast.ai `max_price_per_hour`, Daytona
-    `usd_per_hour`, else the backend's last machine). It accrues while the lease is held (the same time GPU-hours
+    prices; apportioned per GPU), estimated until the machine exists (Modal list prices, Daytona `usd_per_hour`,
+    the backend's `max_price_per_hour`, else the backend's last machine). It accrues while the lease is held (the same time GPU-hours
     charge: a machine's boot and its keep-warm time are not charged to the lease; `spend_limit_usd` counts those).
   * Caps: `budgets: [{usd: 25, window: 30d}]` in `policy.defaults` / `agents` / `users` (users: shared by all the
     user's agents), and caps an admin sets: `gpuctl agent create NAME --usd 25` (or `token create ... --usd 25`)
@@ -522,6 +522,7 @@ backends:
     image: runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04
     keep_warm: 10m                            # a released machine waits this long for its agent's next lease
     spend_limit_usd: 20                       # no new machines once the estimated spend reaches this
+    max_price_per_hour: 3.5                   # never a machine dearer than this ($/hour; below: every provider)
     sync_max_mb: 2048                         # largest working directory a job may copy
   # vast:   {provider: vast, api_key_file: ~/.gpulake/vast_key, gpu_type: "RTX 3090", slots: 1,
   #          image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-runtime, max_price_per_hour: 3,
@@ -616,6 +617,14 @@ How a lease on remote GPUs works:
   shared, and the machine has its own internet access. The job's response tells the agent all this.
 * Logs stream into the same job log as a local job; `gpurun logs`, signals, stop, expiry and restarts work the
   same (a restarted coordinator re-attaches to remote jobs and terminates machines it does not know).
+* **`max_price_per_hour`** (any rented backend): the most one machine may cost per hour. Vast.ai searches only
+  offers at or below it; RunPod reads its prices per GPU type and cloud (GraphQL `gpuTypes`: `securePrice`,
+  `communityPrice`) and tries only the types and clouds within it; Modal tries only the `gpu_type`s whose list price
+  (`MODAL_PRICES`, or `usd_per_hour`) is within it; Daytona (whose price cannot be read) compares its `usd_per_hour`.
+  When every price known beforehand is above the cap the backend's GPUs are not handed out (`gpuctl status`: health
+  `reason`). A machine whose own price, once created, is still above it (a price change; RunPod's prices not
+  readable) is given back at once and counts as a failed start. Before its first machine, a lease on the backend is
+  estimated at the cap.
 * Spend is estimated from each machine's hourly price. At `spend_limit_usd`, or for `fail_cooldown` (5 min)
   after a machine fails to start, the backend's GPUs are not handed out. `gpuctl status` lists each backend's
   machines, their state and the spend so far.
@@ -632,6 +641,14 @@ How a lease on remote GPUs works:
     vast: {provider: vast, gpu_type: "RTX 5090", max_price_per_hour: 0.8,
            images: {h3-video: {image: "zhuomingchen/minimax-h3-video-server:pika-turbo-8", disk_gb: 80}}}
   ```
+  `secret_files: {/run/secrets/hf: /home/me/.gpulake/hf_token}` gives an image a secret its server reads from a
+  file (e.g. a Hugging Face token for gated weights, with `env: {HF_TOKEN_PATH: /run/secrets/hf}`): only the paths
+  are in the config. On a rented machine or an owned server the file is written there when the machine is set up,
+  through the stdin of a command over the machine's own channel (SSH, docker exec, the provider's SDK), 0600 for
+  the user jobs run as; never on a command line, in the machine's environment (`docker inspect`, the provider's
+  console), the database, the state files or a log; it is removed before the machine's filesystem is saved (saved
+  environments: no save when that fails). A local job gets it mounted read-only. Jobs of the lease can read it (it
+  is there for them): give it only to images whose leases you trust with it.
   `gpurun request|batch|submit --image h3-video` (MCP `image`; `POST /v1/leases`, `/v1/jobs` `image`): the lease's
   machine is created from that image, with its `env` (also exported in each job), `disk_gb` (RunPod, Vast.ai,
   Daytona) and `docker_args` (only where gpulake runs `docker run` itself: `ssh`, `docker`, `local`; e.g. host

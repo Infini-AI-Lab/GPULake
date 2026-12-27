@@ -125,9 +125,17 @@ def parse_duration(v) -> float:
 IMAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
+SECRET_TARGET = re.compile(r"^/[A-Za-z0-9._/-]+$")
+
+
 def parse_images(d, where: str, docker_args_ok: bool = True) -> dict[str, dict]:
-    """`images:` of a backend (or of `local`): name -> {image, docker_args, env, disk_gb, min_ram_gb, download_gb}; a
-    plain string is the image.
+    """`images:` of a backend (or of `local`): name -> {image, docker_args, env, disk_gb, min_ram_gb, download_gb,
+    secret_files}; a plain string is the image.
+    secret_files: {path in the machine: a private file on this host}: a secret (e.g. a Hugging Face token for gated
+    weights) the image's server reads from a file. Only the paths are in the config; the file is read when a machine
+    is set up and written there through the machine's own channel (stdin of an SSH / docker exec / SDK command, never
+    a command line or an environment variable), mounted read-only on a local GPU, and removed before a machine's
+    filesystem is saved (saved environments).
     Checked at start-up, so a typo stops the coordinator instead of failing a lease later."""
     out = {}
     for name, spec in (d or {}).items():
@@ -138,10 +146,10 @@ def parse_images(d, where: str, docker_args_ok: bool = True) -> dict[str, dict]:
             spec = {"image": spec}
         if not isinstance(spec, dict) or not isinstance(spec.get("image"), str) or not spec["image"].strip():
             raise SystemExit(f"{where}: images.{name} needs `image: <docker image reference>`")
-        bad = set(spec) - {"image", "docker_args", "env", "disk_gb", "min_ram_gb", "download_gb"}
+        bad = set(spec) - {"image", "docker_args", "env", "disk_gb", "min_ram_gb", "download_gb", "secret_files"}
         if bad:
             raise SystemExit(f"{where}: images.{name}: unknown setting(s) {', '.join(sorted(bad))} "
-                             f"(image, docker_args, env, disk_gb, min_ram_gb, download_gb)")
+                             f"(image, docker_args, env, disk_gb, min_ram_gb, download_gb, secret_files)")
         args = spec.get("docker_args") or []
         if not isinstance(args, list) or not all(isinstance(a, (str, int, float)) for a in args):
             raise SystemExit(f"{where}: images.{name}.docker_args must be a list of strings")
@@ -151,13 +159,26 @@ def parse_images(d, where: str, docker_args_ok: bool = True) -> dict[str, dict]:
         env = spec.get("env") or {}
         if not isinstance(env, dict) or not all(str(k).isidentifier() for k in env):
             raise SystemExit(f"{where}: images.{name}.env must map variable names to values")
+        secrets = spec.get("secret_files") or {}
+        if not isinstance(secrets, dict):
+            raise SystemExit(f"{where}: images.{name}.secret_files must map a path in the machine to a file here")
+        sf = {}
+        for target, src in secrets.items():
+            target, src = str(target), os.path.expanduser(str(src or ""))
+            if not SECRET_TARGET.match(target) or "/../" in target + "/" or target.endswith("/"):
+                raise SystemExit(f"{where}: images.{name}.secret_files: {target!r} must be an absolute file path "
+                                 f"(letters, digits, '.', '_', '-', '/')")
+            if not os.path.isabs(src) or not os.path.isfile(src):
+                raise SystemExit(f"{where}: images.{name}.secret_files.{target}: {src!r} is not a file here")
+            sf[target] = src
         out[name] = {"image": spec["image"].strip(), "docker_args": [str(a) for a in args],
                      "env": {str(k): str(v) for k, v in env.items()},
                      "disk_gb": int(spec["disk_gb"]) if spec.get("disk_gb") else None,
                      # host needs of a model server (rented backends pick hosts by them): RAM for weights held in
                      # host memory, and what it downloads at start (Vast.ai hosts charge per TB)
                      "min_ram_gb": float(spec["min_ram_gb"]) if spec.get("min_ram_gb") else None,
-                     "download_gb": float(spec["download_gb"]) if spec.get("download_gb") else None}
+                     "download_gb": float(spec["download_gb"]) if spec.get("download_gb") else None,
+                     "secret_files": sf}
     return out
 
 
