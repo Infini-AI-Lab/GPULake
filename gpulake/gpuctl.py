@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import sys
+import time
 
 from .config import load_config
 
@@ -14,18 +15,18 @@ CLIENT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))
 
 
 class UnixHTTP(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__("localhost", timeout=60)
+    def __init__(self, path, timeout=60):
+        super().__init__("localhost", timeout=timeout)
         self.path = path
 
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(60)
+        self.sock.settimeout(self.timeout)
         self.sock.connect(self.path)
 
 
-def call(sock, method, path, body=None):
-    c = UnixHTTP(sock)
+def call(sock, method, path, body=None, timeout=60):
+    c = UnixHTTP(sock, timeout)
     try:
         c.request(method, path, body=json.dumps(body) if body is not None else None,
                   headers={"Content-Type": "application/json"})
@@ -74,6 +75,41 @@ def print_status(s):
         print("\njobs:")
         for j in s["jobs"]:
             print(f"  {j['job_id']:6} {j['lease_id']:6} {j['state']:8} {' '.join(j['argv'])[:80]}")
+
+
+def print_billing(r):
+    """`gpuctl billing`: what costs money now, per backend"""
+    print(f"billing now: ${r.get('usd_per_hour', 0):.2f}/h")
+    for b in r.get("backends", []):
+        if not b.get("billed"):
+            continue
+        listed = (time.strftime("%H:%M:%S", time.localtime(b["listed_at"])) if b.get("listed_at") else "never")
+        print(f"\n{b['backend']} ({b['provider']}): ${b['usd_per_hour']:.2f}/h, provider listed {listed}"
+              + (f" (listing failed: {b['list_error']})" if b.get("list_error") else ""))
+        for m in b["machines"]:
+            what = m["lease"] or ("idle, warm until " + time.strftime("%H:%M", time.localtime(m["warm_until"]))
+                                  if m.get("warm_until") else "idle")
+            print(f"  {m['id']:24} {m['state']:8} {what:28} ${m['usd_per_hour']:.2f}/h {m.get('gpu_name') or ''} "
+                  f"{m['owner']}")
+        for m in b["unterminated"]:
+            print(f"  {m['id']:24} UNTERMINATED (terminate not confirmed; retried) ${m.get('usd_per_hour') or 0:.2f}/h")
+        for m in b["orphans"]:
+            print(f"  {m['id']:24} ORPHAN (the provider has it; gpulake does not know it)")
+    left = [c for c in r.get("containers", []) if c["running"]]
+    if left:
+        print("\njob containers on this host:")
+        for c in left:
+            print(f"  {c['container']:32} {c['job_id']:6} {c['state']:8} {c.get('agent') or ''}"
+                  + ("  LEFT OVER" if c["left_over"] else ""))
+    if r.get("terminated") is not None:
+        print("\nsweep: terminated " + (", ".join(f"{t['backend']}/{t['id']} ({t['why']})" for t in r["terminated"])
+                                       or "nothing"))
+        for t in r.get("remaining", []):
+            print(f"  remaining {t['backend']}/{t['id']}: {t['why']}")
+        for c in r.get("removed_containers", []):
+            print(f"  removed container {c}")
+        for e in r.get("errors", []):
+            print(f"  error: {e}")
 
 
 def _usd_args(p):
@@ -132,6 +168,14 @@ def main(argv=None):
     tr.add_argument("--agent")
     tr.add_argument("--user")
     tsub.add_parser("list")
+    bp = sub.add_parser("billing", help="what costs money now: cloud machines (leased, warm, unterminated, orphans), "
+                                        "job containers; --sweep terminates orphans (and --idle-now idle machines)")
+    bp.add_argument("--list", action="store_true", help="ask each cloud provider for its machines now")
+    bp.add_argument("--sweep", action="store_true", help="forced sweep now: list each provider, terminate orphans, "
+                                                         "retry unconfirmed terminates, remove left-over job containers")
+    bp.add_argument("--idle-now", action="store_true", help="--sweep: also terminate idle warm machines now (never "
+                                                            "one with a lease)")
+    bp.add_argument("--owner", action="append", help="--sweep: terminate the idle machines of this user/agent")
     sub.add_parser("reload", help="reload the policy section of the config")
     rp = sub.add_parser("report", help="GPU time held / running jobs / SM utilization, queue waits, per agent")
     rp.add_argument("--since", default="1h", help="window ending now, e.g. 30m, 2h (default 1h)")
@@ -178,6 +222,15 @@ def main(argv=None):
             q["user"] = a.user
         r = call(sock, "GET", "/admin/report?" + urlencode(q))
         print(json.dumps(r, indent=1)) if a.json else print(format_report(r))
+        return
+    if a.cmd == "billing":
+        if a.sweep or a.idle_now or a.owner:
+            r = call(sock, "POST", "/admin/billing/sweep", {"idle_now": a.idle_now, "owners": a.owner or []},
+                     timeout=600)
+            r = dict(r.pop("billing"), **r)
+        else:
+            r = call(sock, "GET", "/admin/billing" + ("?list=1" if a.list else ""), timeout=180)
+        print(json.dumps(r, indent=1)) if a.json else print_billing(r)
         return
     if a.cmd == "status":
         s = call(sock, "GET", "/admin/status")

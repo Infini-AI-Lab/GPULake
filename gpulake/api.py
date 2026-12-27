@@ -431,6 +431,22 @@ async def a_reload(request):
     return _json({"reloaded": True})
 
 
+async def a_billing(request):
+    """?list=1: ask each cloud provider for its machines now (else: the last listing)"""
+    return _json(await request.app[COORD].billing(list_now=request.query.get("list") in ("1", "true", "yes")))
+
+
+async def a_billing_sweep(request):
+    """{idle_now?: bool (terminate every idle warm machine now), owners?: ["user/agent", ...] (only theirs),
+    containers?: bool (default true: remove left-over job containers)}"""
+    c, b = request.app[COORD], await _body(request)
+    owners = b.get("owners") or []
+    if not isinstance(owners, list) or not all(isinstance(o, str) for o in owners):
+        raise ApiError(400, "owners: a list of \"user/agent\" names")
+    return _json(await c.billing_sweep(idle_now=bool(b.get("idle_now")), owners=owners,
+                                       containers=b.get("containers", True) is not False))
+
+
 def admin_app(c: Coordinator) -> web.Application:
     app = web.Application(middlewares=[errors])
     app[COORD] = c
@@ -446,5 +462,7 @@ def admin_app(c: Coordinator) -> web.Application:
         web.post("/admin/caps", a_cap_set),
         web.post("/admin/reload", a_reload),
         web.get("/admin/leases", a_leases),
+        web.get("/admin/billing", a_billing),
+        web.post("/admin/billing/sweep", a_billing_sweep),
     ])
     return app

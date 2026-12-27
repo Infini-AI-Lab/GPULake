@@ -1524,6 +1524,13 @@ class PodBackend:
         self.health_every = parse_duration(cfg.get("health_every", "60s"))  # provider status of each machine
         self.sweep_every = parse_duration(cfg.get("sweep_every", "10m"))    # orphan sweep (leaked machines)
         self.zombies: set[str] = set()    # machines a terminate has not been confirmed for: retried until it is
+        # what a machine given up was (price, GPU, owner), until its terminate is confirmed: the billing report
+        # names a machine that still bills after it left self.machines (a zombie) in plain words
+        self.gone: dict[str, dict] = {}
+        self.listed: list[str] | None = None   # the provider's machines under our prefix at the last listing
+        self.listed_at = 0.0
+        self.list_error = ""
+        self._sweep_lock = asyncio.Lock()     # forced sweeps (billing): one at a time per backend
         self.on_lost = None               # coordinator callback (lease id, why) when a leased machine is lost
         self._last_health = 0.0
         self._next_sweep = 0.0
@@ -1561,6 +1568,7 @@ class PodBackend:
             return
         self.spent = d.get("spent", 0.0)
         self.zombies = set(d.get("zombies", []))
+        self.gone = {k: v for k, v in (d.get("gone") or {}).items() if k in self.zombies}
         self.failures, self._failed_at = int(d.get("failures", 0)), float(d.get("failed_at", 0.0))
         self.last_error = d.get("last_error", "")
         self.machines = {m["id"]: Machine(**m) for m in d.get("machines", [])}
@@ -1573,6 +1581,7 @@ class PodBackend:
         with open(tmp, "w") as f:
             json.dump({"spent": self.spent, "machines": [asdict(m) for m in self.machines.values()],
                        "jobs": [asdict(j) for j in self.jobs.values()], "zombies": sorted(self.zombies),
+                       "gone": {k: v for k, v in self.gone.items() if k in self.zombies},
                        "failures": self.failures, "failed_at": self._failed_at, "last_error": self.last_error,
                        "envs": self.envs, "rate_seen": self.rate_seen},
                       f, indent=1)
@@ -2040,6 +2049,8 @@ class PodBackend:
         save = (keep_env and self.reuse_env and m.used and m.state in ("ready", "warm") and
                 callable(getattr(self.provider, "snapshot", None)) and not m.id.startswith("pending-"))
         self.machines.pop(m.id, None)
+        if not m.id.startswith("pending-"):
+            self.gone[m.id] = self._machine_info(m)
         transport = self._transport.pop(m.id, None)
         self.spent += m.cost_per_hr * (time.time() - m.created) / 3600 + m.cost_once
         task = self._ready.pop(m.id, None)
@@ -2138,6 +2149,7 @@ class PodBackend:
         for k in range(tries):
             try:
                 await self.provider.terminate(mid)
+                self.gone.pop(mid, None)
                 if mid in self.zombies:
                     self.zombies.discard(mid)
                     self._save()
@@ -2145,7 +2157,10 @@ class PodBackend:
                 return True
             except Exception as e:
                 if "404" in str(e) or "not found" in str(e).lower():   # already gone
-                    self.zombies.discard(mid)
+                    self.gone.pop(mid, None)
+                    if mid in self.zombies:
+                        self.zombies.discard(mid)
+                        self._save()
                     return True
                 log.warning("%s: terminate %s failed (%s); retrying", self.name, mid, e)
                 if k + 1 < tries:
@@ -2167,6 +2182,166 @@ class PodBackend:
         if self._terminating:
             await asyncio.gather(*self._terminating, return_exceptions=True)
 
+    # ------------------------------------------------------------------ billing (what costs money now)
+    LIST_TIMEOUT = 60.0   # a provider listing in a forced sweep: never wait longer
+
+    def gpu_name(self, m: Machine | None = None) -> str | None:
+        """the machine's GPU model as it reported it, else the backend's configured GPU type"""
+        if m is not None:
+            for s in m.slots:
+                n = (self.gpu_static.get(s) or {}).get("name")
+                if n:
+                    return str(n)
+        t = _as_list(self.cfg.get("gpu_type"))
+        return str(t[0]).replace("_", " ") if t else None
+
+    def _machine_info(self, m: Machine) -> dict:
+        return {"usd_per_hour": round(m.cost_per_hr, 4), "gpus": len(m.slots), "gpu_name": self.gpu_name(m),
+                "owner": m.owner, "image": m.image_name or m.image, "since": m.created}
+
+    def billing_view(self, now: float | None = None) -> dict:
+        """Every machine of this backend that may cost money now: the ones it holds (leased, warm, booting, being
+        created), the ones it gave up whose terminate is not confirmed (`unterminated`), and the provider's machines
+        under our prefix at the last listing that it does not know (`orphans`: a create that timed out but happened,
+        a crashed coordinator's). An owned server bills nothing (`billed: false`)."""
+        now = now or time.time()
+        kind = self.cfg.get("provider", self.name)
+        rows = []
+        for m in self.machines.values():
+            pending = m.id.startswith("pending-")
+            warm_until = (m.idle_since + self.keep_warm) if m.lease is None and m.idle_since else None
+            rows.append(dict(self._machine_info(m), id=m.id, pending=pending, state=m.state,
+                             lease=f"L{m.lease}" if m.lease is not None else None, idle_since=m.idle_since,
+                             warm_until=warm_until, error=m.error or None,
+                             cost_usd=round(m.cost_per_hr * max(0.0, now - m.created) / 3600 + m.cost_once, 4)
+                             if not pending else 0.0))
+        unterminated = [dict(self.gone.get(mid) or {}, id=mid) for mid in sorted(self.zombies)]
+        known = set(self.machines) | set(self.zombies)
+        orphans = [{"id": mid} for mid in (self.listed or []) if mid not in known]
+        billed = not self.owned
+        rate = sum(r["usd_per_hour"] for r in rows if not r["pending"]) + \
+            sum(float(u.get("usd_per_hour") or 0) for u in unterminated)
+        return {"backend": self.name, "provider": kind, "owned": self.owned, "billed": billed,
+                "keep_warm_s": self.keep_warm, "machines": rows, "unterminated": unterminated, "orphans": orphans,
+                "listed_at": self.listed_at or None, "list_error": self.list_error or None,
+                "usd_per_hour": round(rate, 4) if billed else 0.0,
+                "creating": any(r["pending"] for r in rows)}
+
+    async def refresh_listing(self) -> list[str] | None:
+        """the provider's machines under our prefix, now (bounded); None when the listing failed (list_error)"""
+        try:
+            listed = await asyncio.wait_for(self.provider.list(self.prefix), self.LIST_TIMEOUT)
+        except Exception as e:
+            self.list_error = str(e)[:300] or type(e).__name__
+            log.warning("%s: listing machines failed: %s", self.name, self.list_error)
+            return None
+        self.listed, self.listed_at, self.list_error = [str(x) for x in listed], time.time(), ""
+        return self.listed
+
+    def _give_up(self, m: Machine, why: str) -> dict:
+        """(synchronous: no other task can take the machine meanwhile) out of self.machines and its money counted,
+        as _terminate does, but the terminate itself is left to the caller (one bounded try)"""
+        for k in [k for k in self._trees if k[0] == m.id]:
+            self._trees.pop(k, None)
+        self.machines.pop(m.id, None)
+        self._transport.pop(m.id, None)
+        self.spent += m.cost_per_hr * (time.time() - m.created) / 3600 + m.cost_once
+        task = self._ready.pop(m.id, None)
+        if task and not task.done():
+            task.cancel()
+        info = self.gone[m.id] = self._machine_info(m)
+        self._save()
+        log.info("%s: terminating machine %s now (%s)", self.name, m.id, why)
+        return info
+
+    async def sweep(self, idle_now: bool = False, owners=None) -> dict:
+        """A forced billing sweep, now (not at sweep_every): idle machines are given up (idle_now: every machine
+        without a lease; owners: only those created for these "user/agent"s), unconfirmed terminates are tried
+        again, the provider is listed and machines we do not know are terminated (unless a machine is being
+        created right now: it would look like one; then they wait for the next sweep), and the provider is listed
+        again to confirm. A machine with a lease is never touched. -> {backend, provider, terminated: [{id, why,
+        usd_per_hour, ...}], remaining: [{id, why, ...}], listed: bool, error?}"""
+        owners = set(owners or ())
+        kind = self.cfg.get("provider", self.name)
+        res = {"backend": self.name, "provider": kind, "terminated": [], "remaining": [], "listed": False}
+        if self.owned:       # an owned server: nothing is billed; its containers are the backend's own business
+            return res
+        async with self._sweep_lock:
+            busy = {j.machine for j in self.jobs.values()}
+            todo: dict[str, tuple[dict, str]] = {}
+            # 1. idle machines: picked and given up in one synchronous pass (a lease being granted now cannot take
+            #    one of them half way: _machine_for runs between our awaits, never inside this loop)
+            if idle_now or owners:
+                for m in list(self.machines.values()):
+                    if m.lease is not None or m.id.startswith("pending-") or m.id in busy:
+                        continue
+                    if m.state not in ("warm", "failed", "ready"):
+                        continue
+                    if not idle_now and m.owner not in owners:
+                        continue
+                    why = "idle: nothing is running" if idle_now else "idle: its film or agent ended"
+                    todo[m.id] = (self._give_up(m, why), why)
+            # 2. given up before, terminate not confirmed
+            for mid in sorted(self.zombies):
+                todo.setdefault(mid, (dict(self.gone.get(mid) or {}), "its earlier terminate was not confirmed"))
+            # 3. machines the provider has under our prefix that we do not know
+            creating = any(mid.startswith("pending-") for mid in self.machines)
+            listed = await self.refresh_listing()
+            creating = creating or any(mid.startswith("pending-") for mid in self.machines)
+            if listed is None:
+                res["error"] = f"listing the provider's machines failed: {self.list_error}"
+            else:
+                res["listed"] = True
+                for mid in listed:
+                    if mid in self.machines or mid in todo:
+                        continue
+                    if creating:
+                        res["remaining"].append({"id": mid, "why": "not ours as far as we know, but a machine is "
+                                                 "being created now: checked again at the next sweep"})
+                        self._reconciled = False      # the tick sweeps again once nothing is being created
+                        continue
+                    log.info("%s: terminating orphaned machine %s", self.name, mid)
+                    todo[mid] = ({}, "orphan: the provider has it, gpulake did not know it")
+            # one bounded try each, side by side; a failure stays in zombies (tick() tries again every minute)
+            ids = list(todo)
+            oks = await asyncio.gather(*(self._terminate_retry(mid, tries=1) for mid in ids))
+            done = [mid for mid, ok in zip(ids, oks) if ok]
+            for mid, ok in zip(ids, oks):
+                if not ok:
+                    self.gone.setdefault(mid, dict(todo[mid][0]))
+                    if mid not in self.zombies:
+                        self.zombies.add(mid)
+                        self._save()
+            # 4. confirm: the provider must not list them any more (else: retried as zombies)
+            if done and listed is not None:
+                again = await self.refresh_listing()
+                still = set(again or ()) & set(done)
+                for mid in still:
+                    self.gone.setdefault(mid, dict(todo[mid][0]))
+                    self.zombies.add(mid)
+                if still:
+                    self._save()
+                done = [mid for mid in done if mid not in still]
+            for mid in done:
+                res["terminated"].append(dict(todo[mid][0], id=mid, why=todo[mid][1]))
+            # 5. what still costs money, and why
+            for m in self.machines.values():
+                if m.id.startswith("pending-"):
+                    why = f"being created for lease L{m.lease}" if m.lease is not None else "being created"
+                elif m.lease is not None:
+                    why = f"in use by lease L{m.lease}"
+                elif m.id in busy:
+                    why = "a job still runs on it"
+                else:
+                    why = (f"kept warm for {m.owner}'s next lease until "
+                           f"{time.strftime('%H:%M', time.localtime((m.idle_since or time.time()) + self.keep_warm))}")
+                res["remaining"].append(dict(self._machine_info(m), id=m.id, state=m.state,
+                                             lease=f"L{m.lease}" if m.lease is not None else None, why=why))
+            for mid in sorted(self.zombies):
+                res["remaining"].append(dict(self.gone.get(mid) or {}, id=mid,
+                                             why="terminate failed or not confirmed yet: tried again every minute"))
+        return res
+
     async def tick(self):
         now = time.time()
         if now - self._last_tick < 10:
@@ -2180,6 +2355,7 @@ class PodBackend:
                 if any(mid.startswith("pending-") for mid in self.machines):
                     raise _Later()   # one being created now would look like an orphan: sweep later
                 listed = await self.provider.list(self.prefix)
+                self.listed, self.listed_at, self.list_error = list(listed), time.time(), ""
                 if any(mid.startswith("pending-") for mid in self.machines):
                     raise _Later()
                 self._reconciled = True
@@ -2191,6 +2367,7 @@ class PodBackend:
                 pass
             except Exception as e:
                 self._reconciled = True
+                self.list_error = str(e)[:300] or type(e).__name__
                 log.warning("%s: listing machines failed: %s", self.name, e)
         for m in list(self.machines.values()):
             if m.lease is None and m.state in ("warm", "failed", "ready") and \

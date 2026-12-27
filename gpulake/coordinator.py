@@ -2579,6 +2579,79 @@ class Coordinator:
                 "backends": self.runner.describe() if hasattr(self.runner, "describe") else [],
                 "usd_caps": self.caps_report()}
 
+    # ================================================================ billing: what costs money now
+    LINGER_S = 60.0   # a job container whose job ended this long ago and still runs is left over (a stop that failed)
+
+    async def _job_containers(self) -> list[dict]:
+        """this instance's local job containers (Docker, labelled gpulake.job) with their job and lease"""
+        local = getattr(self.runner, "local", self.runner)
+        if not hasattr(local, "list_job_containers"):
+            return []
+        try:
+            conts = await local.list_job_containers()
+        except Exception as e:
+            log.warning("billing: listing job containers failed: %s", e)
+            return []
+        out, now = [], self.clock()
+        for jid, (name, running) in sorted(conts.items()):
+            j = self.store.job(jid)
+            l = self.store.lease(j["lease_id"]) if j and j.get("lease_id") else None
+            ended = (j or {}).get("ended")
+            live = bool(j) and j["state"] in ("queued", "starting", "running")
+            out.append({"job_id": f"J{jid}", "container": name, "running": bool(running),
+                        "state": j["state"] if j else "unknown", "lease_id": f"L{l['id']}" if l else None,
+                        "agent": f"{l['user']}/{l['agent']}" if l else None,
+                        "left_over": bool(running) and not live and (ended is None or now - ended >= self.LINGER_S)})
+        return out
+
+    async def billing(self, list_now: bool = False) -> dict:
+        """GET /admin/billing: per backend the machines that exist (state, lease or idle, $/h, since, keep-warm
+        deadline), those given up whose terminate is not confirmed, the provider's machines under our prefix that we
+        do not know (orphans, from the last listing; list_now: listed now), the open leases with their $/h, and this
+        host's job containers (left_over: its job ended, the container still runs)."""
+        remotes = list(getattr(self.runner, "remotes", []))
+        if list_now:
+            await asyncio.gather(*(r.refresh_listing() for r in remotes if not r.owned))
+        now = time.time()
+        backends = [r.billing_view(now) for r in remotes]
+        leases = [dict(self.lease_view(l, owner=False), agent=f"{l['user']}/{l['agent']}")
+                  for l in self.store.leases(f"state IN {OPEN}")]
+        return {"at": now, "backends": backends, "leases": leases,
+                "jobs": [dict(self.job_view(j), agent=f"{j['user']}/{j['agent']}")
+                         for j in self.store.jobs("state IN ('starting','running')")],
+                "containers": await self._job_containers(),
+                "usd_per_hour": round(sum(b["usd_per_hour"] for b in backends), 4)}
+
+    async def billing_sweep(self, idle_now: bool = False, owners=None, containers: bool = True) -> dict:
+        """POST /admin/billing/sweep: every cloud backend's forced sweep (PodBackend.sweep) side by side, and this
+        host's left-over job containers removed (containers). A machine or a container of a lease that is open is
+        never touched. -> {terminated, remaining, removed_containers, errors, billing (the report after it)}"""
+        remotes = [r for r in getattr(self.runner, "remotes", []) if not r.owned]
+        res = await asyncio.gather(*(r.sweep(idle_now=idle_now, owners=owners) for r in remotes),
+                                   return_exceptions=True)
+        out = {"terminated": [], "remaining": [], "removed_containers": [], "errors": []}
+        for r, x in zip(remotes, res):
+            if isinstance(x, BaseException):
+                out["errors"].append({"backend": r.name, "error": str(x)[:300] or type(x).__name__})
+                continue
+            out["terminated"] += [dict(t, backend=r.name, provider=x["provider"]) for t in x["terminated"]]
+            out["remaining"] += [dict(t, backend=r.name, provider=x["provider"]) for t in x["remaining"]]
+            if x.get("error"):
+                out["errors"].append({"backend": r.name, "error": x["error"]})
+        if containers:
+            local = getattr(self.runner, "local", self.runner)
+            for c in await self._job_containers():
+                if c["left_over"] and hasattr(local, "remove"):
+                    try:
+                        await local.remove(c["container"])
+                        out["removed_containers"].append(c["container"])
+                        log.info("billing sweep: removed left-over job container %s (%s %s)", c["container"],
+                                 c["job_id"], c["state"])
+                    except Exception as e:
+                        out["errors"].append({"container": c["container"], "error": str(e)[:300]})
+        out["billing"] = await self.billing()
+        return out
+
     def caps_report(self) -> list[dict]:
         """Caps set by an admin (gpuctl token create --usd, gpuctl cap), with what has been spent against them."""
         now, out = self.clock(), []

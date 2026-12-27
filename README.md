@@ -756,7 +756,7 @@ error and rate-limit; terminate calls fail; local GPUs fall off the bus. What th
 | a machine vanishes while idle or between jobs | health checks (`health_every`, 60 s) notice; same as above |
 | a submitted job waits for a slow boot while another GPU is free | it moves there (see GPU backends) |
 | terminate fails | retried, then every minute (also after a restart; the state file keeps the list) until the provider confirms; `health.unterminated_machines` lists them |
-| a machine leaks (a create that timed out but happened) | the orphan sweep (`sweep_every`, 10 min) terminates machines with this backend's name prefix that it does not know |
+| a machine leaks (a create that timed out but happened) | the orphan sweep (`sweep_every`, 10 min) terminates machines with this backend's name prefix that it does not know; `gpuctl billing --sweep` (`POST /admin/billing/sweep`) does it now, never while a machine is being created (it would look like one) |
 | a local GPU disappears from the driver, or fails to start a job container (`nvidia-container-cli`, NVML errors) | not scheduled while missing / for `runner.gpu_fault_cooldown` (10 min); the job is rerun on another GPU; `waiting_for` says why |
 | the coordinator restarts | leases, jobs and machines are in SQLite and the backends' state files; jobs are re-attached, failure counts and cool-downs kept |
 
@@ -781,7 +781,30 @@ gpuctl cap set --user alice [--agent a1] --usd 100 [--window 30d] ; gpuctl cap c
 gpuctl reload                       # re-read the policy section
 gpuctl report --since 2h [--user U] # per GPU: % held by leases / running jobs / held but idle, SM util;
                                     # per agent: leases, jobs, GPU-s held vs used, queue waits
+gpuctl billing [--list]             # what costs money now: each cloud backend's machines (leased / warm until /
+                                    # booting, $/h, owner), unterminated ones, orphans; left-over job containers
+gpuctl billing --sweep [--idle-now] [--owner user/agent]   # forced sweep now (see below)
 ```
+
+**Billing now** (`GET /admin/billing[?list=1]`): per cloud backend the machines it holds (`state`, `lease` or idle,
+`usd_per_hour`, `since`, `idle_since`, `warm_until` = idle_since + keep_warm, `gpu_name`, `owner`), the machines it
+gave up whose terminate is not confirmed yet (`unterminated`, with what they were: price, GPU, owner; kept across a
+restart), and the provider's machines under this backend's name prefix that it does not know (`orphans`, from the
+last listing; `list=1` lists each provider now); the open leases with their $/h; this host's job containers
+(`left_over`: the job ended a minute ago or more and the container still runs). An owned server bills nothing
+(`billed: false`).
+
+**Forced sweep** (`POST /admin/billing/sweep {idle_now?, owners?, containers?}`), not waiting for `sweep_every`:
+per cloud backend, idle machines are given up now (`idle_now`: every machine without a lease; `owners`: only those
+created for these `user/agent`s; picked and taken out of the backend in one synchronous step, so a lease granted
+meanwhile gets a new machine, never one being terminated), unconfirmed terminates are retried, the provider is
+listed and machines it has that gpulake does not know are terminated, and it is listed again to confirm (a machine
+still listed stays an unterminated one, retried every tick). A machine with a lease is never touched; while a
+machine is being created no orphan is terminated (the new one would look like one): they are reported as remaining
+and the next tick sweeps again. Each terminate is one bounded try; one that fails is retried every tick. The answer:
+`terminated` [{backend, id, why, usd_per_hour, gpu_name, owner}], `remaining` [{backend, id, why}] (in use by a
+lease, kept warm until HH:MM, being created, terminate failed: retried), `removed_containers`, `errors`, and
+`billing` (the report after it). Tests: `tests/test_billing.py`.
 
 `gpuctl report` uses the jobs and leases ledger plus SM-utilization samples of every pool GPU, taken
 every `server.sample_every` (default 5 s, kept `server.sample_keep`, default 3 d). "Held but idle" is time a
