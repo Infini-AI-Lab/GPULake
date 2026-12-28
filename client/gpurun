@@ -55,6 +55,7 @@ import signal
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ERR = 125
@@ -609,7 +610,7 @@ def new_lease(a):
 def add_choice(p):
     p.add_argument("--backend", help="where to run: local, runpod, vast, ... (comma-separated for several); "
                                      "default: the scheduler picks. `gpurun gpus` lists yours")
-    p.add_argument("--gpu-type", help="GPU model or compute capability, e.g. H200, 4090, 8.9; default: any")
+    p.add_argument("--gpu-type", help="GPU model or compute capability, e.g. H200, 4090, 8.9; several, comma-separated, in order of preference (`gpurun offers`: what each costs now); default: any")
     p.add_argument("--image", help="a named image the machine (or a local job) runs in, e.g. h3-video; `gpurun gpus` "
                                    "lists each backend's images; default: the backend's default image")
 
@@ -631,7 +632,7 @@ def add_ws(p):
 
 def main(argv):
     # shorthand: gpurun [--detach] [--cwd D] L12 -- cmd...
-    cmds = {"request", "wait", "extend", "release", "status", "gpus", "run", "logs", "stop", "batch", "mcp", "submit", "job",
+    cmds = {"request", "wait", "extend", "release", "status", "gpus", "offers", "run", "logs", "stop", "batch", "mcp", "submit", "job",
             "jobs", "outputs", "upload", "-h", "--help"}
     if argv and argv[0] not in cmds:
         argv = ["run"] + argv
@@ -658,6 +659,9 @@ def main(argv):
     p.add_argument("--all", action="store_true", help="release every open (queued or granted) lease of this agent")
     sub.add_parser("status")
     sub.add_parser("gpus")
+    p = sub.add_parser("offers", help="every GPU type you may ask for: its price per hour, and whether one can be had now")
+    p.add_argument("--image", help="only GPUs that can run this named image")
+    p.add_argument("--gpus", "-g", type=int, default=1, help="GPUs in one machine (default 1)")
     sig_help = ("send this signal (USR1, USR2, INT, TERM, HUP) to CMD before the lease expires, so it can "
                 "checkpoint; CMD must handle it (unhandled, it terminates the process)")
     p = sub.add_parser("run")
@@ -760,6 +764,12 @@ def main(argv):
         return 0
     if a.cmd == "gpus":
         show(api("GET", "/v1/gpus"))
+        return 0
+    if a.cmd == "offers":
+        q = {"gpus": a.gpus}
+        if a.image:
+            q["image"] = a.image
+        show(api("GET", "/v1/offers?" + urllib.parse.urlencode(q)))
         return 0
     if a.cmd == "run":
         cmd = a.command[1:] if a.command[:1] == ["--"] else a.command

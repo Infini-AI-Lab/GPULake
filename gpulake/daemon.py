@@ -66,9 +66,14 @@ async def serve(cfg: dict, inventory=None, runner=None):
     os.chmod(sock, 0o600)
     log.info("admin API on unix:%s", sock)
     log.info("pool: %s", [(r["idx"], r["state"]) for r in coord.pool()])
+    orphan = None
+    if cfg["server"].get("exit_with_parent"):
+        orphan = asyncio.get_running_loop().create_task(_exit_with_parent(coord, asyncio.current_task()))
     try:
         await coord.run()
     finally:
+        if orphan:
+            orphan.cancel()
         for r in runners:
             await r.cleanup()
         try:   # job endpoints this process serves or set up (re-opened after a restart for re-attached jobs)
@@ -77,6 +82,25 @@ async def serve(cfg: dict, inventory=None, runner=None):
             log.exception("closing job endpoints failed")
         if hasattr(runner, "shutdown"):   # rented machines not running a job are given back
             await runner.shutdown()
+
+
+async def _exit_with_parent(coord, main_task, parent=None, every=5.0):
+    """server.exit_with_parent: the program that started us died without stopping us, and did not come back within
+    parent_grace (a new one stops us itself): nobody will use or watch what is rented, so give it all back and end."""
+    from .config import parse_duration
+    parent = parent or os.getppid()
+    grace = parse_duration(coord.cfg["server"].get("parent_grace", "3m"))
+    while os.getppid() == parent:
+        await asyncio.sleep(every)
+    log.warning("the program that started this coordinator is gone: giving everything back in %.0f s", grace)
+    await asyncio.sleep(grace)
+    try:
+        left = await coord.give_back_all("the app that started gpulake is gone")
+        while left["remaining"]:     # still billing: stay until it is not
+            await asyncio.sleep(60)
+            left = await coord.give_back_all("the app that started gpulake is gone")
+    finally:
+        main_task.cancel()
 
 
 def main(argv=None):

@@ -1232,10 +1232,26 @@ async def test_vast_create_filters_hosts_by_image_needs():
     mid, cost, once = await v.create("gl-L2", 1, "img:1", "ssh-ed25519 K",
                                      opts={"min_ram_gb": 64, "download_gb": 60, "disk_gb": 120, "env": {"A": "1"}})
     q = seen["q"]
+    assert q["gpu_name"] == {"in": ["RTX 4090"]}
     assert q["cpu_ram"] == {"gte": 64000} and q["inet_down_cost"] == {"lte": 10 / 1024}
     assert q["disk_space"] == {"gte": 120} and q["cuda_max_good"] == {"gte": 13.0}
     assert seen["rented"] == "8" and mid == "555" and cost == 0.42 and abs(once - 0.18) < 1e-9   # not the CN host
     assert seen["body"]["env"] == {"A": "1"} and seen["body"]["disk"] == 120
+
+
+async def test_vast_search_takes_a_list_of_cards():
+    """Seen 2026-12-28: gpu_type [RTX 5090, RTX 4090] was sent as {"eq": [...]}: no offer ever, a film waited on it"""
+    seen = {}
+    v = remote.Vast.__new__(remote.Vast)
+    v.cfg = {"_name": "vast", "_key": "/k", "gpu_type": ["RTX 5090", "RTX 4090"], "max_price_per_hour": 2.0}
+
+    async def req(method, url, body=None, ok=None):
+        seen["q"] = body
+        return 200, {"offers": []}
+    v.req = req
+    with pytest.raises(RunnerError, match="no rentable offer of 1x RTX 5090 / RTX 4090 "):
+        await v.create("gl-L1", 1, "img:1", "ssh-ed25519 K")
+    assert seen["q"]["gpu_name"] == {"in": ["RTX 5090", "RTX 4090"]}
 
 
 async def test_machine_whose_cuda_does_not_initialize_is_failed():

@@ -13,11 +13,12 @@ import secrets
 import time
 from dataclasses import dataclass
 
-from . import files as jobfiles, spend
+from . import files as jobfiles, market, spend
 from .config import parse_duration, parse_images
 from .endpoints import HUB_KINDS, EndpointHub, parse_ports
 from .inventory import resolve
 from .policy import Budget, Decision, Policy, usage
+from .remote import NO_CAPACITY
 from .runner import GpuFault, MachineUnavailable, GONE, RunnerError, Sandbox
 
 LOST = "machine lost: "   # (gpulake.remote.LOST) a job error meaning the machine failed, not the job
@@ -129,6 +130,8 @@ class Coordinator:
         self.gpu_fault_cooldown = parse_duration(cfg["runner"].get("gpu_fault_cooldown", "10m"))
         if hasattr(runner, "set_on_lost"):
             runner.set_on_lost(self._on_machine_lost)
+        if hasattr(runner, "set_on_market"):
+            runner.set_on_market(self._on_market)
         self._moving: dict[int, str] = {}       # job -> why it is being moved off a booting machine
         self._avoid: dict[int, set] = {}        # requeued lease -> GPUs it must not get (the ones it left)
         self._regrant_task = None
@@ -472,7 +475,7 @@ class Coordinator:
             if bad:
                 raise ApiError(400, f"image {img!r} is not offered by backend {', '.join(bad)}; it is offered by "
                                     f"{', '.join(having)}")
-        return names or None, (str(gpu_type).strip() or None) if gpu_type else None, img, bool(machine_only)
+        return names or None, ",".join(market.wanted(gpu_type)) or None, img, bool(machine_only)
 
     def _sandbox_image(self, backend: str) -> bool:
         """Do a remote backend's machines run the caller's sandbox image by default (`image: sandbox`)?"""
@@ -493,11 +496,18 @@ class Coordinator:
 
     @staticmethod
     def _type_ok(g, gpu_type: str | None) -> bool:
+        """gpu_type: a model name or compute capability, or several, comma-separated. A rented slot may become any of
+        its backend's GPU types, whatever machine was behind it last."""
         if not gpu_type:
             return True
-        t = gpu_type.lower().replace("nvidia", "").strip()
-        cc = (getattr(g, "compute_cap", "") or "")
-        return bool(t) and (t in (g.name or "").lower() or t == cc or t == "sm_" + cc.replace(".", ""))
+        if g is None:
+            return False
+        types = getattr(g, "types", None) or []
+        if types:
+            return bool(market.choose(types, gpu_type)) or \
+                (len(types) == 1 and any(market.matches(w, g.name, g.compute_cap or "") for w in market.wanted(gpu_type)))
+        cc = getattr(g, "compute_cap", "") or ""
+        return any(market.matches(w, g.name, cc) for w in market.wanted(gpu_type))
 
     def _gpu_ok(self, uuid: str, user: str, agent: str, want_backends, want_type, image=None, machine_only=False,
                 sandboxless=False) -> bool:
@@ -544,6 +554,92 @@ class Coordinator:
         log.info("J%d: %s; rerun as L%d (attempt %d)", jid, why, nl, n + 1)
         self.notify()
         self.schedule()
+
+    def _on_market(self):
+        """what can be rented was read again: a request that waited for it may be served"""
+        if self.store.leases("state='queued'"):
+            self.schedule()
+
+    def _rentable(self, l: dict, uuid: str) -> bool:
+        return self.runner.rentable(l, uuid) if hasattr(self.runner, "rentable") else True
+
+    def _short(self, l: dict) -> bool:
+        """was a machine for this lease's GPUs not to be had a moment ago for lack of capacity?"""
+        if not l.get("gpu_uuids") or not hasattr(self.runner, "health_of"):
+            return False
+        return bool((self.runner.health_of(self._group(l["gpu_uuids"][0])) or {}).get("no_capacity"))
+
+    def _sold_out(self, l: dict, free: list[str]) -> bool:
+        """is this request held up only because no machine of its GPU types is to be rented now?"""
+        mine = [u for u in free if self._lease_gpu_ok(l, u)]
+        return len(mine) >= l["gpus"] and not all(self._rentable(l, u) for u in mine)
+
+    async def look(self, p: Principal, gpus: int = 1, backend=None, gpu_type=None, image=None, timeout: float = 12):
+        """Read what the rented backends this request may use have on offer now, so that it is priced and placed by
+        today's market. Never fails a request."""
+        if not hasattr(self.runner, "look"):
+            return
+        try:
+            cands = self._candidates(p, int(gpus), self._want(backend, gpu_type, image))
+            jobs = [self.runner.look(b, str(image or "").strip(), int(gpus)) for b in cands if b != "local"]
+            if jobs:
+                await asyncio.wait_for(asyncio.gather(*jobs, return_exceptions=True), timeout)
+        except (ApiError, asyncio.TimeoutError, ValueError, TypeError):
+            pass
+
+    async def offers(self, p: Principal, image=None, gpus: int = 1) -> dict:
+        """Every GPU type this agent may ask for (gpu_type), with its price and whether one can be had now."""
+        gpus = int(gpus)
+        if not 1 <= gpus <= 64:
+            raise ApiError(400, "gpus must be 1 to 64")
+        want = self._want(None, None, image)
+        allowed = self.policy.agent_limits(p.user, p.agent).backends
+        held, lingering, now = self._held(), self._lingering(), self.clock()
+        slots: dict[str, list[str]] = {}
+        for r in self.pool():
+            b = self._group(r["uuid"])
+            if r["state"] == "active" and (allowed is None or b in allowed) and \
+                    (not want[2] or want[2] in self._images_of(b)):
+                slots.setdefault(b, []).append(r["uuid"])
+        names = [b for b in slots if b != "local"]
+        got = dict(zip(names, await asyncio.gather(*(self.runner.look(b, want[2] or "", gpus) for b in names),
+                                                   return_exceptions=True))) if hasattr(self.runner, "look") else {}
+        rows = []
+        for b, us in slots.items():
+            free = [u for u in us if u not in held and self._allocatable(u, now, lingering)]
+            types = getattr(self.gpus.get(us[0]), "types", None) or []
+            if types:   # a rented backend
+                h = (self.runner.health_of(b) if hasattr(self.runner, "health_of") else None) or {}
+                read = got.get(b) if isinstance(got.get(b), list) else None
+                for r in read or [{"gpu_type": t, "available": None, "usd_per_hour": None,
+                                   "note": "what is on offer could not be read"} for t in types]:
+                    r = dict(r, backend=b, rented=True)
+                    if (h.get("no_capacity") or {}).get(r["gpu_type"]) and r["available"] is not False:
+                        r.update(available=False, note="could not be had a moment ago; tried again within minutes")
+                    if not h.get("ok", True):
+                        r.update(available=False, note=("this source's spend limit is reached" if
+                                                        h.get("spend_limit_reached") else h.get("reason") or
+                                                        f"this source is sitting out after failures (last: "
+                                                        f"{(h.get('last_error') or '')[:120]})"))
+                    elif len(free) < gpus:
+                        r["note"] = "; ".join(x for x in (r.get("note"), "all of this source's GPUs are in use now: a "
+                                                          "request waits until one is given back") if x)
+                    rows.append(r)
+                continue
+            by: dict[str, list[str]] = {}
+            for u in us:
+                by.setdefault(getattr(self.gpus.get(u), "name", "") or "?", []).append(u)
+            for name, mine in by.items():
+                g, n = self.gpus.get(mine[0]), sum(u in free for u in mine)
+                rate = self._rate(b, gpus)[0]
+                rows.append({"gpu_type": name, "backend": b, "rented": False, "available": n >= gpus, "count": n,
+                             "usd_per_hour": rate, "vram_gb": round(getattr(g, "mem_total_mib", 0) / 1024) or None,
+                             "compute_capability": getattr(g, "compute_cap", "") or None,
+                             "note": f"{n} of {len(mine)} free now"})
+        rows.sort(key=lambda r: (r["available"] is False, r["usd_per_hour"] is None, r["usd_per_hour"] or 0))
+        return {"at": iso(now), "gpus": gpus, "image": want[2], "offers": rows,
+                "choose": "name one gpu_type, or several in order of preference (\"RTX 5090,RTX 4090\"), in a request; "
+                          "without one the best price among all of them is taken"}
 
     def _on_machine_lost(self, lease_id: int, why: str):
         """A backend lost the machine behind a granted lease. Submitted jobs are rerun when their watcher reports
@@ -685,6 +781,8 @@ class Coordinator:
             elif self.respect_foreign and now - self.foreign_at.get(u, -1e18) < self.settle:
                 why = (f"just freed by work outside this coordinator; usable from "
                        f"{iso(self.foreign_at[u] + self.settle)[11:19]} (settle period)")
+            elif not self._rentable(l, u):
+                why = self.runner.sold_out(l, u)
             else:
                 why = "free, but reserved for a request ahead of yours" if ahead else "free (being assigned now)"
             reasons.setdefault(why, []).append(self._gpu_label(u))
@@ -724,7 +822,8 @@ class Coordinator:
                       "token)")
         return {"state": "denied", "retryable": False,
                 "reason": f"no machine here has {gpus} GPU(s) matching {asked}"
-                          + (f" (most: {max(sizes.values())})" if sizes else ""),
+                          + (f" (most: {max(sizes.values())})" if sizes else "")
+                          + (f"; GPU types here: {', '.join(self.gpu_types(p))}" if want[1] else ""),
                 "options": self.gpu_models(p),
                 "hint": "choose from options (backend / name / compute_capability), or omit --backend and "
                         "--gpu-type to let the scheduler pick"}
@@ -753,12 +852,13 @@ class Coordinator:
         return v
 
     # ---------------------------------------------------------------- dollars (gpulake.spend)
-    def _rate(self, backend: str, gpus: int) -> tuple[float | None, str]:
+    def _rate(self, backend: str, gpus: int, want: tuple = ()) -> tuple[float | None, str]:
         """$/hour of a lease of `gpus` GPUs on a backend, before it is granted (an estimate for rented machines)."""
         if backend == "local":
             return self.local_rate * gpus, "config"
         if hasattr(self.runner, "rate_estimate"):
-            return self.runner.rate_estimate(backend, gpus)
+            return self.runner.rate_estimate(backend, gpus, want[1] if len(want) > 1 else None,
+                                             want[2] if len(want) > 2 else None)
         return None, "unknown"
 
     def _lease_rate(self, l: dict) -> tuple[float | None, str] | None:
@@ -782,7 +882,7 @@ class Coordinator:
 
     def _estimate(self, p: Principal, gpus: int, want: tuple) -> float | None:
         """What a queued lease commits per hour: the dearest known rate among the backends it could get."""
-        rates = [r for r, _ in (self._rate(b, gpus) for b in self._candidates(p, gpus, want)) if r is not None]
+        rates = [r for r, _ in (self._rate(b, gpus, want) for b in self._candidates(p, gpus, want)) if r is not None]
         return max(rates) if rates else None
 
     def usd_cap(self, user: str, agent: str = "") -> dict | None:
@@ -842,7 +942,7 @@ class Coordinator:
             return want, [], None
         want = tuple(want) + (None,) * (3 - len(want))
         cands = self._candidates(p, gpus, want)
-        rates = {b: self._rate(b, gpus) for b in cands}
+        rates = {b: self._rate(b, gpus, want) for b in cands}
         tight = min(c[4] for c in caps)
         ok = [b for b in cands if spend.fits(rates[b][0], hours, tight)]
         f = spend.fmt_usd
@@ -1011,6 +1111,8 @@ class Coordinator:
                 self.end_lease(l, "cancelled", f"the pool now has only {cap} GPU(s) on one machine")
                 continue
             pick = self._fit(free, n, l)
+            if not pick and self._sold_out(l, free):
+                continue   # waits for the market, not for GPUs others hold: it holds nobody up
             if shadow is None:
                 if pick:
                     self._grant(l, pick, now)
@@ -1037,7 +1139,7 @@ class Coordinator:
         agent first; one warm for another agent last, so it is not given up needlessly)."""
         if l:
             avoid = self._avoid.get(l["id"], ())
-            ok = [u for u in free if self._lease_gpu_ok(l, u)]
+            ok = [u for u in free if self._lease_gpu_ok(l, u) and self._rentable(l, u)]
             # GPUs it was just lost on: others first, but not at the price of waiting (on a rented backend the
             # same slot means a new machine anyway)
             free = sorted(ok, key=lambda u: u in avoid)
@@ -1700,6 +1802,13 @@ class Coordinator:
             finally:
                 self._launching.pop(jid, None)
         except MachineUnavailable as e:
+            if str(e).startswith(NO_CAPACITY) and not l.get("autorun_job"):
+                # nothing broke, the cards asked for are sold out: said at once, so that others can be asked for (a
+                # submitted job waits in the queue for them instead)
+                self.store.update_job(jid, state="failed", ended=self.clock(),
+                                      error=f"{e} -- ask again later, or for another GPU type (`gpurun offers`)"[-2000:])
+                self.end_lease(self.store.lease(l["id"]), "released", str(e)[:500])
+                return False
             if isinstance(e, GpuFault):   # a local GPU in a bad state: not scheduled for a while
                 for u in e.gpu_uuids:
                     self._bad_until[u] = self.clock() + self.gpu_fault_cooldown
@@ -1895,11 +2004,11 @@ class Coordinator:
         self.store.update_lease(lid, last_active=now)
         ok = await self._start_job(self.store.lease(lid), jid, sb, j["argv"], j["cwd"], env, user,
                                    bool(j["snapshot"]), pretaken=bool(j["snapshot"]),
-                                   requeue=self._requeues.get(jid, 0) < 3, sync=spec.get("sync") or (),
+                                   requeue=self._requeues.get(jid, 0) < 3 or self._short(l), sync=spec.get("sync") or (),
                                    env_wins=env_wins)
         if ok == "requeue":   # its machine could not be had: back in the queue, in its old place, for other GPUs
             moved = self._moving.pop(jid, None)
-            if not moved:
+            if not moved and not self._short(self.store.lease(lid)):   # (waiting for capacity is not an attempt)
                 self._requeues[jid] = self._requeues.get(jid, 0) + 1
             l = self.store.lease(lid)
             if l["state"] == "granted":   # (first: ending a lease cancels the jobs still queued on it)
@@ -2456,6 +2565,16 @@ class Coordinator:
                                   and self._allocatable(r["uuid"], now, lingering)]),
                 "queued_requests": len(self.store.leases("state='queued'"))}
 
+    def gpu_types(self, p: Principal | None = None) -> list[str]:
+        """every GPU type a request of this agent may name"""
+        allowed = self.policy.agent_limits(p.user, p.agent).backends if p else None
+        out: dict[str, None] = {}
+        for r in self.pool():
+            g = self.gpus.get(r["uuid"])
+            if r["state"] == "active" and g is not None and (allowed is None or self._group(r["uuid"]) in allowed):
+                out.update(dict.fromkeys(getattr(g, "types", None) or [g.name]))
+        return list(out)
+
     def gpu_models(self, p: Principal | None = None) -> list[dict]:
         """The pool's GPU models (those the agent's leases may use), with the compile flags an agent needs to
         build for them in its GPU-less sandbox (where nvcc -arch=native silently falls back to a default
@@ -2480,6 +2599,8 @@ class Coordinator:
                                         f"sitting out after {h.get('failures')} failure(s) in a row until "
                                         f"{iso(h['unavailable_until'])[11:16] if h.get('unavailable_until') else '?'}"
                                         f" (last: {(h.get('last_error') or '')[:120]}); other backends are used")
+            if len(getattr(g, "types", None) or []) > 1:
+                m["gpu_types"] = list(g.types)   # any of them can be asked for (--gpu-type); `gpurun offers`: prices now
             imgs = self._images_of(backend)
             if imgs:
                 m["images"] = {k: x["image"] for k, x in imgs.items()}
@@ -2513,7 +2634,8 @@ class Coordinator:
         out = {"gpus": models, "cuda_driver": (getattr(self.inv, "cuda_driver", "") or None) if local_only else None,
                "server": self.pool_summary(),
                "choose": "request / batch / submit take --backend (" + ", ".join(sorted({m["backend"] for m in models}))
-                         + ") and --gpu-type (a model, e.g. a substring of a name above, or a compute capability); "
+                         + ") and --gpu-type (a model, e.g. a substring of a name above, or a compute capability; "
+                           "several, comma-separated, in order of preference; `gpurun offers`: prices now); "
                            "leave them out and the scheduler picks"
                          + ("; --image NAME runs the lease's machine (or local job) in one of the `images` listed "
                             "(only backends offering it are used)" if any(m.get("images") for m in models) else "")
@@ -2650,6 +2772,21 @@ class Coordinator:
                     except Exception as e:
                         out["errors"].append({"container": c["container"], "error": str(e)[:300]})
         out["billing"] = await self.billing()
+        return out
+
+    async def give_back_all(self, why: str = "everything is given back") -> dict:
+        """POST /admin/billing/give_back: end every lease and terminate every rented machine, leased or not, each
+        confirmed with its provider. For a program that quits. -> {remaining: [{backend, id}], errors}"""
+        for l in self.store.leases("state IN ('queued','granted')"):
+            self.end_lease(l, "revoked", why)
+        remotes = [r for r in getattr(self.runner, "remotes", []) if not r.owned]
+        res = await asyncio.gather(*(r.give_back_all() for r in remotes), return_exceptions=True)
+        out = {"remaining": [], "errors": []}
+        for r, x in zip(remotes, res):
+            if isinstance(x, BaseException):
+                out["errors"].append({"backend": r.name, "error": str(x)[:300] or type(x).__name__})
+                x = list(r.gone)
+            out["remaining"] += [{"backend": r.name, "id": mid} for mid in x]
         return out
 
     def caps_report(self) -> list[dict]:

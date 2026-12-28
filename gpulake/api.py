@@ -86,6 +86,7 @@ async def principal(request):
 # ------------------------------------------------------------------ agent API
 async def post_lease(request):
     c, p, b = request.app[COORD], await principal(request), await _body(request)
+    await c.look(p, int(b["gpus"]), b.get("backend"), b.get("gpu_type"), b.get("image"))
     v = c.request(p, int(b["gpus"]), as_hours(b["hours"]), str(b.get("purpose", "")), backend=b.get("backend"),
                   gpu_type=b.get("gpu_type"), ports=b.get("ports"), image=b.get("image"))
     if v["state"] == "queued" and b.get("wait_s"):
@@ -130,6 +131,11 @@ async def get_gpus(request):
     return _json(c.annotate(p, c.gpu_info(p)))
 
 
+async def get_offers(request):
+    c, p, q = request.app[COORD], await principal(request), request.query
+    return _json(c.annotate(p, await c.offers(p, image=q.get("image"), gpus=int(q.get("gpus", 1)))))
+
+
 async def post_job(request):
     c, p, b = request.app[COORD], await principal(request), await _body(request)
     env = b.get("env")
@@ -160,6 +166,7 @@ async def submit_job(request):
     gpus, hours = int(b["gpus"]), as_hours(b["hours"])
 
     async def work():
+        await c.look(p, gpus, b.get("backend"), b.get("gpu_type"), b.get("image"))
         return c.annotate(p, await c.submit(p, gpus, hours, b["argv"], purpose=str(b.get("purpose", "")),
                                             cwd=b.get("cwd"), env=env, user=b.get("user"),
                                             snapshot=b.get("snapshot"), backend=b.get("backend"),
@@ -301,6 +308,7 @@ def agent_app(c: Coordinator) -> web.Application:
         web.post("/v1/leases/{lid}/jobs", post_job),
         web.get("/v1/status", get_status),
         web.get("/v1/gpus", get_gpus),
+        web.get("/v1/offers", get_offers),
         web.post("/v1/jobs", submit_job),
         web.get("/v1/jobs", list_jobs),
         web.get("/v1/jobs/{jid}", get_job),
@@ -447,6 +455,10 @@ async def a_billing_sweep(request):
                                        containers=b.get("containers", True) is not False))
 
 
+async def a_give_back(request):
+    return _json(await request.app[COORD].give_back_all((await _body(request)).get("reason") or "the app is closing"))
+
+
 def admin_app(c: Coordinator) -> web.Application:
     app = web.Application(middlewares=[errors])
     app[COORD] = c
@@ -464,5 +476,6 @@ def admin_app(c: Coordinator) -> web.Application:
         web.get("/admin/leases", a_leases),
         web.get("/admin/billing", a_billing),
         web.post("/admin/billing/sweep", a_billing_sweep),
+        web.post("/admin/billing/give_back", a_give_back),
     ])
     return app

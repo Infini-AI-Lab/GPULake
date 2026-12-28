@@ -23,6 +23,9 @@ DEFAULTS: dict = {
         # only schedules rented GPUs (`backends:`); true to refuse to start without them.
         "local_gpus": "auto",
         "tick": "2s",
+        # The program that starts gpulake as its child (a desktop app) died without stopping it, and no new one took
+        # over within parent_grace: give every rented machine back, then exit. Off for a service of its own.
+        "exit_with_parent": False, "parent_grace": "3m",
         "sample_every": "5s",   # pool GPU utilization samples for `gpuctl report` (0 = off)
         "sample_keep": "3d",
         # Name of this coordinator; job containers are "<instance>-j<N>" with label gpulake.instance.
@@ -146,10 +149,11 @@ def parse_images(d, where: str, docker_args_ok: bool = True) -> dict[str, dict]:
             spec = {"image": spec}
         if not isinstance(spec, dict) or not isinstance(spec.get("image"), str) or not spec["image"].strip():
             raise SystemExit(f"{where}: images.{name} needs `image: <docker image reference>`")
-        bad = set(spec) - {"image", "docker_args", "env", "disk_gb", "min_ram_gb", "download_gb", "secret_files"}
+        bad = set(spec) - {"image", "docker_args", "env", "disk_gb", "min_ram_gb", "min_vram_gb", "download_gb",
+                            "secret_files"}
         if bad:
             raise SystemExit(f"{where}: images.{name}: unknown setting(s) {', '.join(sorted(bad))} "
-                             f"(image, docker_args, env, disk_gb, min_ram_gb, download_gb, secret_files)")
+                             f"(image, docker_args, env, disk_gb, min_ram_gb, min_vram_gb, download_gb, secret_files)")
         args = spec.get("docker_args") or []
         if not isinstance(args, list) or not all(isinstance(a, (str, int, float)) for a in args):
             raise SystemExit(f"{where}: images.{name}.docker_args must be a list of strings")
@@ -176,7 +180,12 @@ def parse_images(d, where: str, docker_args_ok: bool = True) -> dict[str, dict]:
                      "disk_gb": int(spec["disk_gb"]) if spec.get("disk_gb") else None,
                      # host needs of a model server (rented backends pick hosts by them): RAM for weights held in
                      # host memory, and what it downloads at start (Vast.ai hosts charge per TB)
-                     "min_ram_gb": float(spec["min_ram_gb"]) if spec.get("min_ram_gb") else None,
+                     # (min_ram_gb may depend on the card: {24: 96} = cards up to 24 GB need 96 GB of host RAM);
+                     # min_vram_gb: cards with less memory are not rented for it
+                     "min_ram_gb": ({float(k): float(v) for k, v in spec["min_ram_gb"].items()}
+                                    if isinstance(spec.get("min_ram_gb"), dict) else
+                                    float(spec["min_ram_gb"]) if spec.get("min_ram_gb") else None),
+                     "min_vram_gb": float(spec["min_vram_gb"]) if spec.get("min_vram_gb") else None,
                      "download_gb": float(spec["download_gb"]) if spec.get("download_gb") else None,
                      "secret_files": sf}
     return out

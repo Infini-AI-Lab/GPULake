@@ -74,7 +74,9 @@ TOOLS = [
                                                         "(comma-separated for several). Omit to let the scheduler "
                                                         "pick; gpu_info lists the backends and GPUs you may use."},
          "gpu_type": {"type": "string", "description": "Optional: GPU model or compute capability, e.g. H200, "
-                                                         "4090, 8.9. Omit to let the scheduler pick."},
+                                                         "4090, 8.9; several, comma-separated, in order of "
+                                                         "preference. gpu_offers shows what each costs now. "
+                                                         "Omit to let the scheduler pick."},
          "wait_s": {"type": "integer", "minimum": 0, "maximum": 120, "default": 0,
                     "description": "Wait up to this many seconds for a grant if the request is queued"},
          "image": _IMAGE,
@@ -104,6 +106,13 @@ TOOLS = [
                     "TORCH_CUDA_ARCH_LIST to compile for them in your GPU-less sandbox. Needs no GPU; use it "
                     "instead of an nvidia-smi job.",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "gpu_offers",
+     "description": "Every GPU type you may ask for (gpu_type of gpu_request / gpu_submit) with its price per hour "
+                    "and whether one can be had right now. Prices and stock of rented GPUs change by the hour: look "
+                    "before a long or large request.",
+     "inputSchema": {"type": "object", "properties": {
+         "image": _IMAGE, "gpus": {"type": "integer", "minimum": 1, "default": 1,
+                                   "description": "GPUs in one machine"}}}},
     {"name": "gpu_run",
      "description": "Run a shell command on the leased GPUs (in a job container with your sandbox's image, "
                     "mounted workspace and localhost). Waits up to wait_s; if the command finishes, returns its "
@@ -146,7 +155,9 @@ TOOLS = [
                                                         "(comma-separated for several). Omit to let the scheduler "
                                                         "pick; gpu_info lists the backends and GPUs you may use."},
          "gpu_type": {"type": "string", "description": "Optional: GPU model or compute capability, e.g. H200, "
-                                                         "4090, 8.9. Omit to let the scheduler pick."},
+                                                         "4090, 8.9; several, comma-separated, in order of "
+                                                         "preference. gpu_offers shows what each costs now. "
+                                                         "Omit to let the scheduler pick."},
          "image": _IMAGE,
          "cwd": {"type": "string", "description": "Working directory (default: the sandbox's workdir)"},
          "snapshot": {"type": "boolean",
@@ -172,6 +183,8 @@ TOOLS = [
 
 
 async def call_tool(c: Coordinator, p: Principal, name: str, a: dict) -> dict:
+    if name in ("gpu_request", "gpu_submit"):
+        await c.look(p, a["gpus"], a.get("backend"), a.get("gpu_type"), a.get("image"))
     if name == "gpu_request":
         v = c.request(p, a["gpus"], a["hours"], a.get("purpose", ""), backend=a.get("backend"),
                       gpu_type=a.get("gpu_type"), ports=a.get("ports"), image=a.get("image"))
@@ -190,6 +203,8 @@ async def call_tool(c: Coordinator, p: Principal, name: str, a: dict) -> dict:
         return c.status(p)
     if name == "gpu_info":
         return c.gpu_info(p)
+    if name == "gpu_offers":
+        return await c.offers(p, image=a.get("image"), gpus=int(a.get("gpus", 1)))
     if name == "gpu_run":
         v = await c.submit_job(p, a["lease_id"], ["sh", "-c", a["command"]], cwd=a.get("cwd"), detach=True,
                                notify_signal=a.get("notify_signal"), notify_before=a.get("notify_before_s"),

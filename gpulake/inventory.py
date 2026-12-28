@@ -18,6 +18,7 @@ class GpuInfo:
     max_sm_clock_mhz: int = 0
     sm_count: int = 0          # streaming multiprocessors (0: unknown)
     mem_bw_gbps: int = 0       # peak DRAM bandwidth, GB/s (0: unknown)
+    types: list[str] = field(default_factory=list)   # a rented backend: the GPU types this slot can be rented as
 
 
 CORES_PER_SM = {"7": 64, "8.0": 64}   # FP32 cores per SM; 128 for 8.6, 8.9, 9.x, 10.x, 12.x

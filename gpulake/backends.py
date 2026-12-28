@@ -15,6 +15,7 @@ GPUs of two backends (group()).
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 
@@ -71,9 +72,9 @@ class Backends:
         r = next((r for r in self.remotes if r.name == backend), None)
         return dict(r.images) if r is not None else {}
 
-    def rate_estimate(self, backend: str, gpus: int) -> tuple[float | None, str]:
+    def rate_estimate(self, backend: str, gpus: int, gpu_type=None, image=None) -> tuple[float | None, str]:
         r = next((r for r in self.remotes if r.name == backend), None)
-        return r.rate_estimate(gpus) if r is not None else (None, "unknown backend")
+        return r.rate_estimate(gpus, gpu_type, image or "") if r is not None else (None, "unknown backend")
 
     def lease_rate(self, l: dict) -> tuple[float | None, str] | None:
         """A granted lease's $/hour from its remote backend (None: a local lease; the coordinator prices those)."""
@@ -88,6 +89,24 @@ class Backends:
     def allocatable(self, uuid: str) -> bool:
         r = self._by_gpu(uuid)
         return r.allocatable() if r else True
+
+    def rentable(self, l: dict, uuid: str) -> bool:
+        """Is there a machine to rent for this lease (its GPU types) behind this slot now? True for owned GPUs."""
+        r = self._by_gpu(uuid)
+        return r.rentable(l, uuid) if r else True
+
+    def sold_out(self, l: dict, uuid: str) -> str:
+        r = self._by_gpu(uuid)
+        return r.sold_out(l) if r else ""
+
+    async def look(self, backend: str, image: str = "", gpus: int = 1, max_age=None) -> list[dict] | None:
+        """What a rented backend offers now, by GPU type (gpulake.market); None: owned, or it cannot be read"""
+        r = next((r for r in self.remotes if r.name == backend), None)
+        return await r.look(image, gpus, max_age) if r is not None else None
+
+    def set_on_market(self, cb):
+        for r in self.remotes:
+            r.on_market = cb
 
     # ------------------------------------------------------------- inventory
     @property
@@ -172,8 +191,7 @@ class Backends:
         return local + sum(r.boot_wait.pop(job_id, 0.0) for r in self.remotes)
 
     async def shutdown(self):
-        for r in self.remotes:
-            await r.shutdown()
+        await asyncio.gather(*(r.shutdown() for r in self.remotes), return_exceptions=True)
 
     def set_on_lost(self, cb):
         for r in self.remotes:

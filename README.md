@@ -617,6 +617,12 @@ How a lease on remote GPUs works:
   shared, and the machine has its own internet access. The job's response tells the agent all this.
 * Logs stream into the same job log as a local job; `gpurun logs`, signals, stop, expiry and restarts work the
   same (a restarted coordinator re-attaches to remote jobs and terminates machines it does not know).
+* **Several GPU types** (`gpu_type: [RTX 5090, RTX 4090, L40S]`): a slot may become any of them. A lease's choice goes to
+  the provider in its order; without one Vast.ai takes the best price of all, RunPod and Modal the first that is free. A
+  type that is sold out is not a failure of the backend: on Vast.ai, whose offers are read first (`market_every`, 60 s),
+  the lease stays queued; elsewhere the type is left alone for `capacity_retry` (1 min, doubling to 5) while the others
+  stay in use, submitted jobs wait and an interactive lease ends with `no capacity: ...`. An image may set
+  `min_vram_gb`, and `min_ram_gb` as a number or by card (`{24: 96}`: cards up to 24 GB need a 96 GB host).
 * **`max_price_per_hour`** (any rented backend): the most one machine may cost per hour. Vast.ai searches only
   offers at or below it; RunPod reads its prices per GPU type and cloud (GraphQL `gpuTypes`: `securePrice`,
   `communityPrice`) and tries only the types and clouds within it; Modal tries only the `gpu_type`s whose list price
@@ -663,7 +669,9 @@ How a lease on remote GPUs works:
   1 h). `gpurun gpus` lists each backend's `images`; lease views show `image` and `image_ref`.
 * **Agents may choose, or leave it to the scheduler.** `gpurun request|batch|submit --backend local|runpod|vast`
   (comma-separated for several) and `--gpu-type H200|4090|8.9|sm_89` (a model name substring or a compute
-  capability); MCP `gpu_request` / `gpu_submit` take `backend` and `gpu_type`. Without them the scheduler picks,
+  capability; several, comma-separated, in order of preference); MCP `gpu_request` / `gpu_submit` take `backend` and
+  `gpu_type`. `gpurun offers [--image NAME]` (MCP `gpu_offers`, `GET /v1/offers`) shows every type with its price and
+  whether one can be had now. Without them the scheduler picks,
   in pool order (local first). A choice no machine here can satisfy is denied at once with the options;
   one that is only busy waits for its GPUs. `--backend local` is how an agent gets full local semantics
   (shared volumes, its localhost) when it needs them. `gpurun gpus` lists each GPU's backend.
@@ -773,6 +781,9 @@ error and rate-limit; terminate calls fail; local GPUs fall off the bus. What th
 | a machine vanishes while idle or between jobs | health checks (`health_every`, 60 s) notice; same as above |
 | a submitted job waits for a slow boot while another GPU is free | it moves there (see GPU backends) |
 | terminate fails | retried, then every minute (also after a restart; the state file keeps the list) until the provider confirms; `health.unterminated_machines` lists them |
+| a terminate is accepted but the machine stays | a machine counts as gone only once the provider no longer has it (Vast.ai, RunPod: asked by id); until then it is reported as billing and terminated again every minute, also after a restart |
+| the coordinator's computer is shut down, offline or crashed for good | a Vast.ai machine (and a RunPod pod, where its own key allows it) ends itself after `self_destroy_after` (20 min, never less than a start may take; 0 = off) without a sign of its coordinator |
+| the app that started the coordinator dies | with `server.exit_with_parent: true` everything rented is given back after `parent_grace` (3 min) and the coordinator exits |
 | a machine leaks (a create that timed out but happened) | the orphan sweep (`sweep_every`, 10 min) terminates machines with this backend's name prefix that it does not know; `gpuctl billing --sweep` (`POST /admin/billing/sweep`) does it now, never while a machine is being created (it would look like one) |
 | a local GPU disappears from the driver, or fails to start a job container (`nvidia-container-cli`, NVML errors) | not scheduled while missing / for `runner.gpu_fault_cooldown` (10 min); the job is rerun on another GPU; `waiting_for` says why |
 | the coordinator restarts | leases, jobs and machines are in SQLite and the backends' state files; jobs are re-attached, failure counts and cool-downs kept |
@@ -810,6 +821,9 @@ restart), and the provider's machines under this backend's name prefix that it d
 last listing; `list=1` lists each provider now); the open leases with their $/h; this host's job containers
 (`left_over`: the job ended a minute ago or more and the container still runs). An owned server bills nothing
 (`billed: false`).
+
+**Give everything back** (`POST /admin/billing/give_back`), for a program that quits: ends every lease and terminates
+every rented machine, in use or not, each confirmed with its provider; `remaining` lists what is not gone yet.
 
 **Forced sweep** (`POST /admin/billing/sweep {idle_now?, owners?, containers?}`), not waiting for `sweep_every`:
 per cloud backend, idle machines are given up now (`idle_now`: every machine without a lease; `owners`: only those

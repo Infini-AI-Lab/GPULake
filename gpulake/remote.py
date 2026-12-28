@@ -37,6 +37,7 @@ import shutil
 import time
 from dataclasses import asdict, dataclass, field
 
+from . import market
 from .config import parse_duration, parse_images
 from .inventory import GpuInfo
 from .endpoints import bracket
@@ -149,7 +150,31 @@ class DockerExec(Transport):
 
 
 # ============================================================================ providers
+NO_CAPACITY = "no capacity: "   # starts the error of a job or lease no machine could be rented for (nothing broke)
+
+
+class NoCapacity(RunnerError):
+    """The provider has no machine of the GPU types asked for (within the limits) right now. Not a failure of the
+    backend: other types are still tried, and these ones again soon. types: the ones that were tried."""
+
+    def __init__(self, msg, types=()):
+        super().__init__(msg)
+        self.types = [str(t) for t in types]
+
+
+def _types(cfg: dict, o: dict | None) -> list[str]:
+    """the GPU types to try, in order: the lease's choice (opts gpu_type: names of this backend), else the config's"""
+    return [str(t) for t in (o or {}).get("gpu_type") or _as_list(cfg["gpu_type"])]
+
+
+def _rented(prov, mid, gpu_type: str):
+    """remember what a machine was rented as, until PodBackend takes it"""
+    prov.__dict__.setdefault("rented", {})[str(mid)] = str(gpu_type)
+
+
 class _Http:
+    guard_s = 0.0   # a machine whose coordinator is silent this long ends itself (set by PodBackend)
+
     def __init__(self, cfg: dict, key_env: str):
         self.cfg = cfg
         kf = os.path.expanduser(cfg.get("api_key_file") or "")
@@ -185,8 +210,32 @@ class _Http:
 
 SSHD_INSTALL = ("(command -v sshd >/dev/null || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install "
                 "-y -qq openssh-server >/dev/null)) && mkdir -p /root/.ssh /run/sshd && chmod 700 /root/.ssh")
+ALIVE = "/tmp/.gpulake-alive"   # touched by the coordinator every minute; not touched for guard_s: the machine ends itself
+
+
+def guard(after_s: float, end: str) -> str:
+    """Shell for a rented machine's start: it ends itself (`end`, with the provider's own key for just this machine)
+    once its coordinator has been silent for after_s. Nothing on our side can do that when the computer that rented it
+    was shut down, lost its network or crashed, and the machine would bill until somebody noticed. "" when off."""
+    if not after_s:
+        return ""
+    loop = (f"touch {ALIVE}; while sleep 60; do [ -e {ALIVE} ] || touch {ALIVE}; n=$(date +%s); "
+            f"t=$(stat -c %Y {ALIVE} 2>/dev/null || echo $n); [ $((n-t)) -le {int(after_s)} ] || {{ {end}; }}; done")
+    return f"(nohup sh -c {shlex.quote(loop)} >/dev/null 2>&1 &)"
+
+
+# (the key goes to curl on stdin, never on a command line)
+VAST_END = ('K="${CONTAINER_API_KEY:-$(cat "$HOME/.vast_api_key" /root/.vast_api_key 2>/dev/null | head -n 1)}"; '
+            'I="${CONTAINER_ID:-$(cat "$HOME/.vast_containerlabel" /root/.vast_containerlabel 2>/dev/null | head -n 1 | '
+            'tr -cd 0-9)}"; U="https://console.vast.ai/api/v0/instances/$I/"; '
+            'if command -v curl >/dev/null; then printf \'header = "Authorization: Bearer %s"\\n\' "$K" | '
+            'curl -s -m 30 -K - -X DELETE -H "Content-Type: application/json" -d "{}" "$U"; else K="$K" U="$U" python3 -c '
+            '"import os,urllib.request as r;r.urlopen(r.Request(os.environ[\\"U\\"],b\\"{}\\",{\\"Authorization\\":'
+            '\\"Bearer \\"+os.environ[\\"K\\"],\\"Content-Type\\":\\"application/json\\"},method=\\"DELETE\\"),timeout=30)"; fi')
+RUNPOD_END = ('printf \'header = "Authorization: Bearer %s"\\n\' "$RUNPOD_API_KEY" | curl -s -m 30 -K - -X DELETE '
+              '"https://api.runpod.io/v2/pods/$RUNPOD_POD_ID"; runpodctl remove pod "$RUNPOD_POD_ID"')
 RUNPOD_SSHD = (SSHD_INSTALL + " && echo \"$PUBLIC_KEY\" >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys"
-               " && /usr/sbin/sshd && sleep infinity")
+               " && /usr/sbin/sshd && ")   # + guard + sleep infinity
 
 
 RUNPOD_DRIVER_CAPS = "compute,utility,video,graphics"
@@ -205,8 +254,9 @@ class RunPod(_Http):
         gpu = {"id": gpu_type, "count": gpus}
         if c.get("min_cuda"):   # the host's CUDA version (driver), compared numerically by RunPod
             gpu["minCudaVersion"] = str(c["min_cuda"])
-        ram = o.get("min_ram_gb") or c.get("min_ram_gb")   # host RAM (a named image may need more: weights
-        if ram:                                             # streamed from pinned host memory)
+        # host RAM (a named image may need more: weights streamed from pinned host memory)
+        ram = market.ram_need(o.get("min_ram_gb") or c.get("min_ram_gb"), market.card(gpu_type)[0])
+        if ram:
             gpu["minRamPerGpu"] = -(-int(ram) // max(gpus, 1))
         if c.get("min_vcpu_per_gpu"):
             gpu["minVcpuCountPerGpu"] = int(c["min_vcpu_per_gpu"])
@@ -221,7 +271,8 @@ class RunPod(_Http):
             body["dataCenterIds"] = list(_as_list(c["data_centers"]))
         if not image.startswith("runpod/"):   # RunPod's own images start sshd with PUBLIC_KEY; others need help
             body["entrypoint"] = ["bash", "-c"]   # (an image's own ENTRYPOINT would get the command as args)
-            body["cmd"] = [RUNPOD_SSHD]
+            g = guard(self.guard_s, RUNPOD_END)
+            body["cmd"] = [RUNPOD_SSHD + (g + "; " if g else "") + "sleep infinity"]
         return body
 
     async def gpu_prices(self) -> dict[str, dict[str, float]]:
@@ -241,15 +292,46 @@ class RunPod(_Http):
                 out[str(g["id"])] = p
         return out
 
+    async def offers(self, gpus: int, opts=None) -> list[dict]:
+        """The configured GPU types with RunPod's price (the cheaper of the allowed clouds) and stock now. The stock
+        is RunPod's own estimate over all its data centers: a request may still find nothing (create tries)."""
+        c, o = self.cfg, opts or {}
+        d = await self._gql("query { gpuTypes { id memoryInGb securePrice communityPrice "
+                            "lowestPrice(input: {gpuCount: %d}) { stockStatus } } }" % int(gpus))
+        by = {str(g.get("id")): g for g in d.get("gpuTypes") or []}
+        cap, out = float(c.get("max_price_per_hour") or 0), []
+        clouds = [str(x).upper() for x in _as_list(c.get("cloud_type", "SECURE"))]
+        for t in _types(c, o):
+            g = by.get(t)
+            if g is None:
+                out.append({"gpu_type": t, "available": False, "usd_per_hour": None,
+                            "note": "RunPod has no GPU type of this name"})
+                continue
+            prices = [float(g[k]) * gpus for cl, k in (("SECURE", "securePrice"), ("COMMUNITY", "communityPrice"))
+                      if cl in clouds and g.get(k)]
+            stock, vram = (g.get("lowestPrice") or {}).get("stockStatus"), g.get("memoryInGb")
+            r = {"gpu_type": t, "available": bool(stock) and bool(prices), "vram_gb": vram,
+                 "usd_per_hour": round(min(prices), 4) if prices else None, "compute_capability": market.card(t)[1],
+                 "note": f"stock: {stock}" if stock else "RunPod shows no stock"}
+            if o.get("min_vram_gb") and vram and vram < o["min_vram_gb"]:
+                r.update(available=False, note=f"its {vram} GB of memory are too small for this image")
+            elif cap and prices and min(prices) > cap + PRICE_EPS:
+                r.update(available=False, note=f"above the price limit ${cap:.2f}/h")
+            out.append(r)
+        return out
+
     async def create(self, name, gpus, image, pubkey, pull_auth=None, opts=None):
-        c, o = self.cfg, opts or {}   # opts: a named image's env / disk_gb (backend `images`)
+        c, o = self.cfg, opts or {}   # opts: a named image's env / disk_gb (backend `images`), the lease's gpu_type
+        types = _types(c, o)
+        small = [t for t in types if o.get("min_vram_gb") and (market.card(t)[0] or 1e9) < o["min_vram_gb"]]
+        types = [t for t in types if t not in small]
         cap = float(c.get("max_price_per_hour") or 0)
         prices = await self.gpu_prices() if cap else {}
         over = []
         reg = await self._registry_auth(*pull_auth) if pull_auth else None
         err = None
         # a pod takes one GPU type (v2): try each type in order, each in each cloud, until one has capacity
-        for gpu_type in _as_list(c["gpu_type"]):
+        for gpu_type in types:
             for cloud in _as_list(c.get("cloud_type", "SECURE")):   # e.g. [COMMUNITY, SECURE]: the next when one is out
                 p = (prices.get(str(gpu_type)) or {}).get(str(cloud).upper())
                 if cap and p is not None and p * gpus > cap + PRICE_EPS:   # never rent above the cap
@@ -260,6 +342,7 @@ class RunPod(_Http):
                     body["registry"] = reg
                 try:
                     _, d = await self.req("POST", f"{self.API}/pods", body)
+                    _rented(self, str(d["id"]), gpu_type)
                     return d["id"], float(d.get("cost") or d.get("costPerHr") or 0)
                 except RunnerError as e:
                     if not _rp_no_capacity(str(e)):
@@ -268,13 +351,15 @@ class RunPod(_Http):
         filt = [f"{k} {v}" for k, v in (("host CUDA >=", c.get("min_cuda")),
                                         ("host RAM GB >=", o.get("min_ram_gb") or c.get("min_ram_gb"))) if v]
         if over and err is None:
-            raise RunnerError(f"RunPod: no {gpus}x {' / '.join(map(str, _as_list(c['gpu_type'])))} within "
-                              f"max_price_per_hour ${cap:.2f}: {', '.join(over)}")
+            raise NoCapacity(f"RunPod: no {gpus}x {' / '.join(types)} within "
+                             f"max_price_per_hour ${cap:.2f}: {', '.join(over)}", types)
         if over:
             filt.append(f"above max_price_per_hour ${cap:.2f}: {', '.join(over)}")
-        raise RunnerError(f"RunPod has no {gpus}x {' / '.join(_as_list(c['gpu_type']))} available right now "
-                          f"({' or '.join(_as_list(c.get('cloud_type', 'SECURE')))} cloud"
-                          f"{'; ' + ', '.join(filt) if filt else ''})") from err
+        if small:
+            filt.append(f"too small for this image: {', '.join(small)}")
+        raise NoCapacity(f"RunPod has no {gpus}x {' / '.join(types or small)} available right now "
+                         f"({' or '.join(_as_list(c.get('cloud_type', 'SECURE')))} cloud"
+                         f"{'; ' + ', '.join(filt) if filt else ''})", types or small) from err
 
     async def _registry_auth(self, user, password) -> str:
         """RunPod pulls private images with a stored credential: create it once (named after its content)."""
@@ -339,12 +424,25 @@ class RunPod(_Http):
         await self._rest_or_gql(lambda: self.req("DELETE", f"{self.API}/pods/{mid}"),
                                 lambda: self._gql('mutation { podTerminate(input: {podId: "%s"}) }' % mid))
 
+    async def exists(self, mid) -> bool:
+        """the account still has it, in whatever state (a stopped pod bills its disk)"""
+        code, d = await self._rest_or_gql(
+            lambda: self.req("GET", f"{self.API}/pods/{mid}"),
+            lambda: self._gql_pod(mid))
+        return not (code == 404 or (isinstance(d, dict) and d.get("status") == "TERMINATED"))
+
+    async def _gql_pod(self, mid):
+        d = await self._gql('query { pod(input: {podId: "%s"}) { id } }' % mid)
+        return (200, {"status": ""}) if d.get("pod") else (404, None)
+
     async def list(self, prefix):
         async def rest():
             ids, cursor = [], None
             for _ in range(100):   # paginated (up to 1000 per page)
                 _, d = await self.req("GET", f"{self.API}/pods?limit=1000" + (f"&cursor={cursor}" if cursor else ""))
-                ids += [p["id"] for p in (d or {}).get("pods") or [] if str(p.get("name", "")).startswith(prefix)]
+                if not isinstance(d, dict) or not isinstance(d.get("pods"), list):   # never read as "no machines"
+                    raise RunnerError("RunPod's list of pods could not be read")
+                ids += [p["id"] for p in d["pods"] if str(p.get("name", "")).startswith(prefix)]
                 pg = (d or {}).get("pagination") or {}
                 cursor = pg.get("nextCursor")
                 if not pg.get("hasNextPage") or not cursor:
@@ -370,50 +468,107 @@ class Vast(_Http):
     def __init__(self, cfg):
         super().__init__(cfg, "VAST_API_KEY")
 
-    async def create(self, name, gpus, image, pubkey, pull_auth=None, opts=None):
+    offers_exact = True   # offers() asks the same question as create(): none there means none can be rented
+
+    def _want(self, opts) -> dict:
+        """the config with a named image's env / disk_gb / host needs (backend `images`) and the lease's GPU types"""
         c = dict(self.cfg)
-        if opts:   # a named image's env / disk_gb / host needs (backend `images`)
+        if opts:
             c["env"] = dict(c.get("env") or {}, **(opts.get("env") or {}))
-            for k in ("disk_gb", "min_ram_gb", "download_gb"):
+            for k in ("disk_gb", "min_ram_gb", "min_vram_gb", "download_gb"):
                 if opts.get(k):
                     c[k] = opts[k]
+        c["gpu_type"] = _types(self.cfg, opts)
+        return c
+
+    async def _search(self, c: dict, gpus: int) -> list[dict]:
+        """Vast.ai's rentable offers that meet every limit, cheapest first."""
         q = {"verified": {"eq": True}, "external": {"eq": False}, "rentable": {"eq": True}, "rented": {"eq": False},
-             "gpu_name": {"eq": c["gpu_type"]}, "num_gpus": {"eq": gpus},
+             # a list: any of these cards ("eq" with a list matches nothing: every search came back empty)
+             "gpu_name": {"in": c["gpu_type"]}, "num_gpus": {"eq": gpus},
              "disk_space": {"gte": int(c.get("disk_gb", 50))}, "order": [["dph_total", "asc"]],
-             "type": "on-demand", "limit": 100}
+             "type": "on-demand", "limit": 100 if len(c["gpu_type"]) == 1 else 500}
         if c.get("max_price_per_hour"):
             q["dph_total"] = {"lte": float(c["max_price_per_hour"])}
         if c.get("min_cuda"):
             q["cuda_max_good"] = {"gte": float(c["min_cuda"])}
-        if c.get("min_ram_gb"):   # host RAM (MB in the API; hosts list a little under the nominal size)
-            q["cpu_ram"] = {"gte": float(c["min_ram_gb"]) * 1000}
+        if c.get("min_vram_gb"):   # (MB in the API; a 24 GB card lists 24564, 22 GB ones of the same name exist)
+            q["gpu_ram"] = {"gte": float(c["min_vram_gb"]) * 1000}
+        ram = c.get("min_ram_gb")
+        if ram and not isinstance(ram, dict):   # host RAM (MB in the API; hosts list a little under the nominal size)
+            q["cpu_ram"] = {"gte": float(ram) * 1000}
         if c.get("min_disk_bw"):   # MB/s: a model server reads tens of GB at start
             q["disk_bw"] = {"gte": float(c["min_disk_bw"])}
         if c.get("max_tb_cost") is not None:   # $/TB downloaded (some hosts charge $20-50/TB: $1-3 per 60 GB boot)
             q["inet_down_cost"] = {"lte": float(c["max_tb_cost"]) / 1024}
         rel, down = float(c.get("min_reliability", 0.97)), float(c.get("min_inet_down_mbps", 200))
+        _, d = await self.req("POST", f"{self.API}/bundles/", q)
+        # the cheapest offers are often unreliable hosts or slow links (the image is pulled at start)
+        return [o for o in (d or {}).get("offers") or []
+                if (o.get("reliability2") or o.get("reliability") or 0) >= rel and (o.get("inet_down") or 0) >= down
+                and not _excluded_country(o, c) and (not isinstance(ram, dict) or float(o.get("cpu_ram") or 0) >=
+                                                     market.ram_need(ram, (o.get("gpu_ram") or 0) / 1024) * 1000)]
+
+    async def offers(self, gpus: int, opts=None) -> list[dict]:
+        """What Vast.ai has now for each GPU type, under the same limits a machine is rented with."""
+        c = self._want(opts)
+        found: dict[str, list[dict]] = {}
+        for o in await self._search(c, gpus):
+            found.setdefault(market.norm(o.get("gpu_name")), []).append(o)
+        out = []
+        for t in c["gpu_type"]:
+            os_ = found.get(market.norm(t)) or []
+            if not os_:
+                out.append({"gpu_type": t, "available": False, "count": 0, "usd_per_hour": None,
+                            "vram_gb": market.card(t)[0], "compute_capability": market.card(t)[1],
+                            "note": "none on offer now within the limits"})
+                continue
+            best, prices = vast_rank(os_, c)[0], sorted(float(o.get("dph_total") or 0) for o in os_)
+            cc = best.get("compute_cap")
+            out.append({"gpu_type": t, "available": True, "count": len(os_),
+                        "usd_per_hour": round(float(best.get("dph_total") or 0), 4),
+                        "usd_typical": round(prices[len(prices) // 2], 4),
+                        "once_usd": round(_download_cost(best, c), 2),
+                        "vram_gb": round(best["gpu_ram"] / 1024) if best.get("gpu_ram") else market.card(t)[0],
+                        "compute_capability": f"{int(cc) // 100}.{int(cc) % 100 // 10}" if cc else market.card(t)[1]})
+        return out
+
+    async def create(self, name, gpus, image, pubkey, pull_auth=None, opts=None):
+        c = self._want(opts)
+        chosen = bool((opts or {}).get("gpu_type"))   # a lease's choice is an order of preference; the config's
+        types = " / ".join(c["gpu_type"])             # list is a set: the best price of all of them
         tried: set = set()
         r = None
         for search in range(2):   # listings go stale on a busy market: try many offers, then search again
-            _, d = await self.req("POST", f"{self.API}/bundles/", q)
-            # the cheapest offers are often unreliable hosts or slow links (the image is pulled at start)
-            offers = [o for o in (d or {}).get("offers") or [] if o["id"] not in tried
-                      and (o.get("reliability2") or o.get("reliability") or 0) >= rel and (o.get("inet_down") or 0) >= down
-                      and not _excluded_country(o, c)]
+            offers = [o for o in await self._search(c, gpus) if o["id"] not in tried]
             if not offers and search == 0:
-                raise RunnerError(f"Vast.ai has no rentable offer of {gpus}x {c['gpu_type']} (reliability >= {rel}, "
-                                  f"download >= {down:.0f} Mbps{_vast_filters_text(c)}) right now")
-            res = await self._rent(vast_rank(offers, c)[:10], tried, name, image, pubkey, pull_auth, c)
+                raise NoCapacity(f"Vast.ai has no rentable offer of {gpus}x {types} (reliability >= "
+                                 f"{float(c.get('min_reliability', 0.97))}, download >= "
+                                 f"{float(c.get('min_inet_down_mbps', 200)):.0f} Mbps{_vast_filters_text(c)}) right now",
+                                 c["gpu_type"])
+            if chosen:
+                pick = []
+                for t in c["gpu_type"]:
+                    pick += vast_rank([o for o in offers if market.norm(o.get("gpu_name")) == market.norm(t)], c)[:6]
+            else:
+                pick = vast_rank(offers, c)[:10]
+            res = await self._rent(pick, tried, name, image, pubkey, pull_auth, c)
             if isinstance(res, tuple):
                 return res
-            r = res
-        raise RunnerError(f"Vast.ai: none of the {len(tried)} cheapest qualifying offers could be rented (last: {r})")
+            r = res or r
+        raise NoCapacity(f"Vast.ai: none of the {len(tried)} best qualifying offers of {types} could be rented "
+                         f"(last: {r})", c["gpu_type"])
 
     async def _rent(self, offers, tried, name, image, pubkey, pull_auth, c=None):
         c = c or self.cfg
-        onstart = ""
+        # Vast's .bashrc starts tmux at every login that finds one in the image, also for `ssh host COMMAND`: the command
+        # never runs ("open terminal failed: not a terminal") and the machine looks unreachable until boot_timeout, at
+        # full price (2026-12-28, astra-gpu-tools). This file is its opt-out; HOME may not be /root in an image.
+        onstart = 'touch "$HOME/.no_auto_tmux" /root/.no_auto_tmux 2>/dev/null; true'
+        if self.guard_s:
+            onstart += "; " + guard(self.guard_s, VAST_END)
         if c.get("start_sshd"):   # images Vast's own ssh setup does not handle (seen: Ubuntu 24.04 CUDA images)
-            onstart = (SSHD_INSTALL + f" && echo {shlex.quote(pubkey)} >> /root/.ssh/authorized_keys && "
+            onstart += ("; " + SSHD_INSTALL + f" && echo {shlex.quote(pubkey)} >> /root/.ssh/authorized_keys && "
                        "chmod 600 /root/.ssh/authorized_keys && (pgrep -x sshd >/dev/null || /usr/sbin/sshd)")
         env = {str(k): str(v) for k, v in (c.get("env") or {}).items()}   # (the CLI's -e KEY=VALUE)
         r, o = None, None
@@ -438,7 +593,16 @@ class Vast(_Http):
         if not (r or {}).get("success"):
             return r
         mid = str(r["new_contract"])
-        await self.req("POST", f"{self.API}/instances/{mid}/ssh/", {"ssh_key": pubkey})
+        _rented(self, mid, str(o.get("gpu_name") or ""))
+        try:
+            await self.req("POST", f"{self.API}/instances/{mid}/ssh/", {"ssh_key": pubkey})
+        except Exception:   # it bills already, and the caller will never learn its id: give it back
+            try:
+                await self.terminate(mid)
+            except Exception as e:
+                log.warning("vast: machine %s, whose setup failed, could not be given back (%s): the next sweep "
+                            "does it", mid, str(e)[:200])
+            raise
         return mid, float(o.get("dph_total") or 0), _download_cost(o, c)
 
     async def status(self, mid):
@@ -458,11 +622,24 @@ class Vast(_Http):
         return {"state": "booting", "transport": None, "detail": st or i.get("status_msg") or ""}
 
     async def terminate(self, mid):
-        await self.req("DELETE", f"{self.API}/instances/{mid}/", {})
+        code, d = await self.req("DELETE", f"{self.API}/instances/{mid}/", {})
+        if code != 404 and isinstance(d, dict) and d.get("success") is False:   # HTTP 200, and yet refused
+            raise RunnerError(f"Vast.ai did not destroy instance {mid}: {str(d.get('msg') or d.get('error'))[:200]}")
+
+    async def exists(self, mid) -> bool:
+        """the account still has it, in whatever state (a stopped instance bills its disk)"""
+        code, d = await self.req("GET", f"{self.API}/instances/{mid}/?owner=me")
+        if code == 404:
+            return False
+        if not isinstance(d, dict) or "instances" not in d:
+            raise RunnerError(f"Vast.ai's answer about instance {mid} could not be read")
+        return bool(d["instances"])
 
     async def list(self, prefix):
         _, d = await self.req("GET", f"{self.API}/instances/?owner=me")
-        return [str(i["id"]) for i in (d or {}).get("instances") or [] if str(i.get("label") or "").startswith(prefix)]
+        if not isinstance(d, dict) or not isinstance(d.get("instances"), list):   # never read as "no machines"
+            raise RunnerError("Vast.ai's list of instances could not be read")
+        return [str(i["id"]) for i in d["instances"] if str(i.get("label") or "").startswith(prefix)]
 
 
 def _vast_direct_ssh(i: dict):
@@ -502,7 +679,7 @@ def vast_rank(offers: list[dict], c: dict) -> list[dict]:
 
 
 def _vast_filters_text(c: dict) -> str:
-    parts = [f"{k} {c[k]}" for k in ("min_ram_gb", "min_disk_bw", "max_tb_cost", "min_cuda", "max_price_per_hour")
+    parts = [f"{k} {c[k]}" for k in ("min_vram_gb", "min_ram_gb", "min_disk_bw", "max_tb_cost", "min_cuda", "max_price_per_hour")
              if c.get(k) is not None]
     ex = _as_list(c.get("exclude_countries", ["CN"]))
     if ex:
@@ -962,6 +1139,21 @@ class DaytonaTransport(Transport):
 PRICE_EPS = 1e-6   # $/hour: a price equal to max_price_per_hour is within it
 
 
+def _quoted(prov, gpus: int, opts, note: str) -> list[dict]:
+    """offers() of a provider that only has prices: whether a card is free is known when one is asked for"""
+    cap, out = float(prov.cfg.get("max_price_per_hour") or 0), []
+    price = dict(prov.quotes(gpus))
+    for t in _types(prov.cfg, opts):
+        p, (vram, cc) = price.get(t), market.card(t)
+        r = {"gpu_type": t, "available": None, "usd_per_hour": p, "vram_gb": vram, "compute_capability": cc, "note": note}
+        if cap and p is not None and p > cap + PRICE_EPS:
+            r.update(available=False, note=f"above the price limit ${cap:.2f}/h")
+        elif vram and vram < ((opts or {}).get("min_vram_gb") or 0):
+            r.update(available=False, note=f"its {vram} GB of memory are too small for this image")
+        out.append(r)
+    return out
+
+
 def over_cap_text(who: str, quotes, cap: float) -> str:
     return (f"{who}: no GPU type within max_price_per_hour ${cap:.2f}: "
             + ", ".join(f"{t} ${p:.2f}/h" for t, p in quotes if p is not None))
@@ -1007,15 +1199,21 @@ class Modal:
         """(GPU type, $/hour for a machine of `gpus` GPUs, None: unknown) known before renting (list prices)"""
         return [(str(t), self.price(t, gpus) or None) for t in _as_list(self.cfg["gpu_type"])]
 
+    async def offers(self, gpus: int, opts=None) -> list[dict]:
+        return _quoted(self, gpus, opts, "list price; Modal does not say what is free")
+
     async def create(self, name, gpus, image, pubkey, pull_auth=None, ports=(), opts=None):
         """Modal queues a sandbox while no GPU of the type is free, without saying so: wait `create_wait` per
         type in `gpu_type` (a list: fallbacks, like RunPod's), then try the next. An abandoned request leaves
         no sandbox behind (checked live). ports: tunnelled into the sandbox (job endpoints). max_price_per_hour:
         GPU types whose list price (MODAL_PRICES, or usd_per_hour) is above it are not tried."""
         cap = float(self.cfg.get("max_price_per_hour") or 0)
-        types = [t for t, p in self.quotes(gpus) if not (cap and p is not None and p > cap + PRICE_EPS)]
+        o = opts or {}
+        quotes = [(t, self.price(t, gpus) or None) for t in _types(self.cfg, o)
+                  if not o.get("min_vram_gb") or (market.card(t)[0] or 1e9) >= o["min_vram_gb"]]
+        types = [t for t, p in quotes if not (cap and p is not None and p > cap + PRICE_EPS)]
         if not types:
-            raise RunnerError(over_cap_text("Modal", self.quotes(gpus), cap))
+            raise RunnerError(over_cap_text("Modal", quotes or self.quotes(gpus), cap))
         modal, client, app = await self._c()
         t0 = time.monotonic()
         if image.startswith(self.SNAP):   # a sandbox's filesystem saved earlier (snapshot()): no build
@@ -1049,8 +1247,9 @@ class Modal:
                 tried.append(str(t))
                 log.info("%s: no %s free on Modal within %.0fs", self.cfg.get("_name", "modal"), t, wait)
                 continue
+            _rented(self, sb.object_id, str(t))
             return sb.object_id, self.price(t, gpus)
-        raise RunnerError(f"Modal had no free {' / '.join(tried)} GPU within {wait:.0f}s each")
+        raise NoCapacity(f"Modal had no free {' / '.join(tried)} GPU within {wait:.0f}s each", tried)
 
     SNAP = "modal-image:"
 
@@ -1127,7 +1326,10 @@ class Daytona:
     def quotes(self, gpus: int) -> list[tuple[str, float | None]]:
         """Daytona's price cannot be read: the rate the config states (usd_per_hour per GPU), None without one"""
         r = float(self.cfg.get("usd_per_hour", 0) or 0) * gpus
-        return [(str(_as_list(self.cfg["gpu_type"])[0]), r or None)]
+        return [(str(t), r or None) for t in _as_list(self.cfg["gpu_type"])]
+
+    async def offers(self, gpus: int, opts=None) -> list[dict]:
+        return _quoted(self, gpus, opts, "the price you stated; Daytona does not say what is free")
 
     async def create(self, name, gpus, image, pubkey, pull_auth=None, ports=(), opts=None):
         cap = float(self.cfg.get("max_price_per_hour") or 0)
@@ -1147,11 +1349,12 @@ class Daytona:
         if image.startswith(self.SNAP):   # a sandbox's filesystem saved earlier (snapshot()), with its resources
             params = d.CreateSandboxFromSnapshotParams(snapshot=image[len(self.SNAP):], **common)
         else:
-            res = d.Resources(gpu=gpus, gpu_type=d.GpuType(str(_as_list(self.cfg["gpu_type"])[0])),
+            res = d.Resources(gpu=gpus, gpu_type=d.GpuType(_types(self.cfg, o)[0]),
                               cpu=self.cfg.get("cpu"), memory=self.cfg.get("memory_gb"),
                               disk=o.get("disk_gb") or self.cfg.get("disk_gb"))
             params = d.CreateSandboxFromImageParams(image=image, resources=res, **common)
         sb = await c.create(params, timeout=parse_duration(self.cfg.get("boot_timeout", "15m")))
+        _rented(self, sb.id, _types(self.cfg, o)[0])
         return sb.id, float(self.cfg.get("usd_per_hour", 0)) * gpus
 
     async def status(self, mid):
@@ -1478,6 +1681,7 @@ class Machine:
     used: bool = False            # a job ran on it (so its filesystem may be worth saving)
     ports: list = field(default_factory=list)    # ports opened when it was created (providers that declare_ports)
     image_name: str = ""          # the named image (backend `images`) it runs; "": the backend's default image
+    gpu_type: str = ""            # the GPU type it was rented as (the provider's name for it)
 
 
 @dataclass
@@ -1582,6 +1786,11 @@ class PodBackend:
         self.lost_after = parse_duration(cfg.get("lost_after", "3m"))       # unreachable this long: lost
         self.health_every = parse_duration(cfg.get("health_every", "60s"))  # provider status of each machine
         self.sweep_every = parse_duration(cfg.get("sweep_every", "10m"))    # orphan sweep (leaked machines)
+        g = parse_duration(cfg.get("self_destroy_after", "20m"))
+        if g and hasattr(self.provider, "guard_s"):   # never shorter than a normal start may take
+            self.provider.guard_s = g = max(g, self.boot_timeout + 300 + (
+                parse_duration(cfg.get("setup_timeout", "15m")) if cfg.get("setup") else 0))
+        self._alive_at, self._alive_task = 0.0, None
         self.zombies: set[str] = set()    # machines a terminate has not been confirmed for: retried until it is
         # what a machine given up was (price, GPU, owner), until its terminate is confirmed: the billing report
         # names a machine that still bills after it left self.machines (a zombie) in plain words
@@ -1600,7 +1809,97 @@ class PodBackend:
         self.tools: dict[str, list[str]] = {}   # image -> the TOOLS it has (probed on each machine's setup)
         self.ran: set[int] = set()              # job ids started on this backend
         self._abort: dict[int, tuple] = {}      # job waiting for its machine -> (event, [(move, reason)])
+        # GPU types that can be rented, one or several: what is on offer (market, by image and GPUs per machine), and
+        # types that could not be had just now: type -> (tried again from, times in a row, why)
+        self.types = [str(t) for t in _as_list(cfg["gpu_type"])] if cfg.get("gpu_type") and not self.owned else []
+        self.market: dict[tuple, tuple[float, list | None, str]] = {}   # -> (when, offers or None: unreadable, error)
+        self._looking: dict[tuple, asyncio.Task] = {}
+        self.market_every = parse_duration(cfg.get("market_every", "60s"))
+        self.out: dict[str, tuple[float, int, str]] = {}
+        self.capacity_retry = parse_duration(cfg.get("capacity_retry", "1m"))
+        self.on_market = None             # coordinator callback: what is on offer was read again
         self._load()
+
+    # ------------------------------------------------------------------ GPU types and the market
+    def types_for(self, want=None) -> list[str]:
+        """the GPU types a lease asking for `want` may be rented here, in its order of preference"""
+        return market.choose(self.types, want)
+
+    def _opts(self, image: str) -> dict:
+        spec = self.images.get(image) if image else None
+        return {k: spec[k] for k in ("docker_args", "env", "disk_gb", "min_ram_gb", "min_vram_gb", "download_gb")
+                if spec and spec.get(k)}
+
+    async def look(self, image: str = "", gpus: int = 1, max_age: float | None = None) -> list[dict] | None:
+        """What the provider offers now for each configured GPU type, for a machine of `gpus` GPUs with this image
+        (gpulake.market), at most max_age old; None when it cannot be read (or the provider has no such list)."""
+        if self.owned or not self.types or not callable(getattr(self.provider, "offers", None)):
+            return None
+        key = (image or "", int(gpus))
+        got = self.market.get(key)
+        if got and time.time() - got[0] < (self.market_every if max_age is None else max_age):
+            return got[1]
+        t = self._looking.get(key)
+        if t is None:
+            t = self._looking[key] = asyncio.get_running_loop().create_task(self._look(key))
+            t.add_done_callback(lambda t: self._looking.pop(key, None))
+        return await asyncio.shield(t)
+
+    async def _look(self, key):
+        rows, err = None, ""
+        try:
+            rows = await asyncio.wait_for(self.provider.offers(key[1], self._opts(key[0])), 30)
+        except Exception as e:   # (the provider's API or its SDK: a list that cannot be read stops no lease)
+            err = str(e) or type(e).__name__
+            log.warning("%s: what is on offer could not be read (%s)", self.name, err[:200])
+        self.market[key] = (time.time(), rows, err)
+        if self.on_market:
+            self.on_market()
+        return rows
+
+    def rentable(self, l: dict, uuid: str) -> bool:
+        """Can this lease get a GPU here now: a machine up for it, or one of its GPU types to rent? False while all of
+        them are sold out (looked again every market_every): the lease waits in the queue, nothing fails."""
+        if self.owned or not self.types or self.ready_for(l, uuid):
+            return True
+        now = time.time()
+        live = [t for t in self.types_for(l.get("want_gpu_type")) if self.out.get(t, (0,))[0] <= now]
+        if not live:
+            return False
+        if not getattr(self.provider, "offers_exact", False):
+            return True
+        key = (l.get("image") or "", int(l["gpus"]))
+        got = self.market.get(key)
+        if got is None or now - got[0] >= self.market_every:
+            try:
+                asyncio.get_running_loop().create_task(self.look(*key))
+            except RuntimeError:
+                return True
+            return False   # (known in a second or two: on_market schedules again)
+        return got[1] is None or any(r["available"] and r["gpu_type"] in live for r in got[1])
+
+    def sold_out(self, l: dict) -> str:
+        """why rentable() is False, in the agent's terms"""
+        types = self.types_for(l.get("want_gpu_type"))
+        got = self.market.get((l.get("image") or "", int(l["gpus"])))
+        now = time.time()
+        waits = [self.out[t] for t in types if self.out.get(t, (0,))[0] > now]
+        others = [f"{r['gpu_type']} ${r['usd_per_hour']:.2f}/h" for r in (got[1] if got and got[1] else [])
+                  if r["available"] and r["usd_per_hour"] is not None and r["gpu_type"] not in types]
+        if not got and not waits:
+            return "looking at what is on offer"
+        when = min([w[0] for w in waits] or [(got[0] if got else now) + self.market_every])
+        return (f"no {' / '.join(types)} to rent right now; tried again from {time.strftime('%H:%M:%S', time.gmtime(when))}"
+                + (f" UTC; on offer instead: {', '.join(others[:4])}" if others else " UTC"))
+
+    def record_out(self, types, why: str):
+        """No machine of these types could be had: they are left alone for capacity_retry (doubling, up to 5 min);
+        the backend's other types are not affected, and it does not count as a failure."""
+        for t in types or self.types:
+            n = self.out.get(t, (0, 0))[1] + 1
+            self.out[t] = (time.time() + min(self.capacity_retry * 2 ** (n - 1), 300), n, why)
+        self.market.clear()
+        log.info("%s: no capacity (%s)", self.name, why[:300])
 
     # ------------------------------------------------------------------ state
     # providers reached through their SDK or docker exec, or (ssh: an owned server) with your own SSH setup
@@ -1626,8 +1925,8 @@ class PodBackend:
         except (OSError, ValueError):
             return
         self.spent = d.get("spent", 0.0)
-        self.zombies = set(d.get("zombies", []))
-        self.gone = {k: v for k, v in (d.get("gone") or {}).items() if k in self.zombies}
+        self.gone = dict(d.get("gone") or {})     # also one being terminated when the coordinator died: try again
+        self.zombies = set(d.get("zombies", [])) | set(self.gone)
         self.failures, self._failed_at = int(d.get("failures", 0)), float(d.get("failed_at", 0.0))
         self.last_error = d.get("last_error", "")
         self.machines = {m["id"]: Machine(**m) for m in d.get("machines", [])}
@@ -1640,28 +1939,44 @@ class PodBackend:
         with open(tmp, "w") as f:
             json.dump({"spent": self.spent, "machines": [asdict(m) for m in self.machines.values()],
                        "jobs": [asdict(j) for j in self.jobs.values()], "zombies": sorted(self.zombies),
-                       "gone": {k: v for k, v in self.gone.items() if k in self.zombies},
+                       "gone": self.gone,
                        "failures": self.failures, "failed_at": self._failed_at, "last_error": self.last_error,
                        "envs": self.envs, "rate_seen": self.rate_seen},
                       f, indent=1)
         os.replace(tmp, self.state_path)
 
     # ------------------------------------------------------------------ dollars (gpulake.spend)
-    def rate_estimate(self, gpus: int) -> tuple[float | None, str]:
+    def _market_price(self, gpus: int, types: list[str], image: str, ordered: bool) -> float | None:
+        """what a machine will cost, from what was on offer in the last 10 min, with room for the price to move"""
+        got = self.market.get((image or "", int(gpus)))
+        if not got or not got[1] or time.time() - got[0] > 600:
+            return None
+        by = {r["gpu_type"]: r["usd_per_hour"] for r in got[1] if r["available"] and r["usd_per_hour"]}
+        ps = [by[t] for t in types if t in by]
+        if not ps:
+            return None
+        p = 1.25 * (ps[0] if ordered else min(ps))
+        return round(min(p, self.max_price) if self.max_price else p, 4)
+
+    def rate_estimate(self, gpus: int, gpu_type=None, image: str = "") -> tuple[float | None, str]:
         """($/hour for a lease of `gpus` GPUs here, where the number comes from) before its machine exists:
         usd_per_gpu_hour if set; an owned server's usd_per_hour; the provider's list price (Modal) or price cap
-        (Vast max_price_per_hour, Daytona usd_per_hour per GPU); else the last machine's price; else (None, ...)."""
+        (Vast max_price_per_hour, Daytona usd_per_hour per GPU); else the last machine's price; else (None, ...).
+        gpu_type, image: what the lease asks for; what is on offer for it now comes before the price cap."""
         if self.usd_per_gpu_hour is not None:
             return self.usd_per_gpu_hour * gpus, "config"
         kind = self.cfg.get("provider", self.name)
         if self.owned or kind == "docker":
             return float(self.cfg.get("usd_per_hour", 0) or 0), "config"
         if hasattr(self.provider, "price") and self.cfg.get("gpu_type"):
-            p = self.provider.price(_as_list(self.cfg["gpu_type"])[0], gpus)
+            p = self.provider.price((self.types_for(gpu_type) or self.types)[0], gpus)
             if p:
                 return float(p), "estimate"
         if kind == "daytona" and self.cfg.get("usd_per_hour"):
             return float(self.cfg["usd_per_hour"]) * gpus, "estimate"
+        p = self._market_price(gpus, self.types_for(gpu_type), image, bool(gpu_type))
+        if p:
+            return p, "estimate"
         if self.max_price:
             return self.max_price, "estimate"   # (the most a rented machine may cost)
         if self.rate_seen:
@@ -1688,7 +2003,7 @@ class PodBackend:
         m = next((m for m in self.machines.values() if m.lease == l["id"]), None)
         if m is not None and not m.id.startswith("pending-") and m.state != "failed":
             return m.cost_per_hr * n / max(len(m.slots), 1), "machine"
-        return self.rate_estimate(n)
+        return self.rate_estimate(n, l.get("want_gpu_type"), l.get("image") or "")
 
     def spend(self, now=None) -> float:
         now = now or time.time()
@@ -1727,17 +2042,20 @@ class PodBackend:
                                    10**9, 0, 0))
                 continue
             st = self.gpu_static.get(s, {})
+            on = next((m for m in self.machines.values() if s in m.slots), None)
+            if len(self.types) > 1 and (on is None or on.state in ("booting", "failed")):
+                st = {"name": on.gpu_type} if on is not None and on.gpu_type else {}   # (not the last machine's card)
             util, mem = self.util.get(s, (0, 0))
             # until a machine has been seen, the config says what it will be (gpu_name, compute_cap, memory_gib)
             out.append(GpuInfo(s, self.index_base + i,
                                st.get("name") or self.cfg.get("gpu_name") or
-                               (str(_as_list(self.cfg["gpu_type"])[0]) if self.cfg.get("gpu_type")
+                               (market.label(self.types) if self.types
                                 else f"({self.name}: model known once a machine starts)"),
                                mem if s in leased else 0,
                                st.get("mem_total") or int(float(self.cfg.get("memory_gib", 0)) * 1024),
                                util if s in leased else 0,
                                compute_cap=st.get("cc") or str(self.cfg.get("compute_cap", "")),
-                               max_sm_clock_mhz=st.get("clk") or 0))
+                               max_sm_clock_mhz=st.get("clk") or 0, types=list(self.types)))
         return out
 
     # typical time from rent to reachable, seen live (for the agent's expectations)
@@ -1787,7 +2105,18 @@ class PodBackend:
         """Is a machine for this slot up right now, kept for this lease's agent (no boot to wait for)?"""
         owner, img = f"{l['user']}/{l['agent']}", l.get("image") or ""
         return any(uuid in m.slots and m.lease is None and m.state == "warm" and m.owner == owner and
-                   m.image_name == img for m in self.machines.values())
+                   m.image_name == img and self._card_ok(m, l) for m in self.machines.values())
+
+    def _card_ok(self, m: Machine, l: dict) -> bool:
+        """is this machine's card one the lease asked for?"""
+        want = l.get("want_gpu_type")
+        if not want or not self.types:
+            return True
+        if m.gpu_type:
+            return m.gpu_type in self.types_for(want) or any(market.matches(w, m.gpu_type) for w in market.wanted(want))
+        st = self.gpu_static.get(m.slots[0], {}) if m.slots else {}
+        return len(self.types) == 1 or any(market.matches(w, st.get("name"), st.get("cc") or "")
+                                           for w in market.wanted(want))
 
     def start_note(self, job_id) -> str | None:
         ph = self._phase.get(job_id)
@@ -1817,7 +2146,7 @@ class PodBackend:
         owner, img = f"{l['user']}/{l['agent']}", l.get("image") or ""
         for m in self.machines.values():
             if uuid in m.slots and m.lease is None and m.state in ("warm", "booting"):
-                return 0 if m.owner == owner and m.image_name == img else 2
+                return 0 if m.owner == owner and m.image_name == img and self._card_ok(m, l) else 2
         return 1
 
     def cooldown(self) -> float:
@@ -1847,6 +2176,7 @@ class PodBackend:
                 "last_error": self.last_error or None, "spend_limit_reached": over,
                 **({"reason": price} if price else {}),
                 "unavailable_until": until if self.failures and time.time() < until else None,
+                "no_capacity": {t: {"until": u, "why": w} for t, (u, _, w) in self.out.items() if u > time.time()},
                 "unterminated_machines": sorted(self.zombies)}
 
     def allocatable(self) -> bool:
@@ -1895,7 +2225,7 @@ class PodBackend:
         spec = self.images.get(img) if img else None   # (gone from the config: _boot fails the machine)
         for m in self.machines.values():
             if m.state == "warm" and sorted(m.slots) == want and m.owner == owner and set(ports) <= set(m.ports) \
-                    and m.image_name == img:
+                    and m.image_name == img and self._card_ok(m, l):
                 m.lease, m.state, m.idle_since = l["id"], "ready", None
                 log.info("%s: L%d reuses warm machine %s", self.name, l["id"], m.id)
                 self._save()
@@ -1941,8 +2271,11 @@ class PodBackend:
             kw = {"slots": m.slots} if getattr(self.provider, "slot_aware", False) else {}
             if m.ports:
                 kw["ports"] = list(m.ports)
-            opts = {k: spec[k] for k in ("docker_args", "env", "disk_gb", "min_ram_gb", "download_gb")
-                    if spec and spec.get(k)}
+            opts = self._opts(m.image_name)
+            types = self.types_for(l.get("want_gpu_type")) or self.types
+            live = [t for t in types if self.out.get(t, (0,))[0] <= time.time()] or types
+            if live != self.types:   # the lease's choice, without the types that were sold out a moment ago
+                opts["gpu_type"] = live
             if opts:
                 kw["opts"] = opts
             mid = None
@@ -1952,6 +2285,8 @@ class PodBackend:
                         self.provider.create(name, len(m.slots), env["ref"], self.pubkey, pull_auth, **kw),
                         self.boot_timeout)
                     m.env = env["ref"]
+                except NoCapacity:
+                    raise
                 except (RunnerError, OSError, asyncio.TimeoutError) as e:
                     log.warning("%s: starting from the saved environment %s failed (%s); using %s", self.name,
                                 env["ref"], str(e)[:200], m.image)
@@ -1963,7 +2298,7 @@ class PodBackend:
                         self.boot_timeout)
                     break
                 except (RunnerError, OSError, asyncio.TimeoutError) as e:
-                    if attempt == 2 or not transient(e):
+                    if attempt == 2 or isinstance(e, NoCapacity) or not transient(e):
                         raise
                     log.info("%s: creating a machine failed (%s); retrying", self.name, str(e)[:200])
                     await asyncio.sleep(RETRY_DELAYS[attempt])
@@ -1983,12 +2318,16 @@ class PodBackend:
             self.machines.pop(m.id, None)
             self._ready[mid] = self._ready.pop(m.id, None)
             m.id, m.cost_per_hr, m.created = mid, cost, time.time()
+            m.gpu_type = getattr(self.provider, "rented", {}).pop(mid, "") or (live[0] if len(live) == 1 else "")
+            for t in ([m.gpu_type] if m.gpu_type else live):
+                self.out.pop(t, None)
             m.cost_once = float(once[0]) if once else 0.0
             if cost and self.usd_per_gpu_hour is None:
                 self.rate_seen = cost / max(len(m.slots), 1)
             self.machines[mid] = m
             self._save()
-            log.info("%s: L%d: created machine %s ($%.2f/h)", self.name, l["id"], mid, cost)
+            log.info("%s: L%d: created machine %s (%s, $%.2f/h)", self.name, l["id"], mid,
+                     m.gpu_type or "GPU type not known yet", cost)
             t = await self._wait_running(m)
             await self._setup(m, t)
             if m.env:
@@ -2000,7 +2339,12 @@ class PodBackend:
             return t
         except Exception as e:
             m.state, m.error = "failed", str(e) or type(e).__name__
-            if not isinstance(e, asyncio.CancelledError) and "lease ended before" not in m.error:
+            if m.id.startswith("pending-") and not isinstance(e, NoCapacity):
+                self._reconciled = False   # it may have been created all the same (an answer that never came): look now
+            if isinstance(e, NoCapacity):
+                m.error = NO_CAPACITY + m.error
+                self.record_out(e.types, str(e))
+            elif not isinstance(e, asyncio.CancelledError) and "lease ended before" not in m.error:
                 self.record_failure(m.error)
             log.warning("%s: machine for L%d failed: %s", self.name, l["id"], m.error)
             if not m.id.startswith("pending-") and m.id in self.machines:
@@ -2274,55 +2618,107 @@ class PodBackend:
         if old:   # (after the machine: it may have been started from it)
             await self._drop_ref(old)
 
+    CONFIRM = (0.5, 1.5, 3.0, 5.0)   # s before each look whether a machine is really gone
+
+    async def _really_gone(self, mid: str) -> bool:
+        """An accepted terminate is a promise: ask the provider until it no longer has the machine. (A provider we
+        cannot ask by id is trusted; the sweep's listing is its check.)"""
+        exists = getattr(self.provider, "exists", None)
+        if exists is None:
+            return True
+        for s in self.CONFIRM:
+            await asyncio.sleep(s)
+            try:
+                if not await exists(mid):
+                    return True
+            except Exception as e:
+                log.warning("%s: could not check that machine %s is gone (%s)", self.name, mid, str(e)[:200])
+        return False
+
+    def _is_gone(self, mid: str):
+        self.gone.pop(mid, None)
+        if mid in self.zombies:
+            self.zombies.discard(mid)
+            log.info("%s: machine %s finally terminated", self.name, mid)
+        self._save()
+
     async def _terminate_retry(self, mid: str, tries: int = 5) -> bool:
+        """Terminate and see it gone: only then it is forgotten."""
         for k in range(tries):
             try:
-                await self.provider.terminate(mid)
-                self.gone.pop(mid, None)
-                if mid in self.zombies:
-                    self.zombies.discard(mid)
-                    self._save()
-                    log.info("%s: machine %s finally terminated", self.name, mid)
+                try:
+                    await self.provider.terminate(mid)
+                except Exception as e:
+                    # already gone? (the status, not any "404" in the text: machine ids are numbers too)
+                    if not re.search(r"\bHTTP 404\b|not found|no such|does not exist", str(e), re.I):
+                        raise
+                if not await self._really_gone(mid):
+                    raise RunnerError("the provider accepted it, but still has the machine")
+                self._is_gone(mid)
+                log.info("%s: machine %s is gone", self.name, mid)
                 return True
             except Exception as e:
-                if "404" in str(e) or "not found" in str(e).lower():   # already gone
-                    self.gone.pop(mid, None)
-                    if mid in self.zombies:
-                        self.zombies.discard(mid)
-                        self._save()
-                    return True
-                log.warning("%s: terminate %s failed (%s); retrying", self.name, mid, e)
+                log.warning("%s: terminate %s failed (%s)%s", self.name, mid, e,
+                            "; retrying" if k + 1 < tries else "")
                 if k + 1 < tries:
                     await asyncio.sleep(10 * (k + 1))
         if mid not in self.zombies:   # keep trying from tick() (and after a restart): it may still be billing
             self.zombies.add(mid)
+            self.gone.setdefault(mid, {})
             self._save()
             log.error("%s: could not terminate machine %s yet; it may still be billing: retrying every minute",
                       self.name, mid)
         return False
 
     async def shutdown(self):
-        """The coordinator is stopping: give back every machine not running a job (a warm machine is only a cache;
-        one running a job is kept, so a restarted coordinator can re-attach to the job)."""
+        """The coordinator is stopping: give back every machine that no open lease holds (a warm machine is only a
+        cache, and a job still ending on it is nobody's); one with a lease's job is kept, so a restarted coordinator
+        can re-attach to the job."""
         busy = {j.machine for j in self.jobs.values()}
         for m in list(self.machines.values()):
-            if m.id not in busy:
+            if m.lease is None or m.id not in busy:
                 self._terminate(m, "coordinator stopping")
         if self._terminating:
             await asyncio.gather(*self._terminating, return_exceptions=True)
+
+    async def give_back_all(self) -> list[str]:
+        """Everything, now: nobody will be here to watch it (the app quits). -> machines not confirmed gone"""
+        for m in list(self.machines.values()):
+            self._terminate(m, "everything is given back")
+        for mid in sorted(self.zombies):
+            t = asyncio.get_running_loop().create_task(self._terminate_retry(mid, tries=2))
+            self._terminating.add(t)
+            t.add_done_callback(self._terminating.discard)
+        if self._terminating:
+            await asyncio.gather(*self._terminating, return_exceptions=True)
+        for mid in await self.refresh_listing() or []:       # one whose creation was never answered
+            if mid not in self.machines:
+                await self._terminate_retry(mid, tries=2)
+        return sorted(set(self.gone) | self.zombies)
+
+    async def _keepalive(self):
+        async def one(m):
+            try:
+                await (await self.transport(m)).run(f"touch {ALIVE}", timeout=20)
+            except Exception as e:
+                log.debug("%s: keepalive of %s: %s", self.name, m.id, e)
+        await asyncio.gather(*(one(m) for m in list(self.machines.values()) if m.state in ("ready", "warm")))
 
     # ------------------------------------------------------------------ billing (what costs money now)
     LIST_TIMEOUT = 60.0   # a provider listing in a forced sweep: never wait longer
 
     def gpu_name(self, m: Machine | None = None) -> str | None:
         """the machine's GPU model as it reported it, else the backend's configured GPU type"""
+        if m is not None and m.gpu_type and m.state == "booting":
+            return m.gpu_type.replace("_", " ")
         if m is not None:
             for s in m.slots:
                 n = (self.gpu_static.get(s) or {}).get("name")
                 if n:
                     return str(n)
-        t = _as_list(self.cfg.get("gpu_type"))
-        return str(t[0]).replace("_", " ") if t else None
+            if m.gpu_type:
+                return m.gpu_type.replace("_", " ")
+        return market.label(self.types).replace("_", " ") if self.types else None
 
     def _machine_info(self, m: Machine) -> dict:
         return {"usd_per_hour": round(m.cost_per_hr, 4), "gpus": len(m.slots), "gpu_name": self.gpu_name(m),
@@ -2344,8 +2740,10 @@ class PodBackend:
                              warm_until=warm_until, error=m.error or None,
                              cost_usd=round(m.cost_per_hr * max(0.0, now - m.created) / 3600 + m.cost_once, 4)
                              if not pending else 0.0))
-        unterminated = [dict(self.gone.get(mid) or {}, id=mid) for mid in sorted(self.zombies)]
-        known = set(self.machines) | set(self.zombies)
+        # (also one whose terminate is under way: it bills until the provider says it is gone)
+        ending = (set(self.gone) | self.zombies) - set(self.machines)
+        unterminated = [dict(self.gone.get(mid) or {}, id=mid) for mid in sorted(ending)]
+        known = set(self.machines) | ending
         orphans = [{"id": mid} for mid in (self.listed or []) if mid not in known]
         billed = not self.owned
         rate = sum(r["usd_per_hour"] for r in rows if not r["pending"]) + \
@@ -2476,6 +2874,10 @@ class PodBackend:
         if now - self._last_tick < 10:
             return
         self._last_tick = now
+        if getattr(self.provider, "guard_s", 0) and now - self._alive_at >= 60 and \
+                (self._alive_task is None or self._alive_task.done()):
+            self._alive_at = now
+            self._alive_task = asyncio.get_running_loop().create_task(self._keepalive())
         if self._reconciled and now >= self._next_sweep:
             self._reconciled = False   # periodically: a machine can leak (a create that timed out but happened)
         if not self._reconciled:
