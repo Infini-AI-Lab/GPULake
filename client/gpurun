@@ -752,7 +752,7 @@ def main(argv):
     if a.cmd == "release":
         if a.all:
             opened = [l["lease_id"] for l in api("GET", "/v1/status").get("leases", [])
-                      if l["state"] in ("queued", "granted")]
+                      if l["state"] in ("queued", "granted") and not l.get("managed")]   # (a program's: not yours to end)
             show([api("POST", "/v1/leases/%s/release" % l, {}) for l in opened])
             return 0
         if not a.lease:

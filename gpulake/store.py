@@ -81,6 +81,11 @@ class Store:
         self._add_column("leases", "usd_rate_src", "TEXT")
         self._add_column("leases", "cap_note", "TEXT")
         self._add_column("leases", "cap_notified", "INTEGER NOT NULL DEFAULT 0")
+        # one-time charges of the machine rented for this lease (Vast.ai hosts bill the image and weight download)
+        self._add_column("leases", "usd_once", "REAL")
+        # a lease a program runs for its agent (a model server): how it is given back. Its release and its jobs' stop
+        # need the caller to say so (managed=1), so that an agent tidying up does not end it by accident
+        self._add_column("leases", "managed", "TEXT")
         # jobs without a workspace (gpulake.files): a host token's, or `workspace: false`. They run on remote machines
         # only (machine_only: the lease of such a submitted job), take an uploaded tar (files: its id) and bring back
         # `outputs` (JSON list of paths; outputs_info: what came back)

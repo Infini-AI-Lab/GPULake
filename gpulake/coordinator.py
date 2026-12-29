@@ -829,8 +829,9 @@ class Coordinator:
                         "--gpu-type to let the scheduler pick"}
 
     def request(self, p: Principal, gpus: int, hours: float, purpose: str = "", backend=None,
-                gpu_type=None, ports=None, image=None) -> dict:
-        """ports: TCP ports jobs on this lease may expose (`expose`). Needed up front on backends that open them
+                gpu_type=None, ports=None, image=None, managed=None) -> dict:
+        """managed: this lease is run by a program for its agent; the text says how to give it back (_managed).
+        ports: TCP ports jobs on this lease may expose (`expose`). Needed up front on backends that open them
         when the machine is created (Modal, Daytona); elsewhere optional (if given, jobs may expose only these).
         image: a named image (a backend's `images`) the lease's machine, or local jobs, run in."""
         ports = self._ports_arg(ports, "ports")
@@ -845,6 +846,8 @@ class Coordinator:
         if denial:
             return denial
         lid = self._insert_lease(p, gpus, d, purpose, want=want, ports=ports)
+        if managed:
+            self.store.update_lease(lid, managed=str(managed)[:300])
         self.schedule()
         v = self.lease_view(self.store.lease(lid))
         if d.notes or usd_notes:
@@ -1028,8 +1031,19 @@ class Coordinator:
         v["extended"] = True
         return v
 
-    def release(self, p: Principal, lid) -> dict:
+    @staticmethod
+    def _managed(l: dict | None, managed: bool, what: str):
+        """refuse to end a managed lease (or its job) for a caller who does not say that it manages it"""
+        if l and l.get("managed") and not managed and l["state"] in ("queued", "granted"):
+            raise ApiError(409, f"{what} was not stopped: other work depends on it. {l['managed']}")
+
+    def release(self, p: Principal, lid, managed: bool = False, bad: str = "") -> dict:
+        """bad: why the caller's program cannot run on this lease's machine: a rented one is then given back at once
+        and its computer not rented again for a while, instead of being kept warm for the caller's next lease"""
         l = self.own_lease(p, lid)
+        self._managed(l, managed, f"L{l['id']}")
+        if bad and l["state"] == "granted" and hasattr(self.runner, "machine_bad"):
+            self.runner.machine_bad(l, bad[:300])
         if l["state"] in ("queued", "granted"):
             self.end_lease(l, "released", "released by agent")
             self.schedule()
@@ -1208,6 +1222,10 @@ class Coordinator:
             self.store.update_lease(l["id"], usd_per_hour=rate, usd_rate_src=src)
             if rate is not None and l.get("usd_per_hour") is not None and abs(rate - l["usd_per_hour"]) > 1e-9:
                 log.info("L%d: $%.4f/h (%s)", l["id"], rate, src)
+        once = self.runner.lease_once(l) if hasattr(self.runner, "lease_once") else None
+        if once and once != l.get("usd_once"):
+            self.store.update_lease(l["id"], usd_once=once)
+            log.info("L%d: $%.3f once (its machine's download)", l["id"], once)
 
     def _enforce_usd(self, now: float):
         """USD caps on running leases. When what the paid leases of a cap's scope will cost by their expiry would go
@@ -2246,8 +2264,10 @@ class Coordinator:
                                 f"consecutive). Yours, newest first: {recent or 'none yet'}; `last` means your newest")
         return j
 
-    async def stop_job(self, p: Principal, jid) -> dict:
+    async def stop_job(self, p: Principal, jid, managed: bool = False) -> dict:
         j = self.own_job(p, jid)
+        if j["state"] in ("queued", "starting", "running"):
+            self._managed(self.store.lease(j["lease_id"]), managed, f"J{j['id']}")
         if j["state"] == "queued":
             l = self.store.lease(j["lease_id"])
             if l and l["state"] in ("queued", "granted"):
@@ -2314,10 +2334,14 @@ class Coordinator:
             v["ports"] = json.loads(l["ports"])
         if l.get("image"):
             v["image"] = l["image"]
+        if l.get("managed"):
+            v["managed"] = l["managed"]
         if l.get("usd_per_hour") is not None and (l["usd_per_hour"] > 0 or self._usd_budgets(l["user"], l["agent"])):
             v["usd_per_hour"] = round(l["usd_per_hour"], 4)   # all its GPUs; cost_usd: accrued while held
             v["usd_rate_source"] = l.get("usd_rate_src")
             v["cost_usd"] = round(spend.cost(l, -math.inf, now, now), 4)
+            if l.get("usd_once"):
+                v["once_usd"] = round(l["usd_once"], 4)       # (part of cost_usd)
         if l.get("want_backends") or l.get("want_gpu_type"):
             v["asked_for"] = {k: x for k, x in (("backend", json.loads(l["want_backends"]) if l.get("want_backends")
                                                  else None), ("gpu_type", l.get("want_gpu_type"))) if x}

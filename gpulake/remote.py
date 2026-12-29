@@ -167,9 +167,20 @@ def _types(cfg: dict, o: dict | None) -> list[str]:
     return [str(t) for t in (o or {}).get("gpu_type") or _as_list(cfg["gpu_type"])]
 
 
-def _rented(prov, mid, gpu_type: str):
-    """remember what a machine was rented as, until PodBackend takes it"""
+def _rented(prov, mid, gpu_type: str, host=None):
+    """remember what a machine was rented as (and on which of the provider's hosts), until PodBackend takes it"""
     prov.__dict__.setdefault("rented", {})[str(mid)] = str(gpu_type)
+    if host:
+        prov.__dict__.setdefault("hosts", {})[str(mid)] = str(host)
+
+
+def _min_cuda(c: dict, o: dict | None):
+    """the CUDA version a host's driver must support: the higher of the backend's and the image's"""
+    return max((x for x in (c.get("min_cuda"), (o or {}).get("min_cuda")) if x), key=float, default=None)
+
+
+# what sshd answers when it runs but does not know our key
+LOGIN_REFUSED = "Permission denied"
 
 
 class _Http:
@@ -252,8 +263,9 @@ class RunPod(_Http):
     def _body(self, name, gpu_type, gpus, image, pubkey, o) -> dict:
         c = self.cfg
         gpu = {"id": gpu_type, "count": gpus}
-        if c.get("min_cuda"):   # the host's CUDA version (driver), compared numerically by RunPod
-            gpu["minCudaVersion"] = str(c["min_cuda"])
+        cuda = _min_cuda(c, o)
+        if cuda:                # the host's CUDA version (driver), compared numerically by RunPod
+            gpu["minCudaVersion"] = str(cuda)
         # host RAM (a named image may need more: weights streamed from pinned host memory)
         ram = market.ram_need(o.get("min_ram_gb") or c.get("min_ram_gb"), market.card(gpu_type)[0])
         if ram:
@@ -348,7 +360,7 @@ class RunPod(_Http):
                     if not _rp_no_capacity(str(e)):
                         raise
                     err = e
-        filt = [f"{k} {v}" for k, v in (("host CUDA >=", c.get("min_cuda")),
+        filt = [f"{k} {v}" for k, v in (("host CUDA >=", _min_cuda(c, o)),
                                         ("host RAM GB >=", o.get("min_ram_gb") or c.get("min_ram_gb"))) if v]
         if over and err is None:
             raise NoCapacity(f"RunPod: no {gpus}x {' / '.join(types)} within "
@@ -478,6 +490,9 @@ class Vast(_Http):
             for k in ("disk_gb", "min_ram_gb", "min_vram_gb", "download_gb"):
                 if opts.get(k):
                     c[k] = opts[k]
+            if _min_cuda(c, opts):
+                c["min_cuda"] = _min_cuda(c, opts)
+            c["avoid_hosts"] = opts.get("avoid_hosts") or ()
         c["gpu_type"] = _types(self.cfg, opts)
         return c
 
@@ -506,6 +521,7 @@ class Vast(_Http):
         # the cheapest offers are often unreliable hosts or slow links (the image is pulled at start)
         return [o for o in (d or {}).get("offers") or []
                 if (o.get("reliability2") or o.get("reliability") or 0) >= rel and (o.get("inet_down") or 0) >= down
+                and str(o.get("machine_id")) not in (c.get("avoid_hosts") or ())
                 and not _excluded_country(o, c) and (not isinstance(ram, dict) or float(o.get("cpu_ram") or 0) >=
                                                      market.ram_need(ram, (o.get("gpu_ram") or 0) / 1024) * 1000)]
 
@@ -593,9 +609,9 @@ class Vast(_Http):
         if not (r or {}).get("success"):
             return r
         mid = str(r["new_contract"])
-        _rented(self, mid, str(o.get("gpu_name") or ""))
+        _rented(self, mid, str(o.get("gpu_name") or ""), o.get("machine_id"))
         try:
-            await self.req("POST", f"{self.API}/instances/{mid}/ssh/", {"ssh_key": pubkey})
+            await self.add_key(mid, pubkey)
         except Exception:   # it bills already, and the caller will never learn its id: give it back
             try:
                 await self.terminate(mid)
@@ -604,6 +620,10 @@ class Vast(_Http):
                             "does it", mid, str(e)[:200])
             raise
         return mid, float(o.get("dph_total") or 0), _download_cost(o, c)
+
+    async def add_key(self, mid, pubkey):
+        """let us log in to this machine (asked again when a machine refuses our key: the first one can get lost)"""
+        await self.req("POST", f"{self.API}/instances/{mid}/ssh/", {"ssh_key": pubkey})
 
     async def status(self, mid):
         code, d = await self.req("GET", f"{self.API}/instances/{mid}/?owner=me")
@@ -1682,6 +1702,8 @@ class Machine:
     ports: list = field(default_factory=list)    # ports opened when it was created (providers that declare_ports)
     image_name: str = ""          # the named image (backend `images`) it runs; "": the backend's default image
     gpu_type: str = ""            # the GPU type it was rented as (the provider's name for it)
+    once_lease: int | None = None # the lease it was created for: that one is charged cost_once
+    host: str = ""                # the provider's own id of the computer it runs on (Vast.ai machine_id), if known
 
 
 @dataclass
@@ -1818,6 +1840,14 @@ class PodBackend:
         self.out: dict[str, tuple[float, int, str]] = {}
         self.capacity_retry = parse_duration(cfg.get("capacity_retry", "1m"))
         self.on_market = None             # coordinator callback: what is on offer was read again
+        # computers that did not work (refused our login, an old driver, too little memory, a server that would not
+        # start there): not rented again for avoid_for. The cheapest offer stays the cheapest: without this the same
+        # broken computer came back three times in a row (2026-12-29)
+        self.avoid: dict[str, tuple[float, str]] = {}      # host -> (until, why)
+        self.avoid_for = parse_duration(cfg.get("avoid_for", "12h"))
+        self.troubles: list[dict] = []    # the last machines that failed, for the agents they were rented for
+        self.login_timeout = parse_duration(cfg.get("login_timeout", "4m"))   # a login still refused after this: give up
+        self.login_retry_key = parse_duration(cfg.get("login_retry_key", "1m"))
         self._load()
 
     # ------------------------------------------------------------------ GPU types and the market
@@ -1827,8 +1857,45 @@ class PodBackend:
 
     def _opts(self, image: str) -> dict:
         spec = self.images.get(image) if image else None
-        return {k: spec[k] for k in ("docker_args", "env", "disk_gb", "min_ram_gb", "min_vram_gb", "download_gb")
-                if spec and spec.get(k)}
+        o = {k: spec[k] for k in ("docker_args", "env", "disk_gb", "min_ram_gb", "min_vram_gb", "min_cuda", "download_gb")
+             if spec and spec.get(k)}
+        bad = sorted(h for h, (until, _) in self.avoid.items() if until > time.time())
+        return dict(o, avoid_hosts=bad) if bad else o
+
+    def avoid_host(self, m: Machine, why: str) -> bool:
+        """this computer is not rented again for a while -> True when the provider tells computers apart (else the
+        next one may be the same: the caller backs off instead)"""
+        if not m.host:
+            return False
+        now = time.time()
+        self.avoid = {h: v for h, v in self.avoid.items() if v[0] > now}
+        self.avoid[m.host] = (now + self.avoid_for, why[:200])
+        self.market.clear()               # (what is on offer includes it)
+        log.warning("%s: computer %s (machine %s) is not rented again for %.0f h: %s", self.name, m.host, m.id,
+                    self.avoid_for / 3600, why[:200])
+        return True
+
+    def trouble(self, m: Machine, lease: int | None, why: str):
+        """a machine failed: kept for the agent it was rented for (GET /v1/status `machine_errors`), which otherwise only
+        sees that its lease takes long"""
+        now = time.time()
+        rented = not m.id.startswith("pending-")
+        self.troubles = self.troubles[-49:] + [{
+            "t": round(now, 1), "owner": m.owner, "lease_id": f"L{lease}" if lease else None, "backend": self.name,
+            "machine": m.id if rented else None, "gpu_type": m.gpu_type or None, "error": why[-1500:],
+            "minutes": round((now - m.created) / 60, 1) if rented and m.created else 0,
+            "avoided": m.host in self.avoid if m.host else False}]
+
+    def machine_bad(self, l: dict, why: str) -> bool:
+        """the lease's holder says that its program cannot run on this machine: it is given back when the lease ends
+        (never kept warm for the next lease) and its computer avoided"""
+        for m in self.machines.values():
+            if m.lease == l["id"] and m.state in ("ready", "booting") and not self.owned:
+                m.state, m.error = "failed", why
+                self.avoid_host(m, why)
+                self._save()
+                return True
+        return False
 
     async def look(self, image: str = "", gpus: int = 1, max_age: float | None = None) -> list[dict] | None:
         """What the provider offers now for each configured GPU type, for a machine of `gpus` GPUs with this image
@@ -1932,6 +1999,8 @@ class PodBackend:
         self.machines = {m["id"]: Machine(**m) for m in d.get("machines", [])}
         self.jobs = {int(j["id"]): RJob(**j) for j in d.get("jobs", [])}
         self.envs = d.get("envs", {})
+        self.troubles = [x for x in d.get("troubles") or [] if isinstance(x, dict)][-50:]
+        self.avoid = {h: (float(v[0]), str(v[1])) for h, v in (d.get("avoid") or {}).items()}
         self.rate_seen = float(d.get("rate_seen", 0.0) or 0.0)
 
     def _save(self):
@@ -1941,7 +2010,7 @@ class PodBackend:
                        "jobs": [asdict(j) for j in self.jobs.values()], "zombies": sorted(self.zombies),
                        "gone": self.gone,
                        "failures": self.failures, "failed_at": self._failed_at, "last_error": self.last_error,
-                       "envs": self.envs, "rate_seen": self.rate_seen},
+                       "envs": self.envs, "rate_seen": self.rate_seen, "avoid": self.avoid, "troubles": self.troubles},
                       f, indent=1)
         os.replace(tmp, self.state_path)
 
@@ -2004,6 +2073,13 @@ class PodBackend:
         if m is not None and not m.id.startswith("pending-") and m.state != "failed":
             return m.cost_per_hr * n / max(len(m.slots), 1), "machine"
         return self.rate_estimate(n, l.get("want_gpu_type"), l.get("image") or "")
+
+    def lease_once(self, l: dict) -> float | None:
+        """the one-time charge of the machine that was rented for this lease (None: no such machine, or not yet)"""
+        if self.usd_per_gpu_hour is not None:
+            return None
+        m = next((m for m in self.machines.values() if m.once_lease == l["id"]), None)
+        return m.cost_once if m is not None else None
 
     def spend(self, now=None) -> float:
         now = now or time.time()
@@ -2152,12 +2228,18 @@ class PodBackend:
     def cooldown(self) -> float:
         """How long the backend sits out after its latest failure: fail_cooldown, doubling with each consecutive
         failure, up to max_fail_cooldown. After it, one new machine is tried (and a success resets the count)."""
+        if self._last_kind == "host":
+            return 0
         base = self.lost_cooldown if self._last_kind == "lost" else self.fail_cooldown
         return min(base * 2 ** max(self.failures - 1, 0), self.max_fail_cooldown) if self.failures else 0
 
-    def record_failure(self, why: str, kind: str = "start"):
+    HOST_FAILS = 3
+
+    def record_failure(self, why: str, kind: str = "start", host: bool = False):
+        """host: one computer was bad and is avoided now, so the next one is another: no waiting before it, until
+        HOST_FAILS in a row"""
         self.failures += 1
-        self._last_kind = kind
+        self._last_kind = "host" if host and self.failures < self.HOST_FAILS else kind
         self._failed_at, self.last_error = time.time(), why
         log.warning("%s: failure %d in a row (%s); no new machines for %.0f min", self.name, self.failures,
                     why[:200], self.cooldown() / 60)
@@ -2198,6 +2280,7 @@ class PodBackend:
             return
         lease = m.lease
         m.state, m.error = "failed", why
+        self.trouble(m, lease, f"lost while it was running: {why}")
         self.record_failure(f"machine {m.id} lost: {why}", kind="lost")
         self._terminate(m, f"lost: {why}")
         if lease is not None and self.on_lost:
@@ -2319,9 +2402,11 @@ class PodBackend:
             self._ready[mid] = self._ready.pop(m.id, None)
             m.id, m.cost_per_hr, m.created = mid, cost, time.time()
             m.gpu_type = getattr(self.provider, "rented", {}).pop(mid, "") or (live[0] if len(live) == 1 else "")
+            m.host = getattr(self.provider, "hosts", {}).pop(mid, "")
             for t in ([m.gpu_type] if m.gpu_type else live):
                 self.out.pop(t, None)
             m.cost_once = float(once[0]) if once else 0.0
+            m.once_lease = l["id"]
             if cost and self.usd_per_gpu_hour is None:
                 self.rate_seen = cost / max(len(m.slots), 1)
             self.machines[mid] = m
@@ -2345,7 +2430,9 @@ class PodBackend:
                 m.error = NO_CAPACITY + m.error
                 self.record_out(e.types, str(e))
             elif not isinstance(e, asyncio.CancelledError) and "lease ended before" not in m.error:
-                self.record_failure(m.error)
+                ours = "cannot be read here" in m.error       # (a file missing on this side is not the computer's fault)
+                self.record_failure(m.error, host=not ours and self.avoid_host(m, m.error))
+                self.trouble(m, l["id"], m.error)
             log.warning("%s: machine for L%d failed: %s", self.name, l["id"], m.error)
             if not m.id.startswith("pending-") and m.id in self.machines:
                 self._terminate(m, "failed to start")
@@ -2354,7 +2441,7 @@ class PodBackend:
 
     async def _wait_running(self, m: Machine) -> Transport:
         deadline = time.monotonic() + self.boot_timeout
-        detail = ""
+        detail, refused, keyed = "", None, 0.0
         while time.monotonic() < deadline:
             try:
                 s = await self.provider.status(m.id)
@@ -2369,11 +2456,48 @@ class PodBackend:
                 if rc == 0:
                     return s["transport"]
                 detail = err.strip()[-200:]
+                if LOGIN_REFUSED in err:
+                    # it is up and does not know our key: the key is sent again, and a computer that still refuses it
+                    # is given up in minutes (it cost 15 min at full price, 2026-12-28), not at the boot timeout
+                    now = time.monotonic()
+                    refused = refused or now
+                    if now - refused >= self.login_timeout:
+                        raise RunnerError(f"{self.name} machine {m.id} refused our login for "
+                                          f"{(now - refused) / 60:.0f} min ({detail})")
+                    if now - max(refused, keyed) >= self.login_retry_key and hasattr(self.provider, "add_key"):
+                        keyed = now
+                        try:
+                            await self.provider.add_key(m.id, self.pubkey)
+                            log.info("%s: machine %s refuses our key: sent it again", self.name, m.id)
+                        except RunnerError as e:
+                            log.info("%s: machine %s: sending the key again: %s", self.name, m.id, str(e)[:200])
+                else:
+                    refused = None
             else:
                 detail = s["detail"]
-            await asyncio.sleep(15)   # providers rate-limit their APIs (RunPod: per minute and per hour)
+            await asyncio.sleep(self.boot_poll)   # providers rate-limit their APIs (RunPod: per minute and per hour)
         raise RunnerError(f"{self.name} machine {m.id} not reachable after {self.boot_timeout / 60:.0f} min "
                           f"({detail})")
+
+    boot_poll = 15.0
+
+    async def _ram_check(self, m: Machine, t: Transport):
+        """the memory this machine may really use (its container's limit, not only the computer's) against what the
+        image needs: a server that streams weights from host memory is killed (exit 137) after its whole download"""
+        spec = (self.images.get(m.image_name) if m.image_name else None) or {}
+        if self.owned or not (spec.get("min_ram_gb") or self.cfg.get("min_ram_gb")):
+            return
+        vram = next((g["mem_total"] / 1024 for g in (self.gpu_static.get(s) for s in m.slots) if g), None) \
+            or market.card(m.gpu_type)[0]
+        need = market.ram_need(spec.get("min_ram_gb") or self.cfg.get("min_ram_gb"), vram)
+        rc, out, _ = await t.run("awk '/^MemTotal/{printf \"ram %.0f\\n\", $2 * 1024}' /proc/meminfo; for f in "
+                                 "/sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do "
+                                 "[ -r $f ] && echo ram $(cat $f); done; true", timeout=30)
+        have = [float(x.split()[1]) / 1e9 for x in out.splitlines()
+                if x.startswith("ram ") and x.split()[-1].isdigit()]
+        if rc == 0 and have and need and min(have) < need * 0.9:      # (hosts show a little under the nominal size)
+            raise RunnerError(f"machine {m.id}: it may use {min(have):.0f} GB of memory, this image needs {need:.0f} GB "
+                              f"with this card")
 
     async def _setup(self, m: Machine, t: Transport):
         rc, out, err = await t.run(f"mkdir -p {WORK} && chmod 700 {WORK} && (nvidia-smi --query-gpu=name,"
@@ -2393,6 +2517,7 @@ class PodBackend:
                                  "true", timeout=60)
         if rc == 0:
             self.tools[m.image] = sorted(set(out.split()))
+        await self._ram_check(m, t)
         await self._cuda_check(m, t)
         await self._speed_check(m, t)
         if self.cfg.get("setup"):   # once per machine, e.g. tools the image lacks
@@ -2449,7 +2574,8 @@ class PodBackend:
                                  "d = ctypes.c_int(0); x = ctypes.c_void_p(); "
                                  "k = (c.cuDeviceGet(ctypes.byref(d), 0) or c.cuDevicePrimaryCtxRetain(ctypes.byref(x), d)) "
                                  "if r == 0 and g == 0 and n.value else -1; "
-                                 "print(\"cuInit\", r, g, n.value, k)'", timeout=90)
+                                 "v = ctypes.c_int(0); c.cuDriverGetVersion(ctypes.byref(v)); "
+                                 "print(\"cuInit\", r, g, n.value, k, v.value)'", timeout=90)
         p = out.split()
         if rc == 0 and len(p) >= 4 and p[0] == "cuInit" and (p[1] != "0" or p[2] != "0" or p[3] == "0"):
             raise RunnerError(f"machine {m.id}: CUDA does not work there (cuInit {p[1]}, devices {p[3]}) although "
@@ -2457,6 +2583,12 @@ class PodBackend:
         if rc == 0 and len(p) >= 5 and p[0] == "cuInit" and p[4] != "0":
             raise RunnerError(f"machine {m.id}: CUDA cannot create a context there (cuDevicePrimaryCtxRetain {p[4]}) "
                               f"although cuInit works: a bad host")
+        want = _min_cuda(self.cfg, self.images.get(m.image_name) if m.image_name else None)
+        if rc == 0 and want and len(p) >= 6 and p[0] == "cuInit" and p[5].isdigit() and int(p[5]):
+            v = int(p[5])                          # 12020 = CUDA 12.2
+            if (v // 1000, v % 1000 // 10) < tuple(int(x) for x in f"{float(want):.1f}".split(".")):
+                raise RunnerError(f"machine {m.id}: its NVIDIA driver is too old (CUDA {v // 1000}.{v % 1000 // 10}, "
+                                  f"this image needs {float(want):.1f}): a bad host")
 
     SPEED_PROBE = ("import time, torch; a = torch.randn(4096, 4096, device='cuda', dtype=torch.bfloat16); "
                    "b = a @ a; torch.cuda.synchronize(); n = 0; t = time.perf_counter()\n"

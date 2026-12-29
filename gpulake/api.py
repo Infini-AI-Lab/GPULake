@@ -88,7 +88,7 @@ async def post_lease(request):
     c, p, b = request.app[COORD], await principal(request), await _body(request)
     await c.look(p, int(b["gpus"]), b.get("backend"), b.get("gpu_type"), b.get("image"))
     v = c.request(p, int(b["gpus"]), as_hours(b["hours"]), str(b.get("purpose", "")), backend=b.get("backend"),
-                  gpu_type=b.get("gpu_type"), ports=b.get("ports"), image=b.get("image"))
+                  gpu_type=b.get("gpu_type"), ports=b.get("ports"), image=b.get("image"), managed=b.get("managed"))
     if v["state"] == "queued" and b.get("wait_s"):
         notes = v.get("notes")
 
@@ -118,12 +118,16 @@ async def extend_lease(request):
 
 async def release_lease(request):
     c, p = request.app[COORD], await principal(request)
-    return _json(c.annotate(p, c.release(p, request.match_info["lid"])))
+    return _json(c.annotate(p, c.release(p, request.match_info["lid"], managed=request.query.get("managed") == "1",
+                                         bad=request.query.get("bad", ""))))
 
 
 async def get_status(request):
     c, p = request.app[COORD], await principal(request)
-    return _json(c.annotate(p, c.status(p)))
+    d = c.status(p)
+    if hasattr(c.runner, "machine_errors"):      # rented machines that failed for this agent, with what went wrong
+        d["machine_errors"] = c.runner.machine_errors(f"{p.user}/{p.agent}")
+    return _json(c.annotate(p, d))
 
 
 async def get_gpus(request):
@@ -195,7 +199,7 @@ async def get_job(request):
 
 async def stop_job(request):
     c, p = request.app[COORD], await principal(request)
-    return _json(c.annotate(p, await c.stop_job(p, request.match_info["jid"])))
+    return _json(c.annotate(p, await c.stop_job(p, request.match_info["jid"], managed=request.query.get("managed") == "1")))
 
 
 async def post_files(request):

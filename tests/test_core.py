@@ -948,3 +948,17 @@ async def test_a_slow_container_start_does_not_eat_the_lease():
     runner.finish(jid, 0)
     l = c.store.lease(lid)
     assert l["ended"] - l["granted"] == pytest.approx(120)     # charged only while the job ran
+
+
+async def test_a_managed_lease_is_ended_only_by_its_program():
+    """a film's model server: an agent of the film (the same token) tidied it away with `gpurun release --all`"""
+    c, *_ = make()
+    p = P()
+    v = c.request(p, 1, 0.5, "model server", managed="Give it back with X.")
+    assert v["managed"] == "Give it back with X."
+    with pytest.raises(ApiError) as e:
+        c.release(p, v["lease_id"])
+    assert e.value.status == 409 and "Give it back with X." in e.value.msg
+    assert c.release(p, v["lease_id"], managed=True)["state"] == "released"
+    v = c.request(p, 1, 0.5, "a job")
+    assert "managed" not in v and c.release(p, v["lease_id"])["state"] == "released"

@@ -5,7 +5,8 @@ A lease has a rate, usd_per_hour (for all its GPUs): its backend's `usd_per_gpu_
 costs (the provider's price, apportioned per GPU when the machine holds more GPUs than the lease), estimated until the
 machine exists. A lease accrues cost while it is held: rate x (granted -> ended, or now), the same time the GPU-hour
 budgets charge (a rented machine's boot is not charged to the lease; the backend's spend_limit_usd counts every
-machine's whole life, warm periods included).
+machine's whole life, warm periods included). usd_once: the one-time charge of the machine rented for the lease (a
+Vast.ai host's price for the download of the image and the weights), counted when the lease was granted.
 
   spent     = cost accrued inside the cap's window (a token's cap: since the cap was set)
   committed = what open leases may still cost: rate x time left (granted), rate x hours (queued)
@@ -31,7 +32,8 @@ def cost(l: dict, start: float, end: float, now: float) -> float:
         return 0.0
     e = min(l["ended"] if l.get("ended") is not None else now, now)
     ov = min(e, end) - max(l["granted"], start)
-    return r * ov / 3600 if ov > 0 else 0.0
+    once = float(l.get("usd_once") or 0.0) if start <= l["granted"] <= end else 0.0
+    return (r * ov / 3600 if ov > 0 else 0.0) + once
 
 
 def window_start(b, now: float) -> float:

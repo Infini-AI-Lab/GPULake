@@ -81,6 +81,11 @@ class Backends:
         r = self._by_gpu(l["gpu_uuids"][0]) if l.get("gpu_uuids") else None
         return r.lease_rate(l) if r is not None else None
 
+    def lease_once(self, l: dict) -> float | None:
+        """The one-time charge of the machine rented for this lease, once it exists (RemoteBackend.lease_once)."""
+        r = self._by_gpu(l["gpu_uuids"][0]) if l.get("gpu_uuids") else None
+        return r.lease_once(l) if r is not None else None
+
     def host_of(self, backend: str) -> str | None:
         """The SSH target of an owned server's backend (provider ssh); None for rented ones."""
         r = next((r for r in self.remotes if r.name == backend), None)
@@ -220,6 +225,14 @@ class Backends:
 
     def abort_start(self, job_id, reason, move=False) -> bool:
         return any(r.abort_start(job_id, reason, move) for r in self.remotes)
+
+    def machine_bad(self, l: dict, why: str) -> bool:
+        return any(r.machine_bad(l, why) for r in self.remotes)
+
+    def machine_errors(self, owner: str) -> list[dict]:
+        """the machines that failed for this agent ("user/agent"), oldest first; never another agent's"""
+        return sorted(({k: v for k, v in x.items() if k != "owner"} for r in self.remotes
+                       for x in getattr(r, "troubles", ()) if x.get("owner") == owner), key=lambda x: x["t"])[-20:]
 
     def ready_for(self, l, uuid) -> bool:
         """Could a job start on this GPU without waiting for a machine to boot?"""

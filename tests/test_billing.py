@@ -268,3 +268,19 @@ def test_gpuctl_billing(monkeypatch, tmp_path, capsys):
     gpuctl.main(["billing", "--sweep", "--idle-now"])
     assert sent[-1] == ("POST", "/admin/billing/sweep", {"idle_now": True, "owners": []})
     assert "terminated vast/leak (orphan)" in capsys.readouterr().out
+
+
+async def test_the_download_charge_goes_to_the_lease_the_machine_was_rented_for(tmp_path):
+    class Vast(Cloud):
+        async def create(self, *a, **kw):
+            return *(await super().create(*a, **kw)), 0.156
+    b = backend(tmp_path, Vast())
+    first = lease(1, ["vast:0"])
+    assert b.lease_once(first) is None
+    b.lease_granted(first)
+    await settle(b)
+    assert b.lease_once(first) == 0.156
+    b.lease_ended(first)
+    b.lease_granted(lease(2, ["vast:0"]))              # the warm machine, reused: nothing is downloaded again
+    await settle(b)
+    assert b.lease_once(lease(2, ["vast:0"])) is None and b.lease_once(first) == 0.156

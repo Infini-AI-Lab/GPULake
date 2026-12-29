@@ -7,7 +7,7 @@ import pytest
 from test_core import P
 from test_film import ImageProvider, boot, mixed
 
-from gpulake import market, remote
+from gpulake import market, remote, spend
 from gpulake.runner import MachineUnavailable, RunnerError
 
 T3 = ["RTX 5090", "RTX 4090", "L40S"]
@@ -228,3 +228,104 @@ async def test_vast_machines_do_not_start_tmux_at_login():
         await v.create("n", 1, "img:1", "ssh-ed25519 K")
         assert v.body["onstart"].startswith('touch "$HOME/.no_auto_tmux" /root/.no_auto_tmux')
         assert ("sshd" in v.body["onstart"]) == bool(cfg)
+
+
+# ---- a machine's one-time charge (Vast.ai: the download) belongs to the lease it was rented for, once
+def test_a_download_charge_counts_once_when_the_lease_is_granted():
+    l = {"usd_per_hour": 1.0, "usd_once": 0.15, "granted": 1000.0, "ended": 4600.0, "hours": 2, "state": "released"}
+    assert spend.cost(l, 0, 10000, 10000) == pytest.approx(1.15)
+    assert spend.cost(l, 2800, 10000, 10000) == pytest.approx(0.5)      # a window that began later: not again
+    assert spend.cost(dict(l, usd_once=None), 0, 10000, 10000) == pytest.approx(1.0)
+
+
+# ---- computers that do not work are left early and not rented again (the film of 2026-12-28)
+def test_ram_need_of_large_cards():
+    need = {32: 96, 200: 64}
+    assert [market.ram_need(need, v) for v in (24, 32, 48, 80)] == [96, 96, 64, 64]
+
+
+async def test_vast_does_not_rent_an_avoided_computer():
+    o = [off(1, "RTX 4090", 0.30, machine_id=11), off(2, "RTX 4090", 0.40, machine_id=22)]
+    v = vast(["RTX 4090"], o)
+    await v.create("n", 1, "img:1", "k", opts={"avoid_hosts": ["11"], "min_cuda": 13.0})
+    assert v.asked == [2] and v.hosts == {"5": "22"} and v.q["cuda_max_good"] == {"gte": 13.0}
+
+
+def pod(tmp_path, monkeypatch, image=None):
+    b = remote.PodBackend.__new__(remote.PodBackend)
+    b.cfg, b.owned, b.name = {"provider": "vast"}, False, "vast"
+    b.images = {"h3": image or {}}
+    b.avoid, b.avoid_for, b.market, b.gpu_static, b.machines = {}, 3600, {}, {}, {}
+    b.boot_timeout, b.login_timeout, b.login_retry_key, b.boot_poll = 60, .05, .02, .01
+    b.pubkey, b._transport = "K", {}
+    b._save = lambda: None
+    return b
+
+
+class Says(remote.Transport):
+    def __init__(self, rc, out="", err=""):
+        self.r = rc, out, err
+
+    async def run(self, cmd, **kw):
+        return self.r
+
+
+async def test_a_refused_login_is_given_up_in_minutes_after_the_key_was_sent_again(tmp_path, monkeypatch):
+    b = pod(tmp_path, monkeypatch)
+    sent = []
+
+    class P:
+        async def status(self, mid):
+            return {"state": "running", "detail": "", "transport": Says(255, "", "root@h: Permission denied (publickey).")}
+
+        async def add_key(self, mid, key):
+            sent.append(key)
+
+    b.provider = P()
+    m = remote.Machine(id="7", slots=[], owner="u/a", image="i", lease=1)
+    with pytest.raises(RunnerError, match="refused our login"):
+        await b._wait_running(m)
+    assert sent
+
+
+async def test_too_little_memory_or_an_old_driver_is_found_before_the_download(tmp_path, monkeypatch):
+    b = pod(tmp_path, monkeypatch, {"min_ram_gb": {32: 96, 200: 64}, "min_cuda": 13.0})
+    m = remote.Machine(id="7", slots=[], owner="u/a", image="i", lease=1, image_name="h3", gpu_type="RTX 5090")
+    gb = 10**9
+    with pytest.raises(RunnerError, match="may use 48 GB of memory, this image needs 96"):
+        await b._ram_check(m, Says(0, f"ram {256 * gb}\nram {48 * gb}\n"))       # the container's own limit counts
+    await b._ram_check(m, Says(0, f"ram {128 * gb}\nram max\n"))
+    with pytest.raises(RunnerError, match=r"too old \(CUDA 12.2, this image needs 13.0"):
+        await b._cuda_check(m, Says(0, "cuInit 0 0 1 0 12020\n"))
+    await b._cuda_check(m, Says(0, "cuInit 0 0 1 0 13000\n"))
+
+
+def test_a_machine_its_user_calls_bad_is_not_kept_and_its_computer_avoided(tmp_path, monkeypatch):
+    b = pod(tmp_path, monkeypatch)
+    b.machines["7"] = m = remote.Machine(id="7", slots=[], owner="u/a", image="i", lease=3, state="ready", host="11")
+    assert b.machine_bad({"id": 3}, "too slow") and m.state == "failed"
+    assert b._opts("h3")["avoid_hosts"] == ["11"]
+    assert not b.machine_bad({"id": 4}, "x")
+
+
+def test_one_bad_computer_does_not_make_the_next_one_wait(tmp_path, monkeypatch):
+    b = pod(tmp_path, monkeypatch)
+    b.failures, b._last_kind, b.fail_cooldown, b.max_fail_cooldown, b.lost_cooldown = 0, "start", 300, 3600, 60
+    b.record_failure("old driver", host=True)
+    b.record_failure("refused", host=True)
+    assert b.cooldown() == 0
+    b.record_failure("refused", host=True)          # three in a row: something else is wrong
+    assert b.cooldown() > 0
+
+
+def test_an_agent_reads_why_its_machines_failed_and_no_other_agents(tmp_path, monkeypatch):
+    from gpulake.backends import Backends
+    b = pod(tmp_path, monkeypatch)
+    b.troubles = []
+    b.avoid["11"] = (time.time() + 99, "x")
+    b.trouble(remote.Machine(id="7", slots=[], owner="u/a", image="i", lease=1, host="11", gpu_type="RTX 4090"), 1, "refused our login")
+    b.trouble(remote.Machine(id="8", slots=[], owner="u/b", image="i", lease=2), 2, "secret of b")
+    bs = Backends.__new__(Backends)
+    bs.remotes = [b]
+    (e,) = bs.machine_errors("u/a")
+    assert e["error"] == "refused our login" and e["avoided"] and e["lease_id"] == "L1" and "owner" not in e
