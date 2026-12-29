@@ -150,11 +150,14 @@ def parse_images(d, where: str, docker_args_ok: bool = True) -> dict[str, dict]:
         if not isinstance(spec, dict) or not isinstance(spec.get("image"), str) or not spec["image"].strip():
             raise SystemExit(f"{where}: images.{name} needs `image: <docker image reference>`")
         bad = set(spec) - {"image", "docker_args", "env", "disk_gb", "min_ram_gb", "min_vram_gb", "download_gb",
-                            "min_cuda", "secret_files"}
+                            "min_cuda", "secret_files", "more_gpu_types"}
         if bad:
             raise SystemExit(f"{where}: images.{name}: unknown setting(s) {', '.join(sorted(bad))} "
                              f"(image, docker_args, env, disk_gb, min_ram_gb, min_vram_gb, min_cuda, download_gb, "
-                             f"secret_files)")
+                             f"secret_files, more_gpu_types)")
+        more = spec.get("more_gpu_types") or []
+        if not isinstance(more, list) or not all(isinstance(t, str) and t.strip() for t in more):
+            raise SystemExit(f"{where}: images.{name}.more_gpu_types must be a list of GPU names")
         args = spec.get("docker_args") or []
         if not isinstance(args, list) or not all(isinstance(a, (str, int, float)) for a in args):
             raise SystemExit(f"{where}: images.{name}.docker_args must be a list of strings")
@@ -191,6 +194,8 @@ def parse_images(d, where: str, docker_args_ok: bool = True) -> dict[str, dict]:
                      "min_cuda": float(spec["min_cuda"]) if spec.get("min_cuda") else None,
                      "download_gb": float(spec["download_gb"]) if spec.get("download_gb") else None,
                      "secret_files": sf}
+        if more:       # cards rented for this image besides the backend's gpu_type (a small job fits a small card)
+            out[name]["more_gpu_types"] = [t.strip() for t in more]
     return out
 
 

@@ -8,6 +8,7 @@ from test_core import P
 from test_film import ImageProvider, boot, mixed
 
 from gpulake import market, remote, spend
+from gpulake.config import parse_images
 from gpulake.runner import MachineUnavailable, RunnerError
 
 T3 = ["RTX 5090", "RTX 4090", "L40S"]
@@ -329,3 +330,36 @@ def test_an_agent_reads_why_its_machines_failed_and_no_other_agents(tmp_path, mo
     bs.remotes = [b]
     (e,) = bs.machine_errors("u/a")
     assert e["error"] == "refused our login" and e["avoided"] and e["lease_id"] == "L1" and "owner" not in e
+
+
+# ------------------------------------------------------------------ a small job's own cards, and a computer it cannot use
+SMALL = {"image": "example/tools:1", "min_vram_gb": 6, "more_gpu_types": ["RTX 3060", "RTX 4090"]}
+
+
+async def test_an_image_may_also_be_run_on_cards_the_other_images_are_not(tmp_path):
+    prov = Market(RTX_5090=None, RTX_4090=0.4, RTX_3060=0.07)
+    c, b, prov, _ = mixed(tmp_path, prov, over={"pool": {"initial": ["cloud:0"]}}, gpu_type=["RTX 5090", "RTX 4090"],
+                          images=parse_images({"flux": "example/flux:1", "tools": SMALL}, "t"))
+    assert b.types_of("flux") == ["RTX 5090", "RTX 4090"] and b.types_of("tools") == ["RTX 3060", "RTX 5090", "RTX 4090"]
+    assert b._opts("tools")["any_gpu_type"] == b.types_of("tools") and "any_gpu_type" not in b._opts("flux")
+    v = c.request(P("a"), 1, 0.5, "x", gpu_type="RTX 3060", image="flux")
+    assert v["state"] == "denied"                                            # a model server never gets the small card
+    await c.look(P("a"), 1, None, None, "tools")
+    v = c.request(P("a"), 1, 0.5, "x", gpu_type="RTX 3060", image="tools")   # but the small job may ask for it
+    await boot(b)
+    assert next(iter(b.machines.values())).gpu_type == "RTX 3060"
+    c.release(P("a"), v["lease_id"])
+
+
+async def test_vast_takes_the_best_price_among_the_images_own_cards_too():
+    o = [off(1, "RTX 4090", 0.40), off(2, "RTX 3060", 0.07, 12288)]
+    v = vast(["RTX 5090", "RTX 4090"], o)
+    await v.create("n", 1, "img:1", "k", opts={"min_vram_gb": 6})
+    await v.create("n", 1, "img:1", "k", opts={"min_vram_gb": 6, "any_gpu_type": ["RTX 3060", "RTX 5090", "RTX 4090"]})
+    assert v.asked == [1, 2]
+
+
+@pytest.mark.parametrize("bad", ["RTX 3060", [""], [3060]])
+def test_more_gpu_types_is_a_list_of_names(bad):
+    with pytest.raises(SystemExit, match="more_gpu_types"):
+        parse_images({"tools": dict(SMALL, more_gpu_types=bad)}, "t")

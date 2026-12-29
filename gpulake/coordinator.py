@@ -22,6 +22,7 @@ from .remote import NO_CAPACITY
 from .runner import GpuFault, MachineUnavailable, GONE, RunnerError, Sandbox
 
 LOST = "machine lost: "   # (gpulake.remote.LOST) a job error meaning the machine failed, not the job
+UNFIT_EXIT = 97           # a submitted job that exits with this says: this machine's GPU cannot run me (try another machine)
 ENDPOINT_NOTE = ("`endpoints` (also in `gpurun job J`) maps each exposed port to a URL, open while the job runs. "
                  "Make your server listen on 0.0.0.0 (not 127.0.0.1) at that port; the URL answers once it is up, "
                  "so poll it (e.g. its /health).")
@@ -495,14 +496,17 @@ class Coordinator:
                 l.get("image"), bool(l.get("machine_only")))
 
     @staticmethod
-    def _type_ok(g, gpu_type: str | None) -> bool:
+    def _type_ok(g, gpu_type: str | None, image_types: list[str] | None = None) -> bool:
         """gpu_type: a model name or compute capability, or several, comma-separated. A rented slot may become any of
-        its backend's GPU types, whatever machine was behind it last."""
+        its backend's GPU types (image_types: with those of the lease's named image), whatever machine was behind it
+        last."""
         if not gpu_type:
             return True
         if g is None:
             return False
         types = getattr(g, "types", None) or []
+        if types and image_types and market.choose(image_types, gpu_type):
+            return True
         if types:
             return bool(market.choose(types, gpu_type)) or \
                 (len(types) == 1 and any(market.matches(w, g.name, g.compute_cap or "") for w in market.wanted(gpu_type)))
@@ -527,7 +531,10 @@ class Coordinator:
                 return False
         elif sandboxless and not image and self._sandbox_image(b):
             return False
-        return self._type_ok(self.gpus.get(uuid), want_type) if want_type else True
+        if not want_type:
+            return True
+        more = self.runner.types_of(b, image) if image and b != "local" and hasattr(self.runner, "types_of") else None
+        return self._type_ok(self.gpus.get(uuid), want_type, more)
 
     def _rerun_lost(self, j: dict, l: dict, error: str):
         """A submitted job whose machine was lost (not the job's fault) runs again, on other GPUs, from the start."""
@@ -1815,6 +1822,10 @@ class Coordinator:
                 snapshot = False
             self._launching[jid] = l["id"]
             try:
+                j = self.store.job(jid)
+                if l.get("autorun_job") == jid and j and j["attempts"] < self.retry_lost and \
+                        self._group(l["gpu_uuids"][0]) != "local":
+                    env = dict(env or {}, GPULAKE_MAY_MOVE="1")     # exit code 97 (UNFIT_EXIT) still gets another machine
                 name = await self.runner.start(jid, l["id"], l["gpu_uuids"], sb, argv, cwd, env, user,
                                                snapshot=snapshot, **kw)
             finally:
@@ -2222,6 +2233,12 @@ class Coordinator:
                 and j["attempts"] < self.retry_lost:
             self._rerun_lost(j, l0, error)
             return
+        if code == UNFIT_EXIT and l0 and l0.get("autorun_job") == jid and l0["state"] == "granted" and \
+                j["attempts"] < self.retry_lost and hasattr(self.runner, "machine_bad"):
+            why = "the job cannot use this machine's GPU"
+            if self.runner.machine_bad(l0, why):       # a rented one: given back, avoided, and the job runs on another
+                self._rerun_lost(j, l0, LOST + why)
+                return
         self._started_spec.pop(jid, None)
         if error is None and hasattr(self.runner, "exit_note"):
             error = self.runner.exit_note(jid, j["argv"], code)   # e.g. a tool missing on a rented machine

@@ -163,8 +163,9 @@ class NoCapacity(RunnerError):
 
 
 def _types(cfg: dict, o: dict | None) -> list[str]:
-    """the GPU types to try, in order: the lease's choice (opts gpu_type: names of this backend), else the config's"""
-    return [str(t) for t in (o or {}).get("gpu_type") or _as_list(cfg["gpu_type"])]
+    """the GPU types to try, in order: the lease's choice (opts gpu_type: names of this backend), else the config's and
+    the image's own (opts any_gpu_type)"""
+    return [str(t) for t in (o or {}).get("gpu_type") or (o or {}).get("any_gpu_type") or _as_list(cfg["gpu_type"])]
 
 
 def _rented(prov, mid, gpu_type: str, host=None):
@@ -1851,14 +1852,22 @@ class PodBackend:
         self._load()
 
     # ------------------------------------------------------------------ GPU types and the market
-    def types_for(self, want=None) -> list[str]:
+    def types_of(self, image: str | None = "") -> list[str]:
+        """the GPU types rented here for a named image: the backend's and the image's own (more_gpu_types)"""
+        more = (self.images.get(image) or {}).get("more_gpu_types") if image and self.types else None
+        # (the image's own first: a provider that tries one type after the other starts with the small, cheap cards)
+        return [t for t in more or [] if market.norm(t) not in {market.norm(x) for x in self.types}] + self.types
+
+    def types_for(self, want=None, image: str | None = "") -> list[str]:
         """the GPU types a lease asking for `want` may be rented here, in its order of preference"""
-        return market.choose(self.types, want)
+        return market.choose(self.types_of(image), want)
 
     def _opts(self, image: str) -> dict:
         spec = self.images.get(image) if image else None
         o = {k: spec[k] for k in ("docker_args", "env", "disk_gb", "min_ram_gb", "min_vram_gb", "min_cuda", "download_gb")
              if spec and spec.get(k)}
+        if spec and spec.get("more_gpu_types"):
+            o["any_gpu_type"] = self.types_of(image)
         bad = sorted(h for h, (until, _) in self.avoid.items() if until > time.time())
         return dict(o, avoid_hosts=bad) if bad else o
 
@@ -1930,7 +1939,7 @@ class PodBackend:
         if self.owned or not self.types or self.ready_for(l, uuid):
             return True
         now = time.time()
-        live = [t for t in self.types_for(l.get("want_gpu_type")) if self.out.get(t, (0,))[0] <= now]
+        live = [t for t in self.types_for(l.get("want_gpu_type"), l.get("image")) if self.out.get(t, (0,))[0] <= now]
         if not live:
             return False
         if not getattr(self.provider, "offers_exact", False):
@@ -1947,7 +1956,7 @@ class PodBackend:
 
     def sold_out(self, l: dict) -> str:
         """why rentable() is False, in the agent's terms"""
-        types = self.types_for(l.get("want_gpu_type"))
+        types = self.types_for(l.get("want_gpu_type"), l.get("image"))
         got = self.market.get((l.get("image") or "", int(l["gpus"])))
         now = time.time()
         waits = [self.out[t] for t in types if self.out.get(t, (0,))[0] > now]
@@ -2038,12 +2047,12 @@ class PodBackend:
         if self.owned or kind == "docker":
             return float(self.cfg.get("usd_per_hour", 0) or 0), "config"
         if hasattr(self.provider, "price") and self.cfg.get("gpu_type"):
-            p = self.provider.price((self.types_for(gpu_type) or self.types)[0], gpus)
+            p = self.provider.price((self.types_for(gpu_type, image) or self.types)[0], gpus)
             if p:
                 return float(p), "estimate"
         if kind == "daytona" and self.cfg.get("usd_per_hour"):
             return float(self.cfg["usd_per_hour"]) * gpus, "estimate"
-        p = self._market_price(gpus, self.types_for(gpu_type), image, bool(gpu_type))
+        p = self._market_price(gpus, self.types_for(gpu_type, image), image, bool(gpu_type))
         if p:
             return p, "estimate"
         if self.max_price:
@@ -2189,7 +2198,7 @@ class PodBackend:
         if not want or not self.types:
             return True
         if m.gpu_type:
-            return m.gpu_type in self.types_for(want) or any(market.matches(w, m.gpu_type) for w in market.wanted(want))
+            return m.gpu_type in self.types_for(want, m.image_name) or any(market.matches(w, m.gpu_type) for w in market.wanted(want))
         st = self.gpu_static.get(m.slots[0], {}) if m.slots else {}
         return len(self.types) == 1 or any(market.matches(w, st.get("name"), st.get("cc") or "")
                                            for w in market.wanted(want))
@@ -2355,9 +2364,11 @@ class PodBackend:
             if m.ports:
                 kw["ports"] = list(m.ports)
             opts = self._opts(m.image_name)
-            types = self.types_for(l.get("want_gpu_type")) or self.types
+            types = self.types_for(l.get("want_gpu_type"), m.image_name) or self.types
             live = [t for t in types if self.out.get(t, (0,))[0] <= time.time()] or types
-            if live != self.types:   # the lease's choice, without the types that were sold out a moment ago
+            if opts.get("any_gpu_type") and not l.get("want_gpu_type"):
+                opts["any_gpu_type"] = live      # (no choice: the best price of them)
+            elif live != self.types:   # the lease's choice, without the types that were sold out a moment ago
                 opts["gpu_type"] = live
             if opts:
                 kw["opts"] = opts

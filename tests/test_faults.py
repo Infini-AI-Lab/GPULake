@@ -443,3 +443,43 @@ def test_a_timed_out_docker_run_is_reaped_and_retried_under_a_new_name(monkeypat
     assert rms[:2] == ["gct-j7", "gct-j7"]                 # removed at once, and again once Docker created it
     assert name2 == "gct-j7-r2" and "gct-j7-r2" not in rms  # the retry has its own name and is left alone
     assert r.boot_wait(7) >= 0 and r.boot_wait(7) == 0.0    # reported once
+
+
+async def test_a_job_that_cannot_use_its_machines_gpu_runs_on_another_computer(tmp_path):
+    """exit code 97: the job itself says that this machine's GPU cannot run it (Blender without a usable OptiX/CUDA)"""
+    cloud = backend(tmp_path, Flaky())
+    c = coordinator(tmp_path, [cloud])
+    local = FakeRunner(on_exit=c.on_job_exit)
+    local.sandboxes["sb1"] = Sandbox("sb1id", "sb1", "img", "/app", "", [], mounts=["/app"])
+    local.prune_logs = lambda *a, **kw: None
+    c.runner.local = local
+    said, envs = [], []
+
+    async def starts(*a, **k):
+        envs.append(a[6] or {})
+        return "started"                      # (no Docker needed)
+    c.runner.start = starts
+    c.runner.machine_bad = lambda l, why: said.append((l["id"], why)) or True
+    v = await c.submit(Principal("u", "a", "t-a", "sb1"), 1, 0.5, ["blender"], backend="cloud")
+    jid = int(v["job_id"][1:])
+
+    async def settled():
+        for _ in range(500):
+            await asyncio.sleep(0.01)
+            if c.store.job(jid)["state"] not in ("queued", "starting"):
+                break
+        return c.store.job(jid)
+
+    async def ends(code):
+        c.on_job_exit(jid, code, None)
+        return await settled()
+    await settled()
+    first = c.store.job(jid)["lease_id"]
+    j = await ends(97)
+    assert j["state"] == "running" and j["lease_id"] != first and said[0][0] == first
+    assert [e.get("GPULAKE_MAY_MOVE") for e in envs] == ["1", "1"]
+    assert "cannot use this machine" in c.job_view(j)["rerun_because"]
+    assert (await ends(97))["state"] == "running"
+    assert "GPULAKE_MAY_MOVE" not in envs[2]                                 # the last try: it is told to make do
+    j = await ends(97)                                                       # not for ever: after two reruns it is its result
+    assert j["state"] == "exited" and j["exit_code"] == 97 and len(said) == 2

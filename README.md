@@ -623,6 +623,8 @@ How a lease on remote GPUs works:
   the lease stays queued; elsewhere the type is left alone for `capacity_retry` (1 min, doubling to 5) while the others
   stay in use, submitted jobs wait and an interactive lease ends with `no capacity: ...`. An image may set
   `min_vram_gb`, and `min_ram_gb` as a number or by card (`{24: 96}`: cards up to 24 GB need a 96 GB host).
+  `more_gpu_types: [RTX 3060, ...]` lists cards that are rented for this image besides the backend's `gpu_type` (a small
+  job need not wait for, or pay for, the large cards the other images need).
 * **`max_price_per_hour`** (any rented backend): the most one machine may cost per hour. Vast.ai searches only
   offers at or below it; RunPod reads its prices per GPU type and cloud (GraphQL `gpuTypes`: `securePrice`,
   `communityPrice`) and tries only the types and clouds within it; Modal tries only the `gpu_type`s whose list price
@@ -777,7 +779,7 @@ error and rate-limit; terminate calls fail; local GPUs fall off the bus. What th
 | a provider API error (5xx, timeout, connection) while creating a machine | retried at once (twice, 10 s / 30 s apart); "no capacity" is not retried there, other backends are used |
 | a backend's machines keep failing | circuit breaker: it sits out `fail_cooldown` (5 min; `lost_cooldown`, 1 min, when the last failure was a machine lost while running), doubling with each failure in a row up to `max_fail_cooldown` (1 h); then one machine is tried, and a success resets it. `gpurun gpus` (`unavailable`), `waiting_for` and `gpuctl status` (`health`) say so |
 | a machine never comes up (`boot_timeout`), or can't be had | a submitted job goes back to the queue (its place kept); a job run on a lease gets the same lease on other GPUs. A lease does not expire while its job waits for a machine to start |
-| a machine is lost mid-job: gone at the provider, or unreachable for `lost_after` (3 min) | the machine is given back and counted against its backend; a **submitted job is rerun from the start** (other GPUs first, else a new machine on the same backend) (`runner.retry_lost`, default 2; its view shows `attempts` and `rerun_because`); a **lease gets other GPUs under the same id**, and a command run on it meanwhile waits for them |
+| a machine is lost mid-job: gone at the provider, or unreachable for `lost_after` (3 min), or a submitted job on a rented machine exits with 97 ("this machine's GPU cannot run me": that computer is then avoided too; `GPULAKE_MAY_MOVE=1` in the job's environment says that another machine will be tried) | the machine is given back and counted against its backend; a **submitted job is rerun from the start** (other GPUs first, else a new machine on the same backend) (`runner.retry_lost`, default 2; its view shows `attempts` and `rerun_because`); a **lease gets other GPUs under the same id**, and a command run on it meanwhile waits for them |
 | a machine vanishes while idle or between jobs | health checks (`health_every`, 60 s) notice; same as above |
 | a submitted job waits for a slow boot while another GPU is free | it moves there (see GPU backends) |
 | terminate fails | retried, then every minute (also after a restart; the state file keeps the list) until the provider confirms; `health.unterminated_machines` lists them |

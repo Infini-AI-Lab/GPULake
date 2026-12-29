@@ -72,6 +72,11 @@ class Backends:
         r = next((r for r in self.remotes if r.name == backend), None)
         return dict(r.images) if r is not None else {}
 
+    def types_of(self, backend: str, image: str) -> list[str]:
+        """the GPU types a remote backend rents for a named image"""
+        r = next((r for r in self.remotes if r.name == backend), None)
+        return r.types_of(image) if r is not None else []
+
     def rate_estimate(self, backend: str, gpus: int, gpu_type=None, image=None) -> tuple[float | None, str]:
         r = next((r for r in self.remotes if r.name == backend), None)
         return r.rate_estimate(gpus, gpu_type, image or "") if r is not None else (None, "unknown backend")
