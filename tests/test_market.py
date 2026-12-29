@@ -363,3 +363,31 @@ async def test_vast_takes_the_best_price_among_the_images_own_cards_too():
 def test_more_gpu_types_is_a_list_of_names(bad):
     with pytest.raises(SystemExit, match="more_gpu_types"):
         parse_images({"tools": dict(SMALL, more_gpu_types=bad)}, "t")
+
+
+async def test_an_image_may_give_up_a_machine_that_does_not_come_up_sooner(tmp_path, monkeypatch):
+    b = pod(tmp_path, monkeypatch)
+    b.images = parse_images({"tools": dict(SMALL, boot_timeout="6m"), "flux": "example/flux:1"}, "t")
+    b.boot_timeout = 900
+
+    def machine(image):
+        return remote.Machine(id="7", slots=[], owner="u/a", image="i", lease=1, image_name=image)
+
+    assert [b.boot_limit(machine(i)) for i in ("tools", "flux", "")] == [360, 900, 900]
+    b.boot_timeout = 120                                                     # never longer than the backend's
+    assert b.boot_limit(machine("tools")) == 120
+    b.boot_timeout, b.images["tools"]["boot_timeout"] = 900, .05
+
+    class Loading:
+        async def status(self, mid):
+            return {"state": "starting", "detail": "loading"}
+
+    b.provider = Loading()
+    with pytest.raises(RunnerError, match="not reachable.*loading"):
+        await b._wait_running(machine("tools"))
+
+
+@pytest.mark.parametrize("bad", ["soon", 0, [6]])
+def test_an_images_boot_timeout_is_a_time(bad):
+    with pytest.raises(SystemExit, match="boot_timeout"):
+        parse_images({"tools": dict(SMALL, boot_timeout=bad)}, "t")

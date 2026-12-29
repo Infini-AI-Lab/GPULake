@@ -2215,7 +2215,7 @@ class PodBackend:
         prov = self.cfg.get("provider", self.name)
         if phase == "machine":
             age = time.time() - m.created if m.created else time.monotonic() - since
-            limit = self.boot_timeout / 60
+            limit = self.boot_limit(m) / 60
             return (f"its {prov} machine is starting ({age:.0f} s so far; usually {self.BOOT_TYPICAL.get(prov, '1-3 min')}"
                     f"). Your lease's clock starts when it is up. If it is not up within {limit:.0f} min the job is "
                     f"put back in the queue for another machine.")
@@ -2450,8 +2450,14 @@ class PodBackend:
             self._save()
             raise MachineUnavailable(m.error) from None
 
+    def boot_limit(self, m: Machine) -> float:
+        """seconds a machine may take to come up: the backend's boot_timeout, or its image's own when that is shorter"""
+        own = (self.images.get(m.image_name) or {}).get("boot_timeout") if m.image_name else None
+        return min(own, self.boot_timeout) if own else self.boot_timeout
+
     async def _wait_running(self, m: Machine) -> Transport:
-        deadline = time.monotonic() + self.boot_timeout
+        limit = self.boot_limit(m)
+        deadline = time.monotonic() + limit
         detail, refused, keyed = "", None, 0.0
         while time.monotonic() < deadline:
             try:
@@ -2487,7 +2493,7 @@ class PodBackend:
             else:
                 detail = s["detail"]
             await asyncio.sleep(self.boot_poll)   # providers rate-limit their APIs (RunPod: per minute and per hour)
-        raise RunnerError(f"{self.name} machine {m.id} not reachable after {self.boot_timeout / 60:.0f} min "
+        raise RunnerError(f"{self.name} machine {m.id} not reachable after {limit / 60:.0f} min "
                           f"({detail})")
 
     boot_poll = 15.0

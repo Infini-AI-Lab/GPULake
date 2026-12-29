@@ -624,7 +624,8 @@ How a lease on remote GPUs works:
   stay in use, submitted jobs wait and an interactive lease ends with `no capacity: ...`. An image may set
   `min_vram_gb`, and `min_ram_gb` as a number or by card (`{24: 96}`: cards up to 24 GB need a 96 GB host).
   `more_gpu_types: [RTX 3060, ...]` lists cards that are rented for this image besides the backend's `gpu_type` (a small
-  job need not wait for, or pay for, the large cards the other images need).
+  job need not wait for, or pay for, the large cards the other images need). `boot_timeout: 6m` gives up a machine
+  that does not come up with this image sooner than the backend's own `boot_timeout` (a job of minutes, a small image).
 * **`max_price_per_hour`** (any rented backend): the most one machine may cost per hour. Vast.ai searches only
   offers at or below it; RunPod reads its prices per GPU type and cloud (GraphQL `gpuTypes`: `securePrice`,
   `communityPrice`) and tries only the types and clouds within it; Modal tries only the `gpu_type`s whose list price
