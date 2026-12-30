@@ -1789,6 +1789,7 @@ class PodBackend:
         self.machines: dict[str, Machine] = {}
         self.jobs: dict[int, RJob] = {}
         self.spent = 0.0                 # $ for machines already terminated
+        self.idle_usd: dict[str, float] = {}   # owner -> $ its machines cost while no lease held them (kept warm)
         self.gpu_static: dict[str, dict] = {}   # slot -> name / memory / compute capability, once seen
         self.util: dict[str, tuple[int, int]] = {}
         self._ready: dict[str, asyncio.Task] = {}  # machine id -> boot task
@@ -2001,6 +2002,7 @@ class PodBackend:
         except (OSError, ValueError):
             return
         self.spent = d.get("spent", 0.0)
+        self.idle_usd = {str(k): float(v) for k, v in (d.get("idle_usd") or {}).items()}
         self.gone = dict(d.get("gone") or {})     # also one being terminated when the coordinator died: try again
         self.zombies = set(d.get("zombies", [])) | set(self.gone)
         self.failures, self._failed_at = int(d.get("failures", 0)), float(d.get("failed_at", 0.0))
@@ -2015,7 +2017,7 @@ class PodBackend:
     def _save(self):
         tmp = self.state_path + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"spent": self.spent, "machines": [asdict(m) for m in self.machines.values()],
+            json.dump({"spent": self.spent, "idle_usd": self.idle_usd, "machines": [asdict(m) for m in self.machines.values()],
                        "jobs": [asdict(j) for j in self.jobs.values()], "zombies": sorted(self.zombies),
                        "gone": self.gone,
                        "failures": self.failures, "failed_at": self._failed_at, "last_error": self.last_error,
@@ -2318,6 +2320,7 @@ class PodBackend:
         for m in self.machines.values():
             if m.state == "warm" and sorted(m.slots) == want and m.owner == owner and set(ports) <= set(m.ports) \
                     and m.image_name == img and self._card_ok(m, l):
+                self._idle_over(m)
                 m.lease, m.state, m.idle_since = l["id"], "ready", None
                 log.info("%s: L%d reuses warm machine %s", self.name, l["id"], m.id)
                 self._save()
@@ -2647,11 +2650,29 @@ class PodBackend:
         for m in list(self.machines.values()):
             if m.lease == l["id"]:
                 m.lease, m.idle_since = None, time.time()
-                if m.state == "failed" or self.keep_warm <= 0:
+                if m.state == "failed" or self.keep_warm <= 0 or l.get("give_back"):
                     self._terminate(m, "lease ended", keep_env=True)
                 elif m.state == "ready":
                     m.state = "warm"
                 self._save()
+
+    def _idle_over(self, m: Machine, now: float | None = None):
+        """a machine without a lease is reused or given up: what its waiting cost goes to its owner's account (a lease
+        is charged only for its own time, so nobody saw this money)"""
+        if m.lease is None and m.idle_since:
+            self.idle_usd[m.owner] = round(self.idle_usd.get(m.owner, 0.0) + m.cost_per_hr
+                                           * max(0.0, (now or time.time()) - m.idle_since) / 3600, 6)
+            m.idle_since = None
+            while len(self.idle_usd) > 500:
+                self.idle_usd.pop(next(iter(self.idle_usd)))
+
+    def idle_costs(self, now: float | None = None) -> dict[str, float]:
+        """owner -> $ so far for machines kept while no lease held them, those waiting now included"""
+        now, out = now or time.time(), dict(self.idle_usd)
+        for m in self.machines.values():
+            if m.lease is None and m.idle_since:
+                out[m.owner] = out.get(m.owner, 0.0) + m.cost_per_hr * max(0.0, now - m.idle_since) / 3600
+        return {k: round(v, 4) for k, v in out.items()}
 
     def _terminate(self, m: Machine, why: str, keep_env: bool = False):
         """keep_env: a healthy machine given back in the normal course: save its filesystem first (if the provider
@@ -2665,6 +2686,7 @@ class PodBackend:
         if not m.id.startswith("pending-"):
             self.gone[m.id] = self._machine_info(m)
         transport = self._transport.pop(m.id, None)
+        self._idle_over(m)
         self.spent += m.cost_per_hr * (time.time() - m.created) / 3600 + m.cost_once
         task = self._ready.pop(m.id, None)
         if task and not task.done() and not m.id.startswith("pending-"):   # (pending: _boot cleans up)
@@ -2898,7 +2920,7 @@ class PodBackend:
         rate = sum(r["usd_per_hour"] for r in rows if not r["pending"]) + \
             sum(float(u.get("usd_per_hour") or 0) for u in unterminated)
         return {"backend": self.name, "provider": kind, "owned": self.owned, "billed": billed,
-                "keep_warm_s": self.keep_warm, "machines": rows, "unterminated": unterminated, "orphans": orphans,
+                "keep_warm_s": self.keep_warm, "idle_usd": self.idle_costs(now), "machines": rows, "unterminated": unterminated, "orphans": orphans,
                 "listed_at": self.listed_at or None, "list_error": self.list_error or None,
                 "usd_per_hour": round(rate, 4) if billed else 0.0,
                 "creating": any(r["pending"] for r in rows)}
@@ -2921,6 +2943,7 @@ class PodBackend:
             self._trees.pop(k, None)
         self.machines.pop(m.id, None)
         self._transport.pop(m.id, None)
+        self._idle_over(m)
         self.spent += m.cost_per_hr * (time.time() - m.created) / 3600 + m.cost_once
         task = self._ready.pop(m.id, None)
         if task and not task.done():
@@ -2930,14 +2953,14 @@ class PodBackend:
         log.info("%s: terminating machine %s now (%s)", self.name, m.id, why)
         return info
 
-    async def sweep(self, idle_now: bool = False, owners=None) -> dict:
+    async def sweep(self, idle_now: bool = False, owners=None, machines=None) -> dict:
         """A forced billing sweep, now (not at sweep_every): idle machines are given up (idle_now: every machine
-        without a lease; owners: only those created for these "user/agent"s), unconfirmed terminates are tried
+        without a lease; owners: only those created for these "user/agent"s; machines: only those ids), unconfirmed terminates are tried
         again, the provider is listed and machines we do not know are terminated (unless a machine is being
         created right now: it would look like one; then they wait for the next sweep), and the provider is listed
         again to confirm. A machine with a lease is never touched. -> {backend, provider, terminated: [{id, why,
         usd_per_hour, ...}], remaining: [{id, why, ...}], listed: bool, error?}"""
-        owners = set(owners or ())
+        owners, only = set(owners or ()), set(machines or ())
         kind = self.cfg.get("provider", self.name)
         res = {"backend": self.name, "provider": kind, "terminated": [], "remaining": [], "listed": False}
         if self.owned:       # an owned server: nothing is billed; its containers are the backend's own business
@@ -2947,15 +2970,16 @@ class PodBackend:
             todo: dict[str, tuple[dict, str]] = {}
             # 1. idle machines: picked and given up in one synchronous pass (a lease being granted now cannot take
             #    one of them half way: _machine_for runs between our awaits, never inside this loop)
-            if idle_now or owners:
+            if idle_now or owners or only:
                 for m in list(self.machines.values()):
                     if m.lease is not None or m.id.startswith("pending-") or m.id in busy:
                         continue
                     if m.state not in ("warm", "failed", "ready"):
                         continue
-                    if not idle_now and m.owner not in owners:
+                    if not idle_now and m.owner not in owners and m.id not in only:
                         continue
-                    why = "idle: nothing is running" if idle_now else "idle: its film or agent ended"
+                    why = ("idle: nothing is running" if idle_now else "turned off by the user" if m.id in only else
+                           "idle: its film or agent ended")
                     todo[m.id] = (self._give_up(m, why), why)
             # 2. given up before, terminate not confirmed
             for mid in sorted(self.zombies):

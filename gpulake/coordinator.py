@@ -1044,15 +1044,16 @@ class Coordinator:
         if l and l.get("managed") and not managed and l["state"] in ("queued", "granted"):
             raise ApiError(409, f"{what} was not stopped: other work depends on it. {l['managed']}")
 
-    def release(self, p: Principal, lid, managed: bool = False, bad: str = "") -> dict:
+    def release(self, p: Principal, lid, managed: bool = False, bad: str = "", done: bool = False) -> dict:
         """bad: why the caller's program cannot run on this lease's machine: a rented one is then given back at once
-        and its computer not rented again for a while, instead of being kept warm for the caller's next lease"""
+        and its computer not rented again for a while, instead of being kept warm for the caller's next lease.
+        done: the caller has no use for the machine soon: a rented one is given back at once too (nothing against it)"""
         l = self.own_lease(p, lid)
         self._managed(l, managed, f"L{l['id']}")
         if bad and l["state"] == "granted" and hasattr(self.runner, "machine_bad"):
             self.runner.machine_bad(l, bad[:300])
         if l["state"] in ("queued", "granted"):
-            self.end_lease(l, "released", "released by agent")
+            self.end_lease(dict(l, give_back=True) if done else l, "released", "released by agent")
             self.schedule()
         return self.lease_view(self.store.lease(l["id"]))
 
@@ -2785,12 +2786,12 @@ class Coordinator:
                 "containers": await self._job_containers(),
                 "usd_per_hour": round(sum(b["usd_per_hour"] for b in backends), 4)}
 
-    async def billing_sweep(self, idle_now: bool = False, owners=None, containers: bool = True) -> dict:
+    async def billing_sweep(self, idle_now: bool = False, owners=None, containers: bool = True, machines=None) -> dict:
         """POST /admin/billing/sweep: every cloud backend's forced sweep (PodBackend.sweep) side by side, and this
         host's left-over job containers removed (containers). A machine or a container of a lease that is open is
         never touched. -> {terminated, remaining, removed_containers, errors, billing (the report after it)}"""
         remotes = [r for r in getattr(self.runner, "remotes", []) if not r.owned]
-        res = await asyncio.gather(*(r.sweep(idle_now=idle_now, owners=owners) for r in remotes),
+        res = await asyncio.gather(*(r.sweep(idle_now=idle_now, owners=owners, machines=machines) for r in remotes),
                                    return_exceptions=True)
         out = {"terminated": [], "remaining": [], "removed_containers": [], "errors": []}
         for r, x in zip(remotes, res):

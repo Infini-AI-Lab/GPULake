@@ -284,3 +284,38 @@ async def test_the_download_charge_goes_to_the_lease_the_machine_was_rented_for(
     b.lease_granted(lease(2, ["vast:0"]))              # the warm machine, reused: nothing is downloaded again
     await settle(b)
     assert b.lease_once(lease(2, ["vast:0"])) is None and b.lease_once(first) == 0.156
+
+
+async def test_a_lease_that_is_done_gives_its_machine_back_at_once_and_one_machine_goes_when_asked(tmp_path):
+    p = Cloud()
+    b = backend(tmp_path, p)
+    b.lease_granted(lease(1, ["vast:0"], agent="film-a"))
+    b.lease_granted(lease(2, ["vast:1"], agent="film-a"))
+    await settle(b)
+    b.lease_ended(dict(lease(1, ["vast:0"], agent="film-a"), give_back=True))      # no keep-warm
+    assert set(b.machines) == {"m2"}
+    await asyncio.gather(*b._terminating)
+    assert p.terminated == ["m1"]
+    assert not (await b.sweep(machines=["m2"]))["terminated"]                      # a leased one is never touched
+    b.lease_ended(lease(2, ["vast:1"], agent="film-a"))
+    r = await b.sweep(machines=["m2"])
+    assert [t["id"] for t in r["terminated"]] == ["m2"] and r["terminated"][0]["why"] == "turned off by the user"
+
+
+async def test_what_a_machine_costs_while_it_waits_is_counted_for_its_owner(tmp_path):
+    p = Cloud(cost=3.6)
+    b = backend(tmp_path, p)
+    b.lease_granted(lease(1, ["vast:0"], agent="film-a"))
+    await settle(b)
+    assert b.billing_view()["idle_usd"] == {}
+    b.lease_ended(lease(1, ["vast:0"], agent="film-a"))
+    b.machines["m1"].idle_since -= 100
+    assert abs(b.billing_view()["idle_usd"]["u/film-a"] - 0.1) < 0.002             # while it waits
+    b.lease_granted(lease(2, ["vast:0"], agent="film-a"))                          # used again: counted, once
+    assert abs(b.idle_usd["u/film-a"] - 0.1) < 0.002
+    b.lease_ended(lease(2, ["vast:0"], agent="film-a"))
+    b.machines["m1"].idle_since -= 100
+    await b.sweep(idle_now=True)
+    assert abs(b.idle_usd["u/film-a"] - 0.2) < 0.004
+    b._save()
+    assert abs(backend(tmp_path, p).idle_usd["u/film-a"] - 0.2) < 0.004            # and after a restart

@@ -119,7 +119,7 @@ async def extend_lease(request):
 async def release_lease(request):
     c, p = request.app[COORD], await principal(request)
     return _json(c.annotate(p, c.release(p, request.match_info["lid"], managed=request.query.get("managed") == "1",
-                                         bad=request.query.get("bad", ""))))
+                                         bad=request.query.get("bad", ""), done=request.query.get("done") == "1")))
 
 
 async def get_status(request):
@@ -450,12 +450,15 @@ async def a_billing(request):
 
 async def a_billing_sweep(request):
     """{idle_now?: bool (terminate every idle warm machine now), owners?: ["user/agent", ...] (only theirs),
-    containers?: bool (default true: remove left-over job containers)}"""
+    machines?: [id, ...] (only these, if idle), containers?: bool (default true: remove left-over job containers)}"""
     c, b = request.app[COORD], await _body(request)
     owners = b.get("owners") or []
     if not isinstance(owners, list) or not all(isinstance(o, str) for o in owners):
         raise ApiError(400, "owners: a list of \"user/agent\" names")
-    return _json(await c.billing_sweep(idle_now=bool(b.get("idle_now")), owners=owners,
+    ids = b.get("machines") or []
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        raise ApiError(400, "machines: a list of machine ids")
+    return _json(await c.billing_sweep(idle_now=bool(b.get("idle_now")), owners=owners, machines=ids,
                                        containers=b.get("containers", True) is not False))
 
 
