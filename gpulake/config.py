@@ -149,11 +149,11 @@ def parse_images(d, where: str, docker_args_ok: bool = True) -> dict[str, dict]:
             spec = {"image": spec}
         if not isinstance(spec, dict) or not isinstance(spec.get("image"), str) or not spec["image"].strip():
             raise SystemExit(f"{where}: images.{name} needs `image: <docker image reference>`")
-        bad = set(spec) - {"image", "docker_args", "env", "disk_gb", "min_ram_gb", "min_vram_gb", "download_gb",
+        bad = set(spec) - {"image", "docker_args", "env", "disk_gb", "min_disk_gb", "min_ram_gb", "min_vram_gb", "download_gb",
                             "min_cuda", "secret_files", "more_gpu_types", "boot_timeout"}
         if bad:
             raise SystemExit(f"{where}: images.{name}: unknown setting(s) {', '.join(sorted(bad))} "
-                             f"(image, docker_args, env, disk_gb, min_ram_gb, min_vram_gb, min_cuda, download_gb, "
+                             f"(image, docker_args, env, disk_gb, min_disk_gb, min_ram_gb, min_vram_gb, min_cuda, download_gb, "
                              f"secret_files, more_gpu_types, boot_timeout)")
         more = spec.get("more_gpu_types") or []
         if not isinstance(more, list) or not all(isinstance(t, str) and t.strip() for t in more):
@@ -190,6 +190,9 @@ def parse_images(d, where: str, docker_args_ok: bool = True) -> dict[str, dict]:
         out[name] = {"image": spec["image"].strip(), "docker_args": [str(a) for a in args],
                      "env": {str(k): str(v) for k, v in env.items()},
                      "disk_gb": int(spec["disk_gb"]) if spec.get("disk_gb") else None,
+                     # it also runs with this much (weights then stay in memory only): Vast.ai hosts with less room
+                     # than disk_gb count too, and give what they have
+                     **({"min_disk_gb": int(spec["min_disk_gb"])} if spec.get("min_disk_gb") else {}),
                      # host needs of a model server (rented backends pick hosts by them): RAM for weights held in
                      # host memory, and what it downloads at start (Vast.ai hosts charge per TB)
                      # (min_ram_gb may depend on the card: {24: 96} = cards up to 24 GB need 96 GB of host RAM);

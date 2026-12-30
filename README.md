@@ -757,7 +757,9 @@ How a lease on remote GPUs works:
   * RunPod pods get `NVIDIA_DRIVER_CAPABILITIES=compute,utility,video,graphics` (RunPod mounts the NVENC/NVDEC and
     OptiX libraries only when the pod's env asks; an image's own `ENV` is not read for it).
   * A named image may carry its own `min_ram_gb` and `download_gb` (`images: {h3-video: {..., min_ram_gb: 60,
-    download_gb: 66}}`), used instead of the backend's.
+    download_gb: 66}}`), used instead of the backend's. `min_disk_gb` next to `disk_gb` (Vast.ai): the image also runs
+    with this much (a server that can stream its weights instead of keeping them), so hosts with less room than
+    `disk_gb` count too and are asked for what they have.
   * A job on a named image gets the environment the image declares (its Dockerfile `ENV`: weight and cache
     directories, presets), as `docker run IMAGE` would give its entry point; jobs on other images get only the
     toolchain variables (`PATH`, `LD_LIBRARY_PATH`, `CUDA_*`, ...).

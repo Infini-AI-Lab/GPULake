@@ -391,3 +391,24 @@ async def test_an_image_may_give_up_a_machine_that_does_not_come_up_sooner(tmp_p
 def test_an_images_boot_timeout_is_a_time(bad):
     with pytest.raises(SystemExit, match="boot_timeout"):
         parse_images({"tools": dict(SMALL, boot_timeout=bad)}, "t")
+
+
+@pytest.mark.parametrize("room,asked", [(35, 35), (500, 80), (None, 80)])
+async def test_vast_small_disk_is_enough_for_an_image_that_can_stream(room, asked):
+    """min_disk_gb: hosts with less room than disk_gb are searched too, and are asked for what they have"""
+    seen = {}
+    v = remote.Vast.__new__(remote.Vast)
+    v.cfg = {"_name": "vast", "_key": "/k", "gpu_type": "RTX 4090"}
+
+    async def req(method, url, body=None, ok=None):
+        if url.endswith("/bundles/"):
+            seen["q"] = body
+            return 200, {"offers": [{"id": 8, "dph_total": 0.42, "inet_down": 3000, "reliability2": 0.99,
+                                     **({"disk_space": room} if room else {})}]}
+        if "/asks/" in url:
+            seen["body"] = body
+            return 200, {"success": True, "new_contract": 555}
+        return 200, {}
+    v.req = req
+    await v.create("gl-L2", 1, "img:1", "ssh-ed25519 K", opts={"disk_gb": 80, "min_disk_gb": 20})
+    assert seen["q"]["disk_space"] == {"gte": 20} and seen["body"]["disk"] == asked

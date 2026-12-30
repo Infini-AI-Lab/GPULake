@@ -488,7 +488,7 @@ class Vast(_Http):
         c = dict(self.cfg)
         if opts:
             c["env"] = dict(c.get("env") or {}, **(opts.get("env") or {}))
-            for k in ("disk_gb", "min_ram_gb", "min_vram_gb", "download_gb"):
+            for k in ("disk_gb", "min_disk_gb", "min_ram_gb", "min_vram_gb", "download_gb"):
                 if opts.get(k):
                     c[k] = opts[k]
             if _min_cuda(c, opts):
@@ -502,7 +502,7 @@ class Vast(_Http):
         q = {"verified": {"eq": True}, "external": {"eq": False}, "rentable": {"eq": True}, "rented": {"eq": False},
              # a list: any of these cards ("eq" with a list matches nothing: every search came back empty)
              "gpu_name": {"in": c["gpu_type"]}, "num_gpus": {"eq": gpus},
-             "disk_space": {"gte": int(c.get("disk_gb", 50))}, "order": [["dph_total", "asc"]],
+             "disk_space": {"gte": int(c.get("min_disk_gb") or c.get("disk_gb", 50))}, "order": [["dph_total", "asc"]],
              "type": "on-demand", "limit": 100 if len(c["gpu_type"]) == 1 else 500}
         if c.get("max_price_per_hour"):
             q["dph_total"] = {"lte": float(c["max_price_per_hour"])}
@@ -592,7 +592,10 @@ class Vast(_Http):
         for o in offers:   # an offer can be rented by someone else between the search and here: try the next
             tried.add(o["id"])
             try:
-                body = {"client_id": "me", "image": image, "disk": int(c.get("disk_gb", 50)),
+                disk = int(c.get("disk_gb", 50))
+                if c.get("min_disk_gb") and o.get("disk_space"):      # a host with less room gives what it has
+                    disk = max(int(c["min_disk_gb"]), min(disk, int(float(o["disk_space"]))))
+                body = {"client_id": "me", "image": image, "disk": disk,
                         "label": name, "onstart": onstart, "env": env,
                         # direct SSH to the host's mapped 22/tcp as well as Vast's proxy: job endpoints (ssh -L)
                         # through the proxy moved 0.3-0.4 MB/s (a 1.6 MB PNG: +4-6 s per image, 2026-12-24)
@@ -1865,7 +1868,8 @@ class PodBackend:
 
     def _opts(self, image: str) -> dict:
         spec = self.images.get(image) if image else None
-        o = {k: spec[k] for k in ("docker_args", "env", "disk_gb", "min_ram_gb", "min_vram_gb", "min_cuda", "download_gb")
+        o = {k: spec[k] for k in ("docker_args", "env", "disk_gb", "min_disk_gb", "min_ram_gb", "min_vram_gb", "min_cuda",
+                                 "download_gb")
              if spec and spec.get(k)}
         if spec and spec.get("more_gpu_types"):
             o["any_gpu_type"] = self.types_of(image)
