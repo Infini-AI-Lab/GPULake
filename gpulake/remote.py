@@ -1478,6 +1478,11 @@ CAPACITY = ("no longer any instances", "no rentable offer", "none of the", "no f
             "no instances", "out of capacity", "insufficient capacity", "doesn't have gpu credits")
 
 
+# the account is out of money: nothing is broken, and it works again the moment the owner adds credit
+NO_CREDIT = re.compile(r"insufficient[_ ](credit|balance|funds)|lacks credit|not enough (credit|balance|funds)", re.I)
+CREDIT_RETRY_S = 60.0
+
+
 def transient(e: BaseException) -> bool:
     """Is this provider error worth retrying at once (API hiccup), rather than a lack of capacity or a refusal?"""
     if isinstance(e, (asyncio.TimeoutError, OSError)):
@@ -2011,6 +2016,8 @@ class PodBackend:
         self.zombies = set(d.get("zombies", [])) | set(self.gone)
         self.failures, self._failed_at = int(d.get("failures", 0)), float(d.get("failed_at", 0.0))
         self.last_error = d.get("last_error", "")
+        if NO_CREDIT.search(self.last_error):
+            self._last_kind = "credit"
         self.machines = {m["id"]: Machine(**m) for m in d.get("machines", [])}
         self.jobs = {int(j["id"]): RJob(**j) for j in d.get("jobs", [])}
         self.envs = d.get("envs", {})
@@ -2245,6 +2252,8 @@ class PodBackend:
         failure, up to max_fail_cooldown. After it, one new machine is tried (and a success resets the count)."""
         if self._last_kind == "host":
             return 0
+        if self._last_kind == "credit":       # no back-off that grows: the owner may add credit at any moment
+            return min(CREDIT_RETRY_S, self.max_fail_cooldown)
         base = self.lost_cooldown if self._last_kind == "lost" else self.fail_cooldown
         return min(base * 2 ** max(self.failures - 1, 0), self.max_fail_cooldown) if self.failures else 0
 
@@ -2252,8 +2261,8 @@ class PodBackend:
 
     def record_failure(self, why: str, kind: str = "start", host: bool = False):
         """host: one computer was bad and is avoided now, so the next one is another: no waiting before it, until
-        HOST_FAILS in a row"""
-        self.failures += 1
+        HOST_FAILS in a row. kind "credit": the account is out of money, which counts as one failure however often"""
+        self.failures = max(self.failures, 1) if kind == "credit" else self.failures + 1
         self._last_kind = "host" if host and self.failures < self.HOST_FAILS else kind
         self._failed_at, self.last_error = time.time(), why
         log.warning("%s: failure %d in a row (%s); no new machines for %.0f min", self.name, self.failures,
@@ -2449,7 +2458,10 @@ class PodBackend:
                 self.record_out(e.types, str(e))
             elif not isinstance(e, asyncio.CancelledError) and "lease ended before" not in m.error:
                 ours = "cannot be read here" in m.error       # (a file missing on this side is not the computer's fault)
-                self.record_failure(m.error, host=not ours and self.avoid_host(m, m.error))
+                if NO_CREDIT.search(m.error):
+                    self.record_failure(m.error, kind="credit")
+                else:
+                    self.record_failure(m.error, host=not ours and self.avoid_host(m, m.error))
                 self.trouble(m, l["id"], m.error)
             log.warning("%s: machine for L%d failed: %s", self.name, l["id"], m.error)
             if not m.id.startswith("pending-") and m.id in self.machines:

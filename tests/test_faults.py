@@ -82,6 +82,25 @@ async def test_repeated_failures_back_off_longer_each_time_and_success_resets(tm
     assert b.failures == 0 and b.health()["ok"]
 
 
+async def test_an_account_without_credit_is_tried_again_every_minute(tmp_path):
+    """a film waited 40 min after its owner had added credit: the refusals had doubled the back-off (2026-12-30)"""
+    no = 'PUT https://x/asks/1/: HTTP 400: {"error":"insufficient_credit","msg":"Your account lacks credit"}'
+    p = Flaky(create_errors=[no] * 4)
+    b = backend(tmp_path, p, fail_cooldown="5m")
+    for k in range(4):
+        b.lease_granted(lease(10 + k, ["cloud:0"]))
+        await settle(b)
+        b.lease_ended(lease(10 + k, ["cloud:0"]))
+        assert b.cooldown() == 60 and b.failures == 1 and not b.allocatable() and not b.avoid
+        b._failed_at -= 61
+    b._save()
+    again = backend(tmp_path, p, fail_cooldown="5m")      # a restart remembers what it was
+    assert again.cooldown() == 60
+    b.lease_granted(lease(20, ["cloud:0"]))               # credit was added
+    await settle(b)
+    assert b.failures == 0 and b.health()["ok"]
+
+
 async def test_a_terminate_that_fails_is_retried_until_it_is_confirmed_even_after_a_restart(tmp_path):
     p = Flaky(term_fail=7)                       # 5 immediate tries fail, then two more ticks
     b = backend(tmp_path, p, keep_warm=0)
