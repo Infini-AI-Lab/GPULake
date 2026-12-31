@@ -52,6 +52,17 @@ async def test_an_accepted_terminate_counts_only_when_the_machine_is_gone(tmp_pa
     assert not b2.zombies and not b2.gone and not p.account and b2.billing_view()["usd_per_hour"] == 0
 
 
+async def test_a_machine_that_is_gone_is_not_shown_as_an_unknown_one(tmp_path):
+    p = Asked()
+    b = await rented(tmp_path, p, keep_warm=0)
+    await b.refresh_listing()                            # listed while it still ran
+    b.lease_ended(lease(1, ["vast:0"]))
+    for t in list(b._terminating):
+        await t
+    v = b.billing_view()
+    assert not p.account and not v["unterminated"] and not v["orphans"]
+
+
 async def test_404_inside_a_machine_id_is_not_already_gone(tmp_path):
     b = backend(tmp_path, SimpleNamespace())
 

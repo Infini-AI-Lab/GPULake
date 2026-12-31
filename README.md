@@ -505,7 +505,7 @@ Every pool GPU belongs to a backend, and the coordinator talks to all of them th
   volumes and localhost (above).
 * **remote** (`backends:` in the config, `gpulake/remote.py`): machines rented on demand. A backend has
   `slots` pool GPUs, named `<backend>:0`, `<backend>:1`, ...; add them to the pool like local GPUs.
-  Providers: `runpod` and `vast` (machines reached over SSH), `modal` and `daytona` (sandbox platforms driven
+  Providers: `runpod`, `vast` and `lium` (machines reached over SSH), `modal` and `daytona` (sandbox platforms driven
   through their Python SDKs: `pip install 'gpulake[modal]'` / `'gpulake[daytona]'`; no SSH), `ssh` (GPU
   servers you own or may use, reached over SSH: below), and `docker` (a container on this host stands in for the
   rented machine: the whole remote path, for free, for tests and demos).
@@ -528,6 +528,10 @@ backends:
   #          image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-runtime, max_price_per_hour: 3,
   #          min_reliability: 0.97, min_inet_down_mbps: 200}   # picks the cheapest offer that qualifies
   #          (host filters below: Vast.ai host selection)
+  # lium:   {provider: lium, api_key_file: ~/.gpulake/lium_key, gpu_type: [RTX 5090, RTX 4090], slots: 1,
+  #          max_price_per_hour: 1}   # the cheapest node that qualifies (min_reliability, min_inet_down_mbps,
+  #          exclude_countries as for vast; Spot nodes only with allow_spot: true). Lium itself removes a pod whose
+  #          coordinator was silent for self_destroy_after: no key is kept on the machine
   # modal:  {provider: modal, token_file: ~/.gpulake/modal, gpu_type: [L4, A10G, T4], create_wait: 2m,
   #          slots: 1, image: nvidia/cuda:12.8.1-devel-ubuntu24.04}
   # daytona: {provider: daytona, api_key_file: ~/.gpulake/daytona, gpu_type: RTX-4090, usd_per_hour: 0.6,

@@ -1,4 +1,4 @@
-"""Remote GPU machines (RunPod, Vast.ai; Modal and Daytona sandboxes; GPU servers you own, reached over SSH; or a
+"""Remote GPU machines (RunPod, Vast.ai, Lium; Modal and Daytona sandboxes; GPU servers you own, reached over SSH; or a
 local Docker container standing in for one) behind the runner interface the coordinator uses for local GPUs.
 
 A remote backend owns `slots` pool GPUs, named "<backend>:0", "<backend>:1", ... A lease granted on k of them
@@ -35,6 +35,8 @@ import re
 import shlex
 import shutil
 import time
+import urllib.parse
+import uuid
 from dataclasses import asdict, dataclass, field
 
 from . import market
@@ -194,11 +196,14 @@ class _Http:
         if not self.key:
             raise SystemExit(f"backend {cfg['_name']!r}: no API key (set api_key_file, or {key_env})")
 
-    async def req(self, method: str, url: str, body=None, ok=(200, 201, 202, 204)):
+    def auth(self) -> dict:
+        return {"Authorization": f"Bearer {self.key}"}
+
+    async def req(self, method: str, url: str, body=None, ok=(200, 201, 202, 204), headers=None):
         import aiohttp
         for attempt in range(6):
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as s:
-                async with s.request(method, url, json=body, headers={"Authorization": f"Bearer {self.key}"}) as r:
+                async with s.request(method, url, json=body, headers={**self.auth(), **(headers or {})}) as r:
                     text = await r.text()
                     if r.status == 429 and attempt < 5 and "hour" not in text:   # per-minute limit: back off
                         await asyncio.sleep(min(60, 5 * 2 ** attempt))
@@ -474,6 +479,21 @@ def _rp_no_capacity(text: str) -> bool:
                                 "could not find", "no gpu", "not enough", "instances available", "no longer any"))
 
 
+def _with_opts(cfg: dict, opts: dict | None) -> dict:
+    """the config with a named image's env / disk_gb / host needs (backend `images`) and the lease's GPU types"""
+    c = dict(cfg)
+    if opts:
+        c["env"] = dict(c.get("env") or {}, **(opts.get("env") or {}))
+        for k in ("disk_gb", "min_disk_gb", "min_ram_gb", "min_vram_gb", "download_gb"):
+            if opts.get(k):
+                c[k] = opts[k]
+        if _min_cuda(c, opts):
+            c["min_cuda"] = _min_cuda(c, opts)
+        c["avoid_hosts"] = opts.get("avoid_hosts") or ()
+    c["gpu_type"] = _types(cfg, opts)
+    return c
+
+
 class Vast(_Http):
     """Vast.ai instances: rents the cheapest matching verified on-demand offer."""
     API = "https://console.vast.ai/api/v0"
@@ -482,20 +502,6 @@ class Vast(_Http):
         super().__init__(cfg, "VAST_API_KEY")
 
     offers_exact = True   # offers() asks the same question as create(): none there means none can be rented
-
-    def _want(self, opts) -> dict:
-        """the config with a named image's env / disk_gb / host needs (backend `images`) and the lease's GPU types"""
-        c = dict(self.cfg)
-        if opts:
-            c["env"] = dict(c.get("env") or {}, **(opts.get("env") or {}))
-            for k in ("disk_gb", "min_disk_gb", "min_ram_gb", "min_vram_gb", "download_gb"):
-                if opts.get(k):
-                    c[k] = opts[k]
-            if _min_cuda(c, opts):
-                c["min_cuda"] = _min_cuda(c, opts)
-            c["avoid_hosts"] = opts.get("avoid_hosts") or ()
-        c["gpu_type"] = _types(self.cfg, opts)
-        return c
 
     async def _search(self, c: dict, gpus: int) -> list[dict]:
         """Vast.ai's rentable offers that meet every limit, cheapest first."""
@@ -528,7 +534,7 @@ class Vast(_Http):
 
     async def offers(self, gpus: int, opts=None) -> list[dict]:
         """What Vast.ai has now for each GPU type, under the same limits a machine is rented with."""
-        c = self._want(opts)
+        c = _with_opts(self.cfg, opts)
         found: dict[str, list[dict]] = {}
         for o in await self._search(c, gpus):
             found.setdefault(market.norm(o.get("gpu_name")), []).append(o)
@@ -551,7 +557,7 @@ class Vast(_Http):
         return out
 
     async def create(self, name, gpus, image, pubkey, pull_auth=None, opts=None):
-        c = self._want(opts)
+        c = _with_opts(self.cfg, opts)
         chosen = bool((opts or {}).get("gpu_type"))   # a lease's choice is an order of preference; the config's
         types = " / ".join(c["gpu_type"])             # list is a set: the best price of all of them
         tried: set = set()
@@ -709,6 +715,252 @@ def _vast_filters_text(c: dict) -> str:
     if ex:
         parts.append("not in " + "/".join(map(str, ex)))
     return (", " + ", ".join(parts)) if parts else ""
+
+
+# Lium's refusals of one node (or of the rent we asked it for): the next node may do. The codes are its API's own
+LIUM_NEXT = ("node_", "executor_", "price_changed", "gpu_count_invalid", "gpu_split_not_allowed", "provider_banned",
+             "own_rent_in_progress", "image_needs_newer_driver")
+LIUM_ENDED = ("DELETING", "CREATION_FAILED", "BROKEN", "FAILED")     # not a machine (any more), and not charged
+
+
+class Lium(_Http):
+    """Lium pods: rents the cheapest matching node, billed by the second. Its API key never goes onto a machine: one
+    whose coordinator went silent is removed by Lium itself, at a time that every keepalive moves further away."""
+    API = "https://lium.io/api"
+    offers_exact = True
+    EXTEND_EVERY = 300.0
+
+    def __init__(self, cfg):
+        super().__init__(cfg, "LIUM_API_KEY")
+        self._templates: dict[str, str] = {}    # content hash -> template id
+        self._extended: dict[str, float] = {}   # pod -> when its removal was last moved
+
+    def auth(self):
+        return {"X-API-Key": self.key}
+
+    def _result(self, status, text, method, url, ok):
+        code = _lium_code(text) if status not in ok else ""
+        if status in (402, 403) or (status == 404 and method == "POST"):   # (no credit is a 403 too: say what it said)
+            raise RunnerError(f"{self.cfg['_name']}: {method} {url.split('?')[0]}: HTTP {status}: {code}: {text[:400]}")
+        return super()._result(status, text, method, url, ok)
+
+    # ---- what is on offer
+    async def _search(self, c: dict, gpus: int) -> list[dict]:
+        """The nodes that meet every limit, as offers with the names vast_rank uses."""
+        names = {market.norm(t) for t in c["gpu_type"]}
+        url = f"{self.API}/executors?view=summary&reliable_only=true&machine_names=" + \
+            urllib.parse.quote(",".join(c["gpu_type"]))
+        code, d = await self.req("GET", url)
+        if not isinstance(d, list):
+            raise RunnerError(f"{c['_name']}: Lium's list of nodes could not be read")
+        return [o for o in (_lium_offer(n, gpus) for n in d) if o and market.norm(o["gpu_name"]) in names
+                and self._fits(o, c)]
+
+    @staticmethod
+    def _fits(o: dict, c: dict) -> bool:
+        cap, rel, vram = float(c.get("max_price_per_hour") or 0), float(c.get("min_reliability", 0.97)), o["vram_gb"]
+        return ((o["tier"] in ("secure", "flex") or (o["tier"] == "spot" and bool(c.get("allow_spot"))))
+                and (not cap or o["dph_total"] <= cap + PRICE_EPS)
+                and (o["reliability"] is None or o["reliability"] >= rel)        # (None: a new node)
+                and o["inet_down"] >= float(c.get("min_inet_down_mbps", 200))
+                and (not c.get("min_cuda") or o["cuda"] >= float(c["min_cuda"]))
+                and (not c.get("min_vram_gb") or vram + .9 >= float(c["min_vram_gb"]))
+                and o["ram_gb"] >= .95 * market.ram_need(c.get("min_ram_gb"), vram)
+                and o["disk_gb"] >= float(c.get("min_disk_gb") or c.get("disk_gb", 50))
+                and o["id"] not in (c.get("avoid_hosts") or ())
+                and o["country"] not in {str(x).upper() for x in _as_list(c.get("exclude_countries", ["CN"]))})
+
+    async def offers(self, gpus: int, opts=None) -> list[dict]:
+        """What Lium has now for each GPU type, under the same limits a machine is rented with."""
+        c = _with_opts(self.cfg, opts)
+        found: dict[str, list[dict]] = {}
+        for o in await self._search(c, gpus):
+            found.setdefault(market.norm(o["gpu_name"]), []).append(o)
+        out = []
+        for t in c["gpu_type"]:
+            os_ = found.get(market.norm(t)) or []
+            r = {"gpu_type": t, "available": bool(os_), "count": len(os_), "usd_per_hour": None,
+                 "vram_gb": market.card(t)[0], "compute_capability": market.card(t)[1]}
+            if os_:
+                prices = sorted(o["dph_total"] for o in os_)
+                best = vast_rank(os_, c)[0]
+                r.update(usd_per_hour=round(best["dph_total"], 4), usd_typical=round(prices[len(prices) // 2], 4),
+                         vram_gb=round(best["vram_gb"]))
+            else:
+                r["note"] = "none on offer now within the limits"
+            out.append(r)
+        return out
+
+    # ---- renting
+    async def _template(self, image, pubkey, pull_auth, c) -> str:
+        """The id of our private template for this image (Lium starts pods from templates): made once, found again by
+        its name, which says what is in it."""
+        name, _, tag = image.partition("@")[0].rpartition(":") if ":" in image.rsplit("/", 1)[-1] else (image, "", "latest")
+        start = (SSHD_INSTALL + f" && echo {json.dumps(pubkey)} >> /root/.ssh/authorized_keys && chmod 600 "
+                 "/root/.ssh/authorized_keys && (pgrep -x sshd >/dev/null || /usr/sbin/sshd); exec sleep infinity")
+        body = {"docker_image": name, "docker_image_tag": tag or "latest", "category": "DOCKER", "is_private": True,
+                "docker_image_digest": image.partition("@")[2],
+                # the image's own entrypoint would get the command as its arguments, and start its server; (Lium takes a
+                # shell command in this form only)
+                "entrypoint": "/usr/bin/env", "startup_commands": "bash -c " + shlex.quote(start), "internal_ports": [22],
+                # its default, /root, would hide what an image keeps there
+                "volumes": ["/lium-disk"], "environment": {str(k): str(v) for k, v in (c.get("env") or {}).items()}}
+        if pull_auth:
+            body["docker_credential_id"] = await self._credential(image, *pull_auth)
+        key = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
+        if key not in self._templates:
+            label = f"gpulake-{key}"
+            _, d = await self.req("GET", f"{self.API}/templates")
+            mine = next((t for t in d or [] if isinstance(t, dict) and t.get("name") == label and t.get("is_private")), None)
+            if not mine:
+                _, mine = await self.req("POST", f"{self.API}/templates", dict(body, name=label))
+            if not (mine or {}).get("id"):
+                raise RunnerError(f"{c['_name']}: Lium's answer about the template of {image} could not be read")
+            self._templates[key] = str(mine["id"])
+        return self._templates[key]
+
+    async def _credential(self, image, user, password) -> str:
+        first = image.split("/")[0]
+        reg = first if "/" in image and ("." in first or ":" in first) else "docker.io"
+        _, d = await self.req("GET", f"{self.API}/docker-credentials/")
+        for a in d or []:
+            if a.get("username") == user and (a.get("registry") or "docker.io") == reg:
+                await self.req("PUT", f"{self.API}/docker-credentials/{a['id']}",      # (its password may have changed)
+                               {"docker_username": user, "docker_password": password, "registry": reg})
+                return a["id"]
+        _, d = await self.req("POST", f"{self.API}/docker-credentials/",
+                              {"docker_username": user, "docker_password": password, "registry": reg})
+        return d["id"]
+
+    async def create(self, name, gpus, image, pubkey, pull_auth=None, opts=None):
+        c = _with_opts(self.cfg, opts)
+        types, last = " / ".join(c["gpu_type"]), ""
+        offers = await self._search(c, gpus)
+        if (opts or {}).get("gpu_type"):          # a lease's choice is an order of preference
+            pick = [o for t in c["gpu_type"] for o in
+                    vast_rank([o for o in offers if market.norm(o["gpu_name"]) == market.norm(t)], c)[:5]]
+        else:
+            pick = vast_rank(offers, c)[:8]
+        if not pick:
+            raise NoCapacity(f"Lium has no {gpus}x {types} to rent within the limits right now", c["gpu_type"])
+        template = await self._template(image, pubkey, pull_auth, c)
+        for o in pick:
+            body = {"pod_name": name, "template_id": template, "gpu_count": gpus, "user_public_key": pubkey,
+                    "expected_price_per_gpu_hour": o["price_per_gpu"], "enable_jupyter": False,
+                    "enable_backups": False, "enable_volume_encryption": False, "skip_add_agent_ssh_key": True,
+                    "move_on_failed_start": False}      # (a node that fails is avoided here, and the next one chosen)
+            if self.guard_s:                            # until the first keepalive sets the exact time
+                body["termination_hours"] = max(1, -(-int(self.guard_s) // 3600))
+            # one key per rent: asked again after an answer that never came, Lium returns the same pod, not a second
+            idem = {"Idempotency-Key": uuid.uuid4().hex}
+            for again in range(3):
+                try:
+                    _, r = await self.req("POST", f"{self.API}/executors/{o['id']}/rent", body, headers=idem)
+                    break
+                except (OSError, asyncio.TimeoutError):
+                    if again == 2:
+                        raise
+                except RunnerError as e:
+                    if "idempotency_in_progress" in str(e) and again < 2:
+                        await asyncio.sleep(3)
+                        continue
+                    if not any(f": {x}" in str(e) or f'"{x}' in str(e) for x in LIUM_NEXT):
+                        raise
+                    r, last = None, str(e)[-250:]
+                    break
+            if r is None:
+                continue
+            mid = str((r or {}).get("pod_id") or (r or {}).get("id") or "") if isinstance(r, dict) else ""
+            if not mid:
+                mid = next(iter(await self.list(name)), "")
+            if not mid:
+                raise RunnerError(f"{c['_name']}: Lium took the rent of node {o['id']} and named no pod")
+            _rented(self, mid, o["gpu_name"], o["id"])
+            return mid, o["dph_total"]
+        raise NoCapacity(f"Lium: none of the {len(pick)} best nodes of {types} could be rented (last: {last})",
+                         c["gpu_type"])
+
+    # ---- a pod's life
+    async def status(self, mid):
+        code, d = await self.req("GET", f"{self.API}/pods/{mid}")
+        st = str((d or {}).get("status") or "") if isinstance(d, dict) else ""
+        if code == 404 or st in LIUM_ENDED or st in ("STOPPED", "STOP_PENDING"):
+            return {"state": "gone", "transport": None, "detail": f"pod {st or 'not found'}"}
+        cmd = str((d or {}).get("ssh_connect_cmd") or "")             # "ssh root@1.2.3.4 -p 41201"
+        who, port = re.search(r"([\w.-]+)@([\w.:-]+)", cmd), re.search(r"-p\s*(\d+)", cmd)
+        if st == "RUNNING" and who:
+            return {"state": "running", "detail": "",
+                    "transport": Ssh(who[2], int(port[1]) if port else 22, who[1], self.cfg["_key"])}
+        return {"state": "booting", "transport": None, "detail": str((d or {}).get("phase") or st)}
+
+    async def extend(self, mid):
+        """(keepalive) Lium removes the pod guard_s from now, unless this is called again before that"""
+        now = time.monotonic()
+        if not self.guard_s or now - self._extended.get(mid, -1e9) < self.EXTEND_EVERY:
+            return
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + self.guard_s))
+        await self.req("POST", f"{self.API}/pods/{mid}/schedule-removal", {"removal_scheduled_at": at})
+        self._extended[mid] = now
+
+    async def terminate(self, mid):
+        await self.req("DELETE", f"{self.API}/pods/{mid}")
+        self._extended.pop(mid, None)
+
+    async def exists(self, mid) -> bool:
+        """the account still has it (a pod being deleted is not charged: charging stops at the request)"""
+        code, d = await self.req("GET", f"{self.API}/pods/{mid}")
+        if code == 404:
+            return False
+        if not isinstance(d, dict) or not d.get("status"):
+            raise RunnerError(f"Lium's answer about pod {mid} could not be read")
+        return d["status"] != "DELETING"
+
+    async def list(self, prefix):
+        try:
+            _, d = await self.req("GET", f"{self.API}/pods")
+        except RunnerError as e:
+            if "BALANCE_REQUIRED" in str(e):      # its answer to an account with no balance AND no pods
+                return []
+            raise
+        if not isinstance(d, list):               # never read as "no machines"
+            raise RunnerError("Lium's list of pods could not be read")
+        return [str(p["id"]) for p in d if str(p.get("pod_name") or "").startswith(prefix)
+                and p.get("status") != "DELETING"]
+
+
+def _lium_code(text: str) -> str:
+    """the error code in an answer of Lium's API ({"error": {"code"}}, {"detail": {"code"}}, {"code"})"""
+    try:
+        d = json.loads(text)
+    except ValueError:
+        return ""
+    for x in (d, *((d.get("error"), d.get("detail")) if isinstance(d, dict) else ())):
+        if isinstance(x, dict) and isinstance(x.get("code") or x.get("error_code"), str):
+            return x.get("code") or x["error_code"]
+    return ""
+
+
+def _lium_offer(n: dict, gpus: int) -> dict | None:
+    """a node of GET /executors as an offer of `gpus` of its GPUs; None when it cannot be rented like that"""
+    s, total, free = n.get("specs") or {}, int(n.get("gpu_count") or 0), int(n.get("available_gpu_count") or 0)
+    least = n.get("min_gpu_count_for_ssh_only_rental") or n.get("min_gpu_count_for_rental") or total   # (else: whole only)
+    limit, stock = n.get("gpu_power_limit_w"), n.get("gpu_power_limit_default_w")
+    if (not total or not least <= gpus <= free or not n.get("price_per_gpu") or n.get("scheduled_notice")
+            or n.get("removal_at") or n.get("frequent_rent_failures") or n.get("disk_health_ok") is False
+            or "GB10" in str(n.get("machine_name")) or s.get("machine_arch") == "aarch64"       # (our images are x86)
+            or (limit and stock and limit < .6 * stock)):                                       # (a throttled card)
+        return None
+    share, gpu = gpus / total, s.get("gpu") or {}
+    rel = n.get("node_reliability_pct")
+    loc, ram = n.get("location") or {}, s.get("ram") or {}
+    return {"id": str(n["id"]), "gpu_name": str(n.get("machine_name")), "price_per_gpu": float(n["price_per_gpu"]),
+            "dph_total": float(n["price_per_gpu"]) * gpus, "tier": str(n.get("tier") or ""),
+            "reliability": None if rel is None else float(rel) / 100,
+            "inet_down": float(n.get("effective_download_speed_mbps") or 0), "cuda": float(n.get("max_cuda_version") or 0),
+            "vram_gb": min((float(g.get("capacity") or 0) for g in gpu.get("details") or []), default=0) / 1024,
+            "ram_gb": max(0.0, float(ram.get("total") or 0) - float(ram.get("pod_reserve") or 0)) / 2**20 * share,   # (kB)
+            "disk_gb": float((s.get("hard_disk") or {}).get("free") or 0) / 2**20 * share,
+            "country": str(loc.get("country_code") or "").upper()}
 
 
 class DockerMachines:
@@ -1448,7 +1700,7 @@ class Daytona:
         return out
 
 
-PROVIDERS = {"runpod": RunPod, "vast": Vast, "docker": DockerMachines, "modal": Modal, "daytona": Daytona,
+PROVIDERS = {"runpod": RunPod, "vast": Vast, "lium": Lium, "docker": DockerMachines, "modal": Modal, "daytona": Daytona,
              "ssh": SshHost}
 
 
@@ -1479,7 +1731,7 @@ CAPACITY = ("no longer any instances", "no rentable offer", "none of the", "no f
 
 
 # the account is out of money: nothing is broken, and it works again the moment the owner adds credit
-NO_CREDIT = re.compile(r"insufficient[_ ](credit|balance|funds)|lacks credit|not enough (credit|balance|funds)", re.I)
+NO_CREDIT = re.compile(r"insufficient[_ ](credit|balance|funds)|lacks credit|account_unfunded|BUDGET_EXCEEDED|not enough (credit|balance|funds)", re.I)
 CREDIT_RETRY_S = 60.0
 
 
@@ -2157,7 +2409,7 @@ class PodBackend:
         return out
 
     # typical time from rent to reachable, seen live (for the agent's expectations)
-    BOOT_TYPICAL = {"runpod": "30-90 s", "vast": "1-3 min", "modal": "a few seconds to 2 min", "daytona": "about 1 min",
+    BOOT_TYPICAL = {"runpod": "30-90 s", "vast": "1-3 min", "lium": "2-5 min", "modal": "a few seconds to 2 min", "daytona": "about 1 min",
                     "docker": "a few seconds", "ssh": "a few seconds (minutes the first time an image is copied there)"}
 
     def tools_of(self) -> list[str] | None:
@@ -2602,7 +2854,7 @@ class PodBackend:
         lease gets another one instead of a job failing minutes later. Also create a context on device 0: a Vast L40S
         host (2026-12-24) passed cuInit but every context failed (cuDevicePrimaryCtxRetain 999, "device busy or
         unavailable"), so its server died after downloading 60 GB."""
-        if not self.cfg.get("cuda_check", self.cfg.get("provider", self.name) in ("vast", "runpod")) or self.owned:
+        if not self.cfg.get("cuda_check", self.cfg.get("provider", self.name) in ("vast", "runpod", "lium")) or self.owned:
             return
         rc, out, _ = await t.run(IMAGE_ENV + "command -v python3 >/dev/null 2>&1 || { echo skip; exit 0; }; "
                                  "python3 -c 'import ctypes; c = ctypes.CDLL(\"libcuda.so.1\"); n = ctypes.c_int(0); "
@@ -2824,6 +3076,8 @@ class PodBackend:
 
     def _is_gone(self, mid: str):
         self.gone.pop(mid, None)
+        if self.listed and mid in self.listed:   # (seen before it ended: not an unknown machine until the next listing)
+            self.listed = [x for x in self.listed if x != mid]
         if mid in self.zombies:
             self.zombies.discard(mid)
             log.info("%s: machine %s finally terminated", self.name, mid)
@@ -2886,6 +3140,8 @@ class PodBackend:
     async def _keepalive(self):
         async def one(m):
             try:
+                if hasattr(self.provider, "extend"):      # (the provider itself ends a machine nobody keeps alive)
+                    return await self.provider.extend(m.id)
                 await (await self.transport(m)).run(f"touch {ALIVE}", timeout=20)
             except Exception as e:
                 log.debug("%s: keepalive of %s: %s", self.name, m.id, e)
