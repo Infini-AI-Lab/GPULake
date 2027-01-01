@@ -522,6 +522,7 @@ backends:
     image: runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04
     keep_warm: 10m                            # a released machine waits this long for its agent's next lease
     spend_limit_usd: 20                       # no new machines once the estimated spend reaches this
+    priority: 100                             # optional: lower first, and equal ones by price (else pool order)
     max_price_per_hour: 3.5                   # never a machine dearer than this ($/hour; below: every provider)
     sync_max_mb: 2048                         # largest working directory a job may copy
   # vast:   {provider: vast, api_key_file: ~/.gpulake/vast_key, gpu_type: "RTX 3090", slots: 1,
@@ -600,6 +601,11 @@ How a lease on remote GPUs works:
 
 * One lease never mixes backends: k GPUs on a remote backend are one machine with k GPUs. Pool order decides
   preference, so with local GPUs listed first, the cloud is used only when they are all taken.
+* **By price instead**: give the backends (and `local:`) a `priority` (a number, lower first; 100 where it is left
+  out). Backends of equal priority then compete: owned GPUs first, then the lowest price for the lease now, with a
+  one-time download charge spread over `rank_hours`. A lease that names several GPU types gets its first one before a
+  cheaper later one. The price lists of all of them are read before one is picked, and a machine still warm for the
+  agent goes before everything. The lease's `compared` lists what was weighed, the one taken first.
 * The machine is rented when the lease is granted, so it boots while the agent works (RunPod and Vast.ai take
   about 1–5 minutes; a job submitted meanwhile starts when it is up). A submitted job that has waited 20 s for
   a boot moves to a GPU that is ready now (a local one, or a machine already up for its agent) when one frees
@@ -901,7 +907,7 @@ are busy with other people's work.
 ## Limitations
 
 * Fair-share priority (decaying recent usage) and topology-aware placement.
-  GPUs are currently picked in pool order.
+  GPUs are currently picked in pool order, or by the backends' `priority` and price.
 * Preemption and fractional GPUs (MPS / MIG).
 * Splitting one lease across several machines (a lease's GPUs are on one machine).
 * A job on a remote machine does not share the sandbox's network: a server it starts is not on the agent's

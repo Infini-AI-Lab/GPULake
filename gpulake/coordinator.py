@@ -135,6 +135,14 @@ class Coordinator:
             runner.set_on_market(self._on_market)
         self._moving: dict[int, str] = {}       # job -> why it is being moved off a booting machine
         self._avoid: dict[int, set] = {}        # requeued lease -> GPUs it must not get (the ones it left)
+        # `priority` of the backends (lower first; 100 where not given): backends of equal priority compete by price.
+        # None: no backend has one, and pool order decides
+        pr = {b: c.get("priority") for b, c in [("local", cfg.get("local") or {}), *(cfg.get("backends") or {}).items()]
+              if isinstance(c, dict)}
+        self.priority = {b: float(100 if v is None else v) for b, v in pr.items()} \
+            if any(v is not None for v in pr.values()) else None
+        self._pricing: set[int] = set()         # queued leases that wait for the price lists of several backends
+        self._compared: dict[int, list] = {}    # lease -> the backends it could have had, the one taken first
         self._regrant_task = None
         self.public_url = cfg["server"]["public_url"]
         self.own_leftover = float(cfg["runner"].get("stop_timeout", 30)) + 30
@@ -579,7 +587,7 @@ class Coordinator:
     def _sold_out(self, l: dict, free: list[str]) -> bool:
         """is this request held up only because no machine of its GPU types is to be rented now?"""
         mine = [u for u in free if self._lease_gpu_ok(l, u)]
-        return len(mine) >= l["gpus"] and not all(self._rentable(l, u) for u in mine)
+        return len(mine) >= l["gpus"] and (l["id"] in self._pricing or not all(self._rentable(l, u) for u in mine))
 
     async def look(self, p: Principal, gpus: int = 1, backend=None, gpu_type=None, image=None, timeout: float = 12):
         """Read what the rented backends this request may use have on offer now, so that it is priced and placed by
@@ -788,6 +796,8 @@ class Coordinator:
             elif self.respect_foreign and now - self.foreign_at.get(u, -1e18) < self.settle:
                 why = (f"just freed by work outside this coordinator; usable from "
                        f"{iso(self.foreign_at[u] + self.settle)[11:19]} (settle period)")
+            elif l["id"] in self._pricing:
+                why = "comparing the prices of the backends"
             elif not self._rentable(l, u):
                 why = self.runner.sold_out(l, u)
             else:
@@ -1064,6 +1074,8 @@ class Coordinator:
         self.store.update_lease(l["id"], state=state, ended=now, end_reason=reason)
         self._avoid.pop(l["id"], None)
         self._lease_notes.pop(l["id"], None)
+        self._pricing.discard(l["id"])
+        self._compared.pop(l["id"], None)
         for u in l["gpu_uuids"]:
             self.released_at[u] = now
         for j in self.store.jobs("lease_id=? AND state IN ('starting','running')", l["id"]):
@@ -1157,14 +1169,20 @@ class Coordinator:
 
     def _fit(self, free: list[str], n: int, l: dict | None = None) -> list[str] | None:
         """n free GPUs that one lease may combine, i.e. on one backend the lease's agent may use; None if none fit.
-        Pool order, except that a backend may rank its GPUs for the lease (a rented machine still warm for this
-        agent first; one warm for another agent last, so it is not given up needlessly)."""
+        Pool order, or the backends' `priority` and then their price (_place), except that a backend may rank its
+        GPUs for the lease (a rented machine still warm for this agent first; one warm for another agent last, so it
+        is not given up needlessly)."""
+        place = {}
+        if l and self.priority is not None:
+            place = self._place(free, n, l)
+            if place is None:
+                return None      # (the price lists are being read: _on_market schedules again)
         if l:
             avoid = self._avoid.get(l["id"], ())
             ok = [u for u in free if self._lease_gpu_ok(l, u) and self._rentable(l, u)]
             # GPUs it was just lost on: others first, but not at the price of waiting (on a rented backend the
             # same slot means a new machine anyway)
-            free = sorted(ok, key=lambda u: u in avoid)
+            free = sorted(ok, key=lambda u: (u in avoid, place.get(self._group(u), 0)))
         if l and hasattr(self.runner, "preference"):
             free = sorted(free, key=lambda u: self.runner.preference(l, u))   # stable: pool order within a rank
         by: dict[str, list[str]] = {}
@@ -1174,6 +1192,35 @@ class Coordinator:
             if len(g) == n:
                 return g
         return None
+
+    def _place(self, free: list[str], n: int, l: dict) -> dict[str, int] | None:
+        """backend -> its place for this lease: by `priority`, then price now (RemoteBackend.price_now). None while
+        the price list of a backend that may come first is still being read, unless a machine is up for the lease:
+        the backend that answers first must not win for that alone."""
+        by: dict[str, list[str]] = {}
+        for u in free:
+            if self._lease_gpu_ok(l, u):
+                by.setdefault(self._group(u), []).append(u)
+        by = {b: us for b, us in by.items() if len(us) >= n}
+        self._pricing.discard(l["id"])
+        self._compared.pop(l["id"], None)
+        if len(by) < 2:
+            return {}
+        pr = {b: self.priority.get(b, 100.0) for b in by}
+        warm = hasattr(self.runner, "ready_for") and any(self.runner.ready_for(l, u) for us in by.values() for u in us)
+        if not warm and hasattr(self.runner, "reading_prices"):
+            reading = {b for b in by if self.runner.reading_prices(l, b)}
+            sure = [pr[b] for b, us in by.items() if b not in reading and sum(self._rentable(l, u) for u in us) >= n]
+            if any(pr[b] <= min(sure, default=pr[b]) for b in reading):
+                self._pricing.add(l["id"])
+                return None
+        now = {b: (self.runner.price_now(l, b) if hasattr(self.runner, "price_now") else None) or
+                  {"rank": (0, 0, 0.0), "usd_per_hour": self.local_rate * n, "gpu_type": None} for b in by}
+        order = sorted(by, key=lambda b: (pr[b], now[b]["rank"]))      # (stable: pool order when all is equal)
+        if not warm:
+            self._compared[l["id"]] = [{"backend": b, "priority": pr[b], "gpu_type": now[b]["gpu_type"],
+                                        "usd_per_hour": now[b]["usd_per_hour"]} for b in order]
+        return {b: i for i, b in enumerate(order)}
 
     def _queue(self) -> list[dict]:
         """Queued leases in service order: priority, then time (re)queued."""
@@ -2367,6 +2414,8 @@ class Coordinator:
             v["backend"] = self._group(l["gpu_uuids"][0]) if l["gpu_uuids"] else None
             v["gpu_names"] = sorted({getattr(self.gpus.get(u), "name", "") for u in l["gpu_uuids"]})
             v["gpu_uuids"] = l["gpu_uuids"]
+            if self._compared.get(l["id"]):
+                v["compared"] = self._compared[l["id"]]      # which backends were weighed, and at what price
             v["gpu_indices"] = [getattr(self.gpus.get(u), "index", None) for u in l["gpu_uuids"]]
             v["granted_at"] = iso(l["granted"])
             v["expires_at"] = iso(l["expires"])

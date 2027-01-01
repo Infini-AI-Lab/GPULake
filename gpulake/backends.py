@@ -105,6 +105,15 @@ class Backends:
         r = self._by_gpu(uuid)
         return r.rentable(l, uuid) if r else True
 
+    def reading_prices(self, l: dict, backend: str) -> bool:
+        r = next((r for r in self.remotes if r.name == backend), None)
+        return bool(r is not None and r.reading_prices(l))
+
+    def price_now(self, l: dict, backend: str) -> dict | None:
+        """what a lease would cost on a backend now (RemoteBackend.price_now); None: a local GPU"""
+        r = next((r for r in self.remotes if r.name == backend), None)
+        return r.price_now(l) if r is not None else None
+
     def sold_out(self, l: dict, uuid: str) -> str:
         r = self._by_gpu(uuid)
         return r.sold_out(l) if r else ""

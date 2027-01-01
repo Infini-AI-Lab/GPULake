@@ -30,6 +30,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -2215,6 +2216,49 @@ class PodBackend:
                 return True
             return False   # (known in a second or two: on_market schedules again)
         return got[1] is None or any(r["available"] and r["gpu_type"] in live for r in got[1])
+
+    def reading_prices(self, l: dict) -> bool:
+        """Is what this lease would cost here still being read (started now if need be)? Every reading ends, also a
+        failed one, with on_market."""
+        if self.owned or not self.types or not callable(getattr(self.provider, "offers", None)):
+            return False
+        key = (l.get("image") or "", int(l["gpus"]))
+        got = self.market.get(key)
+        if got and time.time() - got[0] < self.market_every:
+            return False
+        try:
+            asyncio.get_running_loop().create_task(self.look(*key))
+        except RuntimeError:
+            return False
+        return True
+
+    def price_now(self, l: dict) -> dict:
+        """{rank, gpu_type, usd_per_hour} of the machine this lease would get here now. rank orders backends: an owned
+        server first (it costs no rent), then known prices (with the one-time download charge spread over rank_hours,
+        as vast_rank does), then unknown ones, then a backend that has none. A lease that names several GPU types gets
+        its first one before a cheaper later one, as within a backend."""
+        gpus, want = int(l["gpus"]), l.get("want_gpu_type")
+        usd = self.rate_estimate(gpus, want, l.get("image") or "")[0]
+        if self.owned or self.cfg.get("provider", self.name) == "docker":
+            return {"rank": (0, 0, usd or 0.0), "gpu_type": None, "usd_per_hour": usd}
+        now, types = time.time(), self.types_for(want, l.get("image"))
+        got = self.market.get((l.get("image") or "", gpus))
+        if not got or not got[1]:
+            return {"rank": (2, 0, usd if usd is not None else math.inf), "gpu_type": None, "usd_per_hour": None}
+        hours, best = max(float(self.cfg.get("rank_hours", 2)), 0.1), None
+        ws = market.wanted(want) if want else []
+        for r in got[1]:
+            t, p = r["gpu_type"], r.get("usd_per_hour")
+            if t not in types or r["available"] is False or self.out.get(t, (0,))[0] > now:
+                continue
+            eff = math.inf if p is None else p + float(r.get("once_usd") or 0) / hours
+            # its place in the lease's own order, which may name cards that this backend does not have
+            at = next((i for i, w in enumerate(ws) if market.norm(w) == market.norm(t)),
+                      next((i for i, w in enumerate(ws) if market.matches(w, t)), len(ws)))
+            x = {"rank": (1 if p is not None else 2, at, eff), "gpu_type": t, "usd_per_hour": p}
+            if best is None or x["rank"] < best["rank"]:
+                best = x
+        return best or {"rank": (3, 0, math.inf), "gpu_type": None, "usd_per_hour": None}
 
     def sold_out(self, l: dict) -> str:
         """why rentable() is False, in the agent's terms"""
